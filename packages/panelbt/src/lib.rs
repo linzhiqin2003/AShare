@@ -105,7 +105,12 @@ fn assemble<'a>(
         }
     }
     for (i, a) in vs.iter().enumerate() {
-        if a.len() != if i == 6 || i == 7 { n } else { t } {
+        let valid = if i == 6 || i == 7 {
+            a.len() == n
+        } else {
+            a.len() == 1 || a.len() == t
+        };
+        if !valid {
             return Err(PyValueError::new_err("invalid vector length"));
         }
     }
@@ -677,6 +682,138 @@ fn run_batch<'py>(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     batch_dict(py, packed, k, t, n)
 }
+
+#[pyfunction]
+#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
+#[allow(clippy::too_many_arguments)]
+fn run_batch_summary<'py>(
+    py: Python<'py>,
+    floats: Vec<PyReadonlyArray2<'py, f64>>,
+    masks: Vec<PyReadonlyArray2<'py, u8>>,
+    plans: Vec<Plan<'py>>,
+    vectors: Vec<PyReadonlyArray1<'py, f64>>,
+    scalars: Vec<f64>,
+    flags: Vec<bool>,
+    first_delist: PyReadonlyArray1<'py, i64>,
+    actions: (
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+    ),
+    future: (
+        PyReadonlyArray1<'py, u8>,
+        PyReadonlyArray1<'py, f64>,
+        PyReadonlyArray1<'py, i64>,
+        Vec<PyReadonlyArray2<'py, f64>>,
+    ),
+    validated: Vec<bool>,
+    context: (bool, bool),
+    threads: usize,
+    rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if floats.is_empty() {
+        return Err(PyValueError::new_err("invalid internal argument lengths"));
+    }
+    let shape = floats[0].shape();
+    let (t, n) = (shape[0], shape[1]);
+    let fs: Vec<&[f64]> = floats
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let ms: Vec<&[u8]> = masks
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let vs_vec: Vec<&[f64]> = vectors
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let vs: [&[f64]; 16] = vs_vec
+        .try_into()
+        .map_err(|_| PyValueError::new_err("invalid internal argument lengths"))?;
+    let panels: Vec<&[f64]> = future
+        .3
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let kind = future.0.as_slice()?;
+    let rule_arrays: Vec<&[f64]> = match &rule_spec {
+        Some((a, _)) => a.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let (m, mut s) = assemble(
+        t,
+        n,
+        &fs,
+        &ms,
+        vs,
+        &scalars,
+        &flags,
+        first_delist.as_slice()?,
+        actions.2.as_slice()?,
+        actions.0.as_slice()?,
+        actions.1.as_slice()?,
+        kind,
+        future.1.as_slice()?,
+        future.2.as_slice()?,
+        &panels,
+        true,
+    )?;
+    if let Some((_, terms)) = rule_spec {
+        s.rules = Some(rules(t, n, &rule_arrays, terms)?);
+    }
+    let targets: Vec<Targets<'_>> = plans
+        .iter()
+        .map(|p| {
+            Ok(Targets {
+                days: p.0.as_slice()?,
+                indptr: p.1.as_slice()?,
+                cols: p.2.as_slice()?,
+                weights: p.3.as_slice()?,
+                limits: p.5.as_slice()?,
+                shares: p.4,
+            })
+        })
+        .collect::<PyResult<_>>()?;
+    check_plans(py, &m, &s, &targets, &validated, kind, context)?;
+    let k = targets.len();
+    let o = py
+        .detach(|| panelbt_core::run_batch_summary(&m, &targets, &s, threads))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if let Some(error) = &o.error {
+        return Err(PyValueError::new_err(error.clone()));
+    }
+    let d = PyDict::new(py);
+    d.set_item("final_nav", o.final_nav.into_pyarray(py))?;
+    d.set_item("final_unit_nav", o.final_unit_nav.into_pyarray(py))?;
+    d.set_item("final_equity", o.final_equity.into_pyarray(py))?;
+    d.set_item("final_cash", o.final_cash.into_pyarray(py))?;
+    d.set_item("max_drawdown", o.max_drawdown.into_pyarray(py))?;
+    d.set_item("return_mean", o.return_mean.into_pyarray(py))?;
+    d.set_item("return_std", o.return_std.into_pyarray(py))?;
+    d.set_item("total_turnover", o.total_turnover.into_pyarray(py))?;
+    d.set_item("total_commission", o.total_commission.into_pyarray(py))?;
+    d.set_item("total_tax", o.total_tax.into_pyarray(py))?;
+    d.set_item("total_other_fee", o.total_other_fee.into_pyarray(py))?;
+    d.set_item("total_slippage", o.total_slippage.into_pyarray(py))?;
+    d.set_item("total_impact", o.total_impact.into_pyarray(py))?;
+    d.set_item("total_funding", o.total_funding.into_pyarray(py))?;
+    d.set_item(
+        "total_clearance_fee",
+        o.total_clearance_fee.into_pyarray(py),
+    )?;
+    d.set_item(
+        "total_bankruptcy_deficit",
+        o.total_bankruptcy_deficit.into_pyarray(py),
+    )?;
+    d.set_item(
+        "counts",
+        Array2::from_shape_vec((k, o.count_len), o.counts)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py),
+    )?;
+    Ok(d)
+}
 /// Market content checks (when `validate`) and preparation: first delist row
 /// per column and the sparse corporate-action index.
 #[pyfunction]
@@ -1211,9 +1348,16 @@ impl Simulator {
                 h = h.wrapping_mul(0x100_0000_01b3);
             }
         };
-        for v in &self.vectors {
-            for x in v {
-                mix(x.to_bits());
+        for (i, v) in self.vectors.iter().enumerate() {
+            if i != 6 && i != 7 && v.len() == 1 {
+                let bits = v[0].to_bits();
+                for _ in 0..self.t {
+                    mix(bits);
+                }
+            } else {
+                for x in v {
+                    mix(x.to_bits());
+                }
             }
         }
         for x in &self.scalars {
@@ -1844,6 +1988,7 @@ fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(weights::run_weights_batch, m)?)?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(run_batch_summary, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_market, m)?)?;
     m.add_function(wrap_pyfunction!(validate_ohlc, m)?)?;
     m.add_function(wrap_pyfunction!(from_dense, m)?)?;

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-06（第三轮全系统算法级优化 P-033..P-037 + BTC 5 分钟涨跌预测研究框架）
+- 全系统算法级优化（相对冻结基线 `6656598` 做 3 轮交替 AB/BA 配对，29/29 场景全部提速、0 回退；详见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-033..P-037`）：
+  - **P-033（`panelops-core` 截面稳定 LSD 基数排序）**：按 IEEE-754 保序双射实现 11-bit 6 趟 / 8-bit 8 趟稳定基数排序并跳过全同位段，接入 `cs_rank`、`group_returns`、`factor_autocorr`、`group_turnover`、`rank_ic` 及 `numpy_exact::RowOps::groups`（`turnover` 1.77×、`group_returns` 1.42×、`autocorr_rank` 1.34×、`rank_ic` 1.15×、`cs_rank` 1.11×，100% 逐位一致）。
+  - **P-034（`panelops-core` 瘦高面板时间轴并行与有序滑窗算法）**：零分配 `RowSlice`、瘦高面板（`N < workers, T >= 4096`）全算子时间轴逐位并行、$O(\log W)$ 二分 `sorted_mad`、单移位 `update_sorted`、缓存调优 Treap 阈值（`W > 1024` / `W > 4096`）与融合 `RANK`。BTC 5m（700k×1）提速 **1.32× – 41.77×**（`ts_mad(288)` 336.1 → 8.05 ms **41.77×**、`ts_median(288)` 179.8 → 4.96 ms **36.23×**、`ts_mad(2016)` 1698.9 → 99.6 ms **17.06×**）；A 股宽面板 `ts_mad(252)` 300.4 → 51.3 ms（**5.86×**），100% 逐位一致。
+  - **P-035（风险模型 FWL 闭式解与稀疏行 Gram 回归）**：`ashare.risk.fundamental.standardize` 用 Frisch–Waugh–Lovell $O(N)$ `bincount` 闭式解（**4.22×**，`max_diff = 6.88e-15`）；`orthogonalize` 改正规方程 + 条件数检查；`portopt-core::regress` 稀疏行上三角 Gram 累加 + 特征值条件数检查（**2.10×**，`df = 1.04e-17`），秩亏自动回退 SVD。
+  - **P-036（组合优化固定股票精确消元预处理）**：`ashare.portfolio.canonical` 消除 `lower == upper` 固定股票（精确折叠预算、暴露、换手与跟踪误差 SOC 标量行，支持全冻结与 `update_vectors`），`portopt-core::solve_many` 零克隆共享 CSC（N=2000 40% 冻结：Clarabel **1.75×**、Rust **1.72×**，`dobj = 1.17e-13`）。
+  - **P-037（`panelbt` 瘦高高频优化与 `run_batch_summary`）**：标量时间参数长度 1 零拷贝（单次省 78.4 MB 且保持快照哈希不变）、`Output.written_daily` 稀疏平面追踪（700k×1 `batch K=64` 1161.8 → 507.7 ms **2.29×**，100% 逐位一致）、新增恒定内存 `bt.run_batch_summary -> SummaryBatchResult`（K=64 **300.5 ms** / K=256 **1103.7 ms**）。
+- BTC 5 分钟涨跌预测研究框架（使用说明见 `docs/CRYPTO_5M_PREDICTION.md`）：
+  - `ashare.data.crypto.minute` 新增 `parse_interval`、`aggregate(frame, interval="5m")`、`resampled_bars`，不完整 bar 显式标 `complete=False`。
+  - `ashare.backtest.crypto` / `crypto_intraday.py` 新增 `crypto_minute_market(..., interval="5m")` 与通用 `bar_ms` / `periods_per_year`（5m 为 `105_120`）：严格 `signal_prices[t] = close[t-1]`、8h UTC 右边界精确资金费、整点网格规则映射避免 70 万诊断段膨胀、5m 标记价强平、可选 `fee_rate` 覆盖做 maker 敏感性研究。
+  - 新增 `ashare.data.crypto.btc5m` 与 `ashare.paths` 登记项 `crypto_btc5m`：通过本地 git 忽略的 `LOCATION.json` 指针零拷贝只读挂载 `Binance` 项目已下载的高颗粒度 BTC/Polymarket 数据（2024-01 起 1m 现货、2026-08 起 1s 现货、36,550 份 Polymarket 5m 历史合约、1,112.8 万条 L2 盘口深度曲线与原始逐档快照/成交），不复制数据、不写源目录。
+  - 新增 `ashare.factor.prediction` 研究子包：`forward_returns`（支持开盘/收盘口径与精确持仓区间资金费扣除）、`direction_labels`（死区过滤）、`purged_walk_forward` / `purged_kfold`、向量化 `roc_auc` / `brier_score` / `log_loss` / `information_coefficient` / `newey_west_tstat` / `non_overlapping_tstat` / `evaluate_predictions`、向量化滞回 `signal_to_positions` + 稀疏目标并行 `sweep_thresholds`（基于 `bt.run_batch_summary`）与前缀截断防前视自检 `check_causal` / `assert_causal`。
+- 验证：新增 5 组共 67 项回归与功能测试；`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测与 6,911 项 pytest 全绿（0 失败）。
+
 ## 2026-12-06（回测引擎第二轮全面性能优化，P-026 至 P-032）
 - `panelbt` 内核与绑定（详细配对数据见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-026..P-032`）：
   - **P-026**：新增 `Market.first_close` 与按列惰性 `past_close` 缓存，根治晚上市/长期停牌回扫的 $O(T^2 N)$ 悬崖（合成 IPO 233.4 → 2.78 ms **83.9×**；真实 A 股 4841×5927 月度 493 → 12.1 ms **40.6×**、周度 3.67 s → 45.8 ms **80.1×**、全市场 18.2 s → 164.1 ms **110.9×**）；`step_down_quantity` 修复 `affordable` 细步长 ULP 死循环隐患；`merge_commands` 线性归并替代全数组排序去重；纯退市 $O(N+T)$ 快路径。

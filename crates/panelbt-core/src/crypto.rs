@@ -448,10 +448,10 @@ fn liquidate(
     if let Some(w) = core.out.wallet.as_mut() {
         w.balance -= fee;
     }
-    core.out.daily[31 * m.t + day] += fee;
-    core.out.daily[5 * m.t + day] += fee;
+    core.out.add_daily(31, m.t, day, fee);
+    core.out.add_daily(5, m.t, day, fee);
     if st.cash < 0.0 {
-        core.out.daily[32 * m.t + day] += -st.cash;
+        core.out.add_daily(32, m.t, day, -st.cash);
         if let Some(w) = core.out.wallet.as_mut() {
             w.balance += -st.cash;
         }
@@ -532,8 +532,11 @@ pub(super) fn trade(
     } else {
         opening
     };
-    core.commands.clear();
-    if !cleared && !core.bankrupt {
+    let mut traded = false;
+    let has_commands =
+        !cleared && !core.bankrupt && (row.is_some() || (s.flags[0] && !core.pending.is_empty()));
+    if has_commands {
+        core.commands.clear();
         if let Some(row) = row {
             core.pending.clear();
             super::merge_commands::<false>(
@@ -543,204 +546,203 @@ pub(super) fn trade(
                 row.cols,
                 row.weights,
             );
-        } else if s.flags[0] {
+        } else {
             std::mem::swap(&mut core.commands, &mut core.pending);
             core.pending.clear();
         }
-    }
-    core.orders.clear();
-    let mut traded = false;
-    for &(i, w) in &core.commands {
-        if day as i64 > f.expiry[i] {
-            if w != 0.0 {
-                core.out.counts[37] += 1;
-                core.out.daily[29 * m.t + day] += 1.0;
+        core.orders.clear();
+        for &(i, w) in &core.commands {
+            if day as i64 > f.expiry[i] {
+                if w != 0.0 {
+                    core.out.counts[37] += 1;
+                    core.out.add_daily(29, m.t, day, 1.0);
+                }
+                continue;
             }
-            continue;
-        }
-        let p = m.price[base + i];
-        // Validate executable intent before a missing weight denominator can
-        // turn it into zero. Unheld, masked/out-of-life columns stay unread.
-        if st.shares[i] == 0.0
-            && w != 0.0
-            && p.is_finite()
-            && if w > 0.0 {
-                m.buy[base + i] != 0
-            } else {
-                m.sell[base + i] != 0
-            }
-        {
-            marks(day, m, &[i])?;
-        }
-        let mark = if c.open[base + i].is_finite() {
-            c.open[base + i]
-        } else if day > 0 {
-            f.settlement[base - m.n + i]
-        } else {
-            // Inactive first-row columns still need a sizing placeholder to
-            // classify blocked targets. Executable intents were checked above.
-            f.settlement[base + i]
-        };
-        let raw = if shares {
-            core.out.counts[9] += 1;
-            w
-        } else if mark > 0.0 {
-            w * value_before.max(0.0) * (1.0 - s.scalars[8]) / (mark * f.multiplier[i])
-        } else {
-            0.0
-        };
-        let target = if shares {
-            raw
-        } else {
-            raw.signum() * raw.abs().floor()
-        };
-        if raw != 0.0 && target == 0.0 {
-            core.out.counts[38] += 1;
-        }
-        let before = st.shares[i];
-        if !shares
-            && w != 0.0
-            && before != 0.0
-            && value_before > 0.0
-            && (w - before * mark * f.multiplier[i] / value_before).abs() < s.scalars[9]
-        {
-            core.out.counts[10] += 1;
-            continue;
-        }
-        let (minimum, step) = terms(day, i, m);
-        // Full closes retain odd lots even after a rule change. Capacity is
-        // applied before rounding so a cap large enough to close is not lost.
-        let cap = if s.scalars[6] <= 0.0 || m.volume.is_empty() {
-            f64::INFINITY
-        } else {
-            let v = m.volume[base + i];
-            if v.is_finite() && v > 0.0 {
-                v * s.scalars[6]
-            } else {
-                0.0
-            }
-        };
-        let reducing = if before > 0.0 && target < before {
-            -(before - target.max(0.0))
-        } else if before < 0.0 && target > before {
-            target.min(0.0) - before
-        } else {
-            0.0
-        };
-        let mut used = 0.0;
-        let mut blocked = [false, false];
-        if reducing != 0.0 {
-            let allowed = p.is_finite()
-                && if reducing > 0.0 {
+            let p = m.price[base + i];
+            // Validate executable intent before a missing weight denominator can
+            // turn it into zero. Unheld, masked/out-of-life columns stay unread.
+            if st.shares[i] == 0.0
+                && w != 0.0
+                && p.is_finite()
+                && if w > 0.0 {
                     m.buy[base + i] != 0
                 } else {
                     m.sell[base + i] != 0
-                };
-            let q = if allowed {
-                reducing.signum()
-                    * round_close(reducing.abs().min(cap), before.abs(), minimum, step)
+                }
+            {
+                marks(day, m, &[i])?;
+            }
+            let mark = if c.open[base + i].is_finite() {
+                c.open[base + i]
+            } else if day > 0 {
+                f.settlement[base - m.n + i]
+            } else {
+                // Inactive first-row columns still need a sizing placeholder to
+                // classify blocked targets. Executable intents were checked above.
+                f.settlement[base + i]
+            };
+            let raw = if shares {
+                core.out.counts[9] += 1;
+                w
+            } else if mark > 0.0 {
+                w * value_before.max(0.0) * (1.0 - s.scalars[8]) / (mark * f.multiplier[i])
             } else {
                 0.0
             };
-            // Quantity filtering is final; only market obstacles can carry.
-            if !allowed || reducing.abs() > cap {
-                blocked[usize::from(reducing < 0.0)] = true;
-            }
-            if q != 0.0 {
-                let x = futures::quote(q, i, day, m, s);
-                if x.price.is_finite() && x.price > 0.0 {
-                    book.execute_quote(
-                        st.shares,
-                        &mut st.cash,
-                        i,
-                        q,
-                        day,
-                        row.is_none(),
-                        false,
-                        m,
-                        &mut core.out,
-                        x,
-                    );
-                    traded = true;
-                    used = q.abs();
-                    if q.abs() == before.abs() {
-                        core.out.counts[56] += 1;
-                    }
-                    if !c.notional.is_empty()
-                        && q.abs() * f.multiplier[i] * mark < c.notional[base + i]
-                    {
-                        core.out.counts[55] += 1;
-                    }
-                } else {
-                    blocked[usize::from(reducing < 0.0)] = true;
-                    core.out.counts[28] += 1;
-                    core.out.daily[25 * m.t + day] += 1.0;
-                }
-            } else if allowed {
+            let target = if shares {
+                raw
+            } else {
+                raw.signum() * raw.abs().floor()
+            };
+            if raw != 0.0 && target == 0.0 {
                 core.out.counts[38] += 1;
             }
-        }
-        let after = st.shares[i];
-        let desired = if (target > after && target > before && after >= 0.0)
-            || (target < after && target < before && after <= 0.0)
-        {
-            target - after
-        } else {
-            0.0
-        };
-        if desired != 0.0 {
-            let allowed = p.is_finite()
-                && if desired > 0.0 {
-                    m.buy[base + i] != 0
+            let before = st.shares[i];
+            if !shares
+                && w != 0.0
+                && before != 0.0
+                && value_before > 0.0
+                && (w - before * mark * f.multiplier[i] / value_before).abs() < s.scalars[9]
+            {
+                core.out.counts[10] += 1;
+                continue;
+            }
+            let (minimum, step) = terms(day, i, m);
+            // Full closes retain odd lots even after a rule change. Capacity is
+            // applied before rounding so a cap large enough to close is not lost.
+            let cap = if s.scalars[6] <= 0.0 || m.volume.is_empty() {
+                f64::INFINITY
+            } else {
+                let v = m.volume[base + i];
+                if v.is_finite() && v > 0.0 {
+                    v * s.scalars[6]
                 } else {
-                    m.sell[base + i] != 0
-                };
-            if allowed {
-                marks(day, m, &[i])?;
-                let requested = desired.signum() * desired.abs().min((cap - used).max(0.0));
-                let q = rounded(day, i, requested, m);
-                if q.abs() < desired.abs() {
-                    core.out.counts[53] += 1;
+                    0.0
                 }
-                if q == 0.0 {
-                    core.out.counts[38] += 1;
-                    if !c.notional.is_empty()
-                        && round_open(requested.abs(), minimum, step) * f.multiplier[i] * mark
-                            < c.notional[base + i]
-                    {
-                        core.out.counts[54] += 1;
-                    }
+            };
+            let reducing = if before > 0.0 && target < before {
+                -(before - target.max(0.0))
+            } else if before < 0.0 && target > before {
+                target.min(0.0) - before
+            } else {
+                0.0
+            };
+            let mut used = 0.0;
+            let mut blocked = [false, false];
+            if reducing != 0.0 {
+                let allowed = p.is_finite()
+                    && if reducing > 0.0 {
+                        m.buy[base + i] != 0
+                    } else {
+                        m.sell[base + i] != 0
+                    };
+                let q = if allowed {
+                    reducing.signum()
+                        * round_close(reducing.abs().min(cap), before.abs(), minimum, step)
                 } else {
+                    0.0
+                };
+                // Quantity filtering is final; only market obstacles can carry.
+                if !allowed || reducing.abs() > cap {
+                    blocked[usize::from(reducing < 0.0)] = true;
+                }
+                if q != 0.0 {
                     let x = futures::quote(q, i, day, m, s);
                     if x.price.is_finite() && x.price > 0.0 {
-                        if before * q < 0.0 && used > 0.0 {
-                            core.out.counts[30] += 1;
+                        book.execute_quote(
+                            st.shares,
+                            &mut st.cash,
+                            i,
+                            q,
+                            day,
+                            row.is_none(),
+                            false,
+                            m,
+                            &mut core.out,
+                            x,
+                        );
+                        traded = true;
+                        used = q.abs();
+                        if q.abs() == before.abs() {
+                            core.out.counts[56] += 1;
                         }
-                        core.orders.push((i, q, x));
+                        if !c.notional.is_empty()
+                            && q.abs() * f.multiplier[i] * mark < c.notional[base + i]
+                        {
+                            core.out.counts[55] += 1;
+                        }
                     } else {
-                        blocked[usize::from(desired < 0.0)] = true;
+                        blocked[usize::from(reducing < 0.0)] = true;
                         core.out.counts[28] += 1;
-                        core.out.daily[25 * m.t + day] += 1.0;
+                        core.out.add_daily(25, m.t, day, 1.0);
                     }
+                } else if allowed {
+                    core.out.counts[38] += 1;
                 }
-                if requested.abs() < desired.abs() {
+            }
+            let after = st.shares[i];
+            let desired = if (target > after && target > before && after >= 0.0)
+                || (target < after && target < before && after <= 0.0)
+            {
+                target - after
+            } else {
+                0.0
+            };
+            if desired != 0.0 {
+                let allowed = p.is_finite()
+                    && if desired > 0.0 {
+                        m.buy[base + i] != 0
+                    } else {
+                        m.sell[base + i] != 0
+                    };
+                if allowed {
+                    marks(day, m, &[i])?;
+                    let requested = desired.signum() * desired.abs().min((cap - used).max(0.0));
+                    let q = rounded(day, i, requested, m);
+                    if q.abs() < desired.abs() {
+                        core.out.counts[53] += 1;
+                    }
+                    if q == 0.0 {
+                        core.out.counts[38] += 1;
+                        if !c.notional.is_empty()
+                            && round_open(requested.abs(), minimum, step) * f.multiplier[i] * mark
+                                < c.notional[base + i]
+                        {
+                            core.out.counts[54] += 1;
+                        }
+                    } else {
+                        let x = futures::quote(q, i, day, m, s);
+                        if x.price.is_finite() && x.price > 0.0 {
+                            if before * q < 0.0 && used > 0.0 {
+                                core.out.counts[30] += 1;
+                            }
+                            core.orders.push((i, q, x));
+                        } else {
+                            blocked[usize::from(desired < 0.0)] = true;
+                            core.out.counts[28] += 1;
+                            core.out.add_daily(25, m.t, day, 1.0);
+                        }
+                    }
+                    if requested.abs() < desired.abs() {
+                        blocked[usize::from(desired < 0.0)] = true;
+                    }
+                } else {
                     blocked[usize::from(desired < 0.0)] = true;
                 }
-            } else {
-                blocked[usize::from(desired < 0.0)] = true;
             }
-        }
-        for (j, b) in blocked.iter().enumerate() {
-            if *b {
-                core.out.counts[1 + j] += 1;
-                core.out.daily[(7 + j) * m.t + day] += 1.0;
+            for (j, b) in blocked.iter().enumerate() {
+                if *b {
+                    core.out.counts[1 + j] += 1;
+                    core.out.add_daily(7 + j, m.t, day, 1.0);
+                }
             }
-        }
-        if blocked.iter().any(|b| *b) && s.flags[0] {
-            core.pending.push((i, w));
+            if blocked.iter().any(|b| *b) && s.flags[0] {
+                core.pending.push((i, w));
+            }
         }
     }
-    let post_v = if traded || !core.orders.is_empty() {
+    let post_v = if has_commands && (traded || !core.orders.is_empty()) {
         if traded {
             tidy(book, st);
         }
@@ -968,8 +970,21 @@ pub(super) fn trade(
         return Err(error.clone());
     }
     if !book.held.is_empty() {
-        let v = value(day, true, m, st, book);
-        if v.0 - v.1 <= v.2 * 1e-12 {
+        let maint_slice = if c.maint.is_empty() {
+            f.margin_rate
+        } else {
+            c.maint
+        };
+        let (mut equity, mut mm, mut nominal) = (st.cash, 0.0, 0.0);
+        for &i in &book.held {
+            let p = f.settlement[base + i];
+            let q = st.shares[i] * f.multiplier[i];
+            equity += q * (p - book.basis[i]);
+            let abs_notional = q.abs() * p;
+            nominal += abs_notional;
+            mm += abs_notional * rate(maint_slice, day, i, m);
+        }
+        if equity - mm <= nominal * 1e-12 {
             liquidate(core, day, 44, 0.0, m, s, st, book)?;
             fm = 0.0;
         }
@@ -1027,13 +1042,18 @@ pub(super) fn trade(
         (23, st.cash),
         (27, fm),
     ] {
-        core.out.daily[k * m.t + day] = v;
+        core.out.set_daily(k, m.t, day, v);
     }
-    core.out.daily[2 * m.t + day] = if value_before > 0.0 {
-        core.out.daily[2 * m.t + day] * 0.5 / value_before
-    } else {
-        0.0
-    };
+    if (core.out.written_daily & (1u64 << 2)) != 0 {
+        let raw_turn = core.out.daily[2 * m.t + day];
+        if raw_turn != 0.0 {
+            core.out.daily[2 * m.t + day] = if value_before > 0.0 {
+                raw_turn * 0.5 / value_before
+            } else {
+                0.0
+            };
+        }
+    }
     core.previous = st.cash;
     if let Some(p) = core.out.positions.as_mut() {
         p[base..base + m.n].copy_from_slice(st.shares);

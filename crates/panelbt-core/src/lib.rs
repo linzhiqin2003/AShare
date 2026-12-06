@@ -60,7 +60,12 @@ pub struct Settings<'a> {
 impl Settings<'_> {
     #[inline]
     fn v(&self, k: usize, day: usize) -> f64 {
-        self.vectors[k][day]
+        let slice = self.vectors[k];
+        if slice.len() == 1 {
+            slice[0]
+        } else {
+            slice[day]
+        }
     }
     #[inline]
     fn terms(&self, day: usize, buy: bool) -> FeeTerms {
@@ -84,6 +89,7 @@ pub type ExpiryEvent = (usize, usize, f64, f64, f64);
 pub struct Output {
     pub wallet: Option<wallets::Ledger>,
     pub daily: Vec<f64>,
+    pub written_daily: u64,
     pub positions: Option<Vec<f64>>,
     pub trades: Option<Vec<Trade>>,
     pub events: Vec<DelistEvent>,
@@ -97,6 +103,28 @@ pub struct Output {
     /// Rule counters; empty unless rules are configured.
     pub rule_counts: Vec<u64>,
     pub error: Option<String>,
+}
+
+impl Output {
+    /// Write a daily metric when its bit pattern is not `+0.0`, keeping untouched
+    /// planes as zero-initialized OS pages (zero page faults, zero batch copy traffic).
+    #[inline(always)]
+    pub(crate) fn set_daily(&mut self, k: usize, t: usize, day: usize, v: f64) {
+        if v.to_bits() != 0 {
+            self.daily[k * t + day] = v;
+            self.written_daily |= 1u64 << k;
+        }
+    }
+
+    /// Accumulate a nonzero delta into daily metric `k`. Skipping `0.0` preserves exact
+    /// IEEE-754 bits because `daily` starts at `+0.0` and `x + (±0.0) == x` for all `x != -0.0`.
+    #[inline(always)]
+    pub(crate) fn add_daily(&mut self, k: usize, t: usize, day: usize, v: f64) {
+        if v != 0.0 {
+            self.daily[k * t + day] += v;
+            self.written_daily |= 1u64 << k;
+        }
+    }
 }
 #[inline]
 fn cell(a: &[f64], day: usize, col: usize, m: &Market<'_>) -> f64 {
@@ -268,7 +296,7 @@ fn fill_quote<const T: bool>(
         (6, x.slip),
         (9, x.impact),
     ] {
-        out.daily[k * m.t + day] += v;
+        out.add_daily(k, m.t, day, v);
     }
     out.counts[0] += 1;
     if x.fees.commission > x.amount * s.scalars[0] + q.abs() * s.scalars[2] {
@@ -1011,6 +1039,7 @@ impl Core {
                         30 * m.t
                     }
                 ],
+                written_daily: 0,
                 positions: s.flags[1].then(|| vec![0.0; m.t * m.n]),
                 trades: s.flags[1].then(Vec::new),
                 events: Vec::new(),
@@ -1075,42 +1104,46 @@ impl Core {
         };
         // External flow is applied before corporate actions. Restricted proceeds
         // and futures collateral cannot be withdrawn; debt is never increased.
-        let available = if CLASSIC {
-            if FUT {
-                (st.cash - *fm_before).max(0.0)
-            } else {
-                st.cash.max(0.0)
-            }
-        } else {
-            let mut a = Account {
-                cash: st.cash,
-                ..Default::default()
-            };
-            for &i in &st.held {
-                a.short += (-st.shares[i]).max(0.0) * st.last[i]
-            }
-            if FUT {
-                (a.own_cash(s.flags[4]) - *fm_before).max(0.0)
-            } else {
-                a.own_cash(s.flags[4]).max(0.0)
-            }
-        };
         let requested = s.v(10, day);
-        // 两个零之间取大时 Rust 不规定结果的零号（x86 会给 -0.0，ARM 给 +0.0）：归一成 +0.0，
-        // 输出在各平台逐位相同（2026-11-14 第一次在 Linux CI 上跑，8 个逐位测试因此失败）。
-        let f = requested.max(-available);
-        *flow = if f == 0.0 { 0.0 } else { f };
-        st.cash += *flow;
-        if let Some(w) = out.wallet.as_mut() {
-            w.balance += *flow;
-        }
-        out.daily[12 * m.t + day] = *flow;
-        out.daily[13 * m.t + day] = *flow - requested;
-        if *flow != 0.0 {
-            out.counts[12] += 1;
-        }
-        if *flow > requested {
-            out.counts[13] += 1;
+        if requested == 0.0 {
+            *flow = 0.0;
+        } else {
+            let available = if CLASSIC {
+                if FUT {
+                    (st.cash - *fm_before).max(0.0)
+                } else {
+                    st.cash.max(0.0)
+                }
+            } else {
+                let mut a = Account {
+                    cash: st.cash,
+                    ..Default::default()
+                };
+                for &i in &st.held {
+                    a.short += (-st.shares[i]).max(0.0) * st.last[i]
+                }
+                if FUT {
+                    (a.own_cash(s.flags[4]) - *fm_before).max(0.0)
+                } else {
+                    a.own_cash(s.flags[4]).max(0.0)
+                }
+            };
+            // 两个零之间取大时 Rust 不规定结果的零号（x86 会给 -0.0，ARM 给 +0.0）：归一成 +0.0，
+            // 输出在各平台逐位相同（2026-11-14 第一次在 Linux CI 上跑，8 个逐位测试因此失败）。
+            let f = requested.max(-available);
+            *flow = if f == 0.0 { 0.0 } else { f };
+            st.cash += *flow;
+            if let Some(w) = out.wallet.as_mut() {
+                w.balance += *flow;
+            }
+            out.set_daily(12, m.t, day, *flow);
+            out.set_daily(13, m.t, day, *flow - requested);
+            if *flow != 0.0 {
+                out.counts[12] += 1;
+            }
+            if *flow > requested {
+                out.counts[13] += 1;
+            }
         }
         let action_start = m.action_indptr[day] as usize;
         let action_end = m.action_indptr[day + 1] as usize;
@@ -1132,8 +1165,8 @@ impl Core {
                 }
                 st.cash += d - tax;
                 out.contribution[i] += d - tax;
-                out.daily[10 * m.t + day] += d;
-                out.daily[11 * m.t + day] += tax;
+                out.add_daily(10, m.t, day, d);
+                out.add_daily(11, m.t, day, tax);
                 if m.dividend[base + i] > 0.0 {
                     out.counts[6] += 1;
                 }
@@ -1287,7 +1320,7 @@ impl Core {
                 let f = m.futures.as_ref().unwrap();
                 for &(i, w) in &requested_commands {
                     if f.kind[i] != 0 && day as i64 > f.expiry[i] && w != 0.0 {
-                        out.daily[29 * m.t + day] += 1.0;
+                        out.add_daily(29, m.t, day, 1.0);
                         out.counts[37] += 1;
                     }
                 }
@@ -1396,7 +1429,7 @@ impl Core {
             }
             if future && day as i64 > m.futures.as_ref().unwrap().expiry[i] {
                 if w != 0.0 {
-                    out.daily[29 * m.t + day] += 1.0;
+                    out.add_daily(29, m.t, day, 1.0);
                     out.counts[37] += 1;
                 }
                 continue;
@@ -1559,7 +1592,7 @@ impl Core {
                             );
                             used = q.abs();
                         } else {
-                            out.daily[25 * m.t + day] += 1.0;
+                            out.add_daily(25, m.t, day, 1.0);
                             out.counts[28] += 1;
                         }
                     }
@@ -1606,7 +1639,7 @@ impl Core {
                         if (q - requested_quantity).abs()
                             > quantity_tolerance(q, requested_quantity)
                         {
-                            out.daily[24 * m.t + day] += 1.0;
+                            out.add_daily(24, m.t, day, 1.0);
                             out.counts[27] += 1;
                         }
                         if q != 0.0 {
@@ -1637,7 +1670,7 @@ impl Core {
                             account = candidate;
                             used = q.abs();
                         } else if !x.price.is_finite() || x.price <= 0.0 {
-                            out.daily[25 * m.t + day] += 1.0;
+                            out.add_daily(25, m.t, day, 1.0);
                             out.counts[28] += 1;
                         }
                     }
@@ -1699,7 +1732,7 @@ impl Core {
                     let x = quote_any::<FUT>(q, i, day, m, s);
                     if !x.price.is_finite() || x.price <= 0.0 {
                         q = 0.0;
-                        out.daily[25 * m.t + day] += 1.0;
+                        out.add_daily(25, m.t, day, 1.0);
                         out.counts[28] += 1;
                     } else {
                         cached_quote = Some(x);
@@ -1737,11 +1770,11 @@ impl Core {
                 }
             }
             if blocked_buy {
-                out.daily[7 * m.t + day] += 1.0;
+                out.add_daily(7, m.t, day, 1.0);
                 out.counts[1] += 1;
             }
             if blocked_sell {
-                out.daily[8 * m.t + day] += 1.0;
+                out.add_daily(8, m.t, day, 1.0);
                 out.counts[2] += 1;
             }
             if (blocked_buy || blocked_sell) && s.flags[0] && !forced {
@@ -1873,7 +1906,7 @@ impl Core {
                 let fee = -v * cell(s.borrow, day, i, m);
                 st.cash -= fee;
                 out.contribution[i] -= fee;
-                out.daily[19 * m.t + day] += fee;
+                out.add_daily(19, m.t, day, fee);
                 if fee > 0.0 {
                     out.counts[21] += 1;
                 }
@@ -1984,23 +2017,34 @@ impl Core {
             (22, if *call { 1.0 } else { 0.0 }),
             (23, equity),
         ] {
-            out.daily[k * m.t + day] = v;
+            out.set_daily(k, m.t, day, v);
         }
         if FUT {
-            out.daily[27 * m.t + day] = closing_fm;
+            out.set_daily(27, m.t, day, closing_fm);
         }
-        out.daily[2 * m.t + day] = if value > 0.0 {
-            out.daily[2 * m.t + day] * 0.5 / value
-        } else {
-            0.0
-        };
+        if (out.written_daily & (1u64 << 2)) != 0 {
+            let raw_turn = out.daily[2 * m.t + day];
+            if raw_turn != 0.0 {
+                out.daily[2 * m.t + day] = if value > 0.0 {
+                    raw_turn * 0.5 / value
+                } else {
+                    0.0
+                };
+            }
+        }
         *previous = equity;
         if let Some(p) = out.positions.as_mut() {
             p[base..base + m.n].copy_from_slice(st.shares);
         }
     }
     fn reset(&mut self, m: &Market<'_>, s: &Settings<'_>, track: bool) {
-        self.out.daily.fill(0.0);
+        let mut mask = self.out.written_daily;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.out.daily[k * m.t..(k + 1) * m.t].fill(0.0);
+        }
+        self.out.written_daily = 0;
         self.out.contribution.fill(0.0);
         self.out.counts = [0; COUNTS];
         self.out.events.clear();
@@ -2354,6 +2398,226 @@ pub fn run_batch(
     })
 }
 
+/// Constant-memory scalar summary across K strategies (no (K, T) daily tensors).
+pub struct SummaryBatchOutput {
+    pub crypto: bool,
+    pub count_len: usize,
+    pub final_nav: Vec<f64>,
+    pub final_unit_nav: Vec<f64>,
+    pub final_equity: Vec<f64>,
+    pub final_cash: Vec<f64>,
+    pub max_drawdown: Vec<f64>,
+    pub return_mean: Vec<f64>,
+    pub return_std: Vec<f64>,
+    pub total_turnover: Vec<f64>,
+    pub total_commission: Vec<f64>,
+    pub total_tax: Vec<f64>,
+    pub total_other_fee: Vec<f64>,
+    pub total_slippage: Vec<f64>,
+    pub total_impact: Vec<f64>,
+    pub total_funding: Vec<f64>,
+    pub total_clearance_fee: Vec<f64>,
+    pub total_bankruptcy_deficit: Vec<f64>,
+    pub counts: Vec<i64>,
+    pub error: Option<String>,
+}
+
+/// Run K strategies using per-thread scratch and return only per-strategy scalar summaries.
+/// Executes the exact same accounting kernel as `run_batch_packed` without allocating (K, T) tensors.
+pub fn run_batch_summary(
+    m: &Market<'_>,
+    targets: &[Targets<'_>],
+    s: &Settings<'_>,
+    threads: usize,
+) -> Result<SummaryBatchOutput, rayon::ThreadPoolBuildError> {
+    let k = targets.len();
+    let t = m.t;
+    let crypto = m.futures.as_ref().is_some_and(|f| f.crypto.is_some());
+    let count_len = if crypto { COUNTS } else { 39 };
+    let mut final_nav = vec![1.0; k];
+    let mut final_unit_nav = vec![1.0; k];
+    let mut final_equity = vec![s.scalars[5]; k];
+    let mut final_cash = vec![s.scalars[5]; k];
+    let mut max_drawdown = vec![0.0; k];
+    let mut return_mean = vec![0.0; k];
+    let mut return_std = vec![0.0; k];
+    let mut total_turnover = vec![0.0; k];
+    let mut total_commission = vec![0.0; k];
+    let mut total_tax = vec![0.0; k];
+    let mut total_other_fee = vec![0.0; k];
+    let mut total_slippage = vec![0.0; k];
+    let mut total_impact = vec![0.0; k];
+    let mut total_funding = vec![0.0; k];
+    let mut total_clearance_fee = vec![0.0; k];
+    let mut total_bankruptcy_deficit = vec![0.0; k];
+    let mut counts = vec![0i64; k * count_len];
+    let mut errors: Vec<Option<String>> = vec![None; k];
+
+    if k > 0 {
+        let has_rules = s.rules.is_some();
+        let any_track = has_rules || targets.iter().any(|p| !p.limits.is_empty());
+        let fut = m.futures.is_some();
+        let classic_spot = s.flags[6] && !fut;
+        // Disable per-fill trade and position recording in summary mode.
+        let mut flags_no_record = s.flags.to_vec();
+        flags_no_record[1] = false;
+        let s_summary = Settings {
+            vectors: s.vectors,
+            scalars: s.scalars,
+            flags: &flags_no_record,
+            slippage: s.slippage,
+            impact: s.impact,
+            borrow: s.borrow,
+            rules: s.rules,
+        };
+
+        let summarize_one =
+            |sc: &mut RunScratch, idx: usize| -> Result<([f64; 16], Vec<i64>), String> {
+                sc.reset(m, &s_summary, any_track);
+                run_into_scratch(m, &targets[idx], &s_summary, sc, None);
+                let o = &mut sc.core.out;
+                if let Some(err) = o.error.take() {
+                    return Err(err);
+                }
+                let w = o.written_daily;
+                let plane_sum = |plane: usize| -> f64 {
+                    if (w & (1u64 << plane)) == 0 {
+                        0.0
+                    } else {
+                        o.daily[plane * t..(plane + 1) * t].iter().sum()
+                    }
+                };
+                let (f_nav, f_unav, f_eq, f_cash, mdd, r_mean, r_std) = if t > 0 {
+                    let nav_row = &o.daily[..t];
+                    let unav_row = &o.daily[16 * t..17 * t];
+                    let ret_row = &o.daily[15 * t..16 * t];
+                    let mut peak = 1.0f64;
+                    let mut dd = 0.0f64;
+                    for &u in unav_row {
+                        if u > peak {
+                            peak = u;
+                        }
+                        if peak > 0.0 {
+                            let cur = 1.0 - u / peak;
+                            if cur > dd {
+                                dd = cur;
+                            }
+                        }
+                    }
+                    let mean = if (w & (1u64 << 15)) == 0 {
+                        0.0
+                    } else {
+                        ret_row.iter().sum::<f64>() / t as f64
+                    };
+                    let std = if t > 1 && (w & (1u64 << 15)) != 0 {
+                        let var: f64 = ret_row.iter().map(|&r| (r - mean) * (r - mean)).sum();
+                        (var / (t - 1) as f64).sqrt()
+                    } else {
+                        0.0
+                    };
+                    (
+                        nav_row[t - 1],
+                        unav_row[t - 1],
+                        o.daily[23 * t + t - 1],
+                        o.daily[t + t - 1],
+                        dd,
+                        mean,
+                        std,
+                    )
+                } else {
+                    (1.0, 1.0, s.scalars[5], s.scalars[5], 0.0, 0.0, 0.0)
+                };
+                let vals = [
+                    f_nav,
+                    f_unav,
+                    f_eq,
+                    f_cash,
+                    mdd,
+                    r_mean,
+                    r_std,
+                    plane_sum(2),
+                    plane_sum(3),
+                    plane_sum(4),
+                    plane_sum(5),
+                    plane_sum(6),
+                    plane_sum(9),
+                    if crypto { plane_sum(30) } else { 0.0 },
+                    if crypto { plane_sum(31) } else { 0.0 },
+                    if crypto { plane_sum(32) } else { 0.0 },
+                ];
+                let cnt: Vec<i64> = o.counts[..count_len].iter().map(|&c| c as i64).collect();
+                Ok((vals, cnt))
+            };
+
+        type StrategySummary = ([f64; 16], Vec<i64>);
+        let results: Vec<Result<StrategySummary, String>> = if threads == 1 || k == 1 {
+            let mut sc = RunScratch::new(m, &s_summary, any_track, fut, classic_spot);
+            (0..k).map(|idx| summarize_one(&mut sc, idx)).collect()
+        } else {
+            with_pool(threads, k, || {
+                (0..k)
+                    .into_par_iter()
+                    .map_init(
+                        || RunScratch::new(m, &s_summary, any_track, fut, classic_spot),
+                        |sc, idx| summarize_one(sc, idx),
+                    )
+                    .collect()
+            })?
+        };
+
+        for (idx, res) in results.into_iter().enumerate() {
+            match res {
+                Ok((v, cnt)) => {
+                    final_nav[idx] = v[0];
+                    final_unit_nav[idx] = v[1];
+                    final_equity[idx] = v[2];
+                    final_cash[idx] = v[3];
+                    max_drawdown[idx] = v[4];
+                    return_mean[idx] = v[5];
+                    return_std[idx] = v[6];
+                    total_turnover[idx] = v[7];
+                    total_commission[idx] = v[8];
+                    total_tax[idx] = v[9];
+                    total_other_fee[idx] = v[10];
+                    total_slippage[idx] = v[11];
+                    total_impact[idx] = v[12];
+                    total_funding[idx] = v[13];
+                    total_clearance_fee[idx] = v[14];
+                    total_bankruptcy_deficit[idx] = v[15];
+                    counts[idx * count_len..(idx + 1) * count_len].copy_from_slice(&cnt);
+                }
+                Err(err) => {
+                    errors[idx] = Some(err);
+                }
+            }
+        }
+    }
+
+    let error = errors.into_iter().flatten().next();
+    Ok(SummaryBatchOutput {
+        crypto,
+        count_len,
+        final_nav,
+        final_unit_nav,
+        final_equity,
+        final_cash,
+        max_drawdown,
+        return_mean,
+        return_std,
+        total_turnover,
+        total_commission,
+        total_tax,
+        total_other_fee,
+        total_slippage,
+        total_impact,
+        total_funding,
+        total_clearance_fee,
+        total_bankruptcy_deficit,
+        counts,
+        error,
+    })
+}
+
 /// Run K strategies into pre-allocated typed contiguous batch tensors using per-thread scratch.
 pub fn run_batch_packed(
     m: &Market<'_>,
@@ -2486,20 +2750,27 @@ pub fn run_batch_packed(
                 *slot.err_slot = Some(err);
                 return;
             }
+            let written = o.written_daily;
             for (dst, &src_idx) in slot.f64_rows.iter_mut().zip(f64_idx) {
-                dst.copy_from_slice(&o.daily[src_idx * t..(src_idx + 1) * t]);
-            }
-            for (dst, &src_idx) in slot.i64_rows.iter_mut().zip(&I64_DAILY) {
-                for (d, &v) in dst.iter_mut().zip(&o.daily[src_idx * t..(src_idx + 1) * t]) {
-                    *d = v as i64;
+                if (written & (1u64 << src_idx)) != 0 {
+                    dst.copy_from_slice(&o.daily[src_idx * t..(src_idx + 1) * t]);
                 }
             }
-            for (d, &v) in slot
-                .margin_row
-                .iter_mut()
-                .zip(&o.daily[BOOL_DAILY * t..(BOOL_DAILY + 1) * t])
-            {
-                *d = v != 0.0;
+            for (dst, &src_idx) in slot.i64_rows.iter_mut().zip(&I64_DAILY) {
+                if (written & (1u64 << src_idx)) != 0 {
+                    for (d, &v) in dst.iter_mut().zip(&o.daily[src_idx * t..(src_idx + 1) * t]) {
+                        *d = v as i64;
+                    }
+                }
+            }
+            if (written & (1u64 << BOOL_DAILY)) != 0 {
+                for (d, &v) in slot
+                    .margin_row
+                    .iter_mut()
+                    .zip(&o.daily[BOOL_DAILY * t..(BOOL_DAILY + 1) * t])
+                {
+                    *d = v != 0.0;
+                }
             }
             slot.contrib_row.copy_from_slice(&o.contribution);
             for (d, &c) in slot.counts_row.iter_mut().zip(&o.counts[..count_len]) {
@@ -2613,6 +2884,7 @@ impl Stepper {
                 out: Output {
                     wallet: None,
                     daily: Vec::new(),
+                    written_daily: 0,
                     positions: None,
                     trades: None,
                     events: Vec::new(),
@@ -2778,6 +3050,7 @@ impl Stepper {
         self.core.flow = actual;
         self.core.out.daily[12 * m.t + self.day] = actual;
         self.core.out.daily[13 * m.t + self.day] = actual - requested;
+        self.core.out.written_daily |= (1u64 << 12) | (1u64 << 13);
         self.core.out.counts[12] += u64::from(actual != 0.0);
         self.core.out.counts[13] += u64::from(actual != requested);
         Ok(())
@@ -3071,6 +3344,7 @@ impl Stepper {
         self.core.out = Output {
             wallet,
             daily,
+            written_daily: u64::MAX,
             positions,
             trades,
             events,

@@ -20,6 +20,20 @@ from .storage import RawStore, digest, encoded
 from .timeutil import DAY, HOUR, iso, millis, month_end, months
 
 MINUTE = 60_000
+INTERVALS = {
+    "1m": MINUTE,
+    "3m": 3 * MINUTE,
+    "5m": 5 * MINUTE,
+    "15m": 15 * MINUTE,
+    "30m": 30 * MINUTE,
+    "1h": HOUR,
+    "2h": 2 * HOUR,
+    "4h": 4 * HOUR,
+    "6h": 6 * HOUR,
+    "8h": 8 * HOUR,
+    "12h": 12 * HOUR,
+    "1d": DAY,
+}
 DEFINITION = "crypto-minute-v1"
 KINDS = {"klines": "klines", "mark": "markPriceKlines", "index": "indexPriceKlines"}
 PRICES = ("open", "high", "low", "close")
@@ -483,16 +497,53 @@ def bars(symbol, market, kind, start, end, *, root=None, version=None):
     )
 
 
-def aggregate_hourly(frame):
-    """保留不足 60 根的小时并标 complete=False；绝不冒充完整小时。"""
+def parse_interval(interval):
+    """解析合法 K 线周期为毫秒：支持 '1m'/'5m'/'15m'/'30m'/'1h'/'4h'/'1d' 或整除日长的分钟倍数。"""
+    if isinstance(interval, str):
+        key = interval.strip().lower()
+        if key in INTERVALS:
+            return INTERVALS[key]
+        raise ValueError(f"不支持的周期 {interval!r}；可选 {tuple(INTERVALS)}")
+    if (
+        isinstance(interval, int)
+        and not isinstance(interval, bool)
+        and interval >= MINUTE
+        and interval % MINUTE == 0
+        and DAY % interval == 0
+    ):
+        return interval
+    raise ValueError("周期须为 '5m'/'1h' 等标识或能整除 1 天的正分钟毫秒数")
+
+
+def aggregate(frame, interval="5m"):
+    """按任意分钟倍数周期聚合；保留不足整周期的 bar 并标 complete=False，绝不冒充完整 bar。"""
+    bar_ms = parse_interval(interval)
+    expected = bar_ms // MINUTE
     times = frame["open_time"]
     if times.n_unique() != frame.height or (times % MINUTE != 0).any():
         raise ValueError("聚合输入含重复或非分钟网格")
     fields = [f for f in VOLUMES if f in frame.columns]
+    if frame.is_empty():
+        schema = {
+            "time": pl.Int64,
+            **dict.fromkeys(PRICES, pl.Float64),
+            **{f: SCHEMA[f] for f in fields},
+            "minutes": pl.UInt32,
+            "complete": pl.Boolean,
+        }
+        return pl.DataFrame(schema=schema)
+    ordered = frame if times.is_sorted() else frame.sort("open_time")
+    if expected == 1:
+        return ordered.select(
+            pl.col("open_time").alias("time"),
+            *PRICES,
+            *fields,
+            pl.lit(1, dtype=pl.UInt32).alias("minutes"),
+            pl.lit(True).alias("complete"),
+        )
     return (
-        frame.sort("open_time")
-        .with_columns(((pl.col("open_time") // HOUR) * HOUR).alias("time"))
-        .group_by("time")
+        ordered.with_columns(((pl.col("open_time") // bar_ms) * bar_ms).alias("time"))
+        .group_by("time", maintain_order=True)
         .agg(
             pl.col("open").first(),
             pl.col("high").max(),
@@ -501,9 +552,25 @@ def aggregate_hourly(frame):
             *[pl.col(f).sum() for f in fields],
             pl.len().alias("minutes"),
         )
-        .with_columns((pl.col("minutes") == 60).alias("complete"))
-        .sort("time")
+        .with_columns((pl.col("minutes") == expected).alias("complete"))
     )
+
+
+def resampled_bars(
+    symbol, market, kind, start, end, *, interval="5m", root=None, version=None
+):
+    """按需读取左闭右开区间 1m 分钟线并聚合为指定周期（默认 5m）。起止须对齐周期网格。"""
+    bar_ms = parse_interval(interval)
+    start_ms, end_ms = millis(start), millis(end)
+    if start_ms % bar_ms or end_ms % bar_ms:
+        raise ValueError(f"起止须对齐 {interval} 网格")
+    frame = bars(symbol, market, kind, start_ms, end_ms, root=root, version=version)
+    return aggregate(frame, interval=bar_ms)
+
+
+def aggregate_hourly(frame):
+    """保留不足 60 根的小时并标 complete=False；绝不冒充完整小时。"""
+    return aggregate(frame, interval="1h")
 
 
 def status(*, root=None, version=None):

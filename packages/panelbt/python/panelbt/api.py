@@ -23,12 +23,38 @@ from .models import (
     Market,
     Result,
     Rules,
+    SummaryBatchResult,
     Targets,
     Trade,
     TradeReason,
     array,
     vector,
 )
+
+
+def _time_vector(value, t, name, *, nonnegative=True):
+    """Keep large scalar time-series parameters length-1 to avoid O(T) allocations."""
+    try:
+        a = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{name}: expected a numeric scalar or length {t} vector"
+        ) from exc
+    if a.ndim == 0:
+        v = float(a)
+        if not np.isfinite(v) or (nonnegative and v < 0):
+            kind = "nonnegative " if nonnegative else ""
+            raise ValueError(f"{name}: expected finite {kind}values")
+        result = np.full(t if t <= 64 else 1, v, dtype=np.float64)
+        result.flags.writeable = False
+        return result
+    a = array(a, name, np.float64, 1)
+    if a.shape != (t,):
+        raise ValueError(f"{name}: expected scalar or length {t}")
+    if not np.isfinite(a).all() or (nonnegative and (a < 0).any()):
+        kind = "nonnegative " if nonnegative else ""
+        raise ValueError(f"{name}: expected finite {kind}values")
+    return a
 
 
 def _panel(value, t, n, name, *, optional=False):
@@ -203,7 +229,7 @@ def _prepare(
     if margin.margin_call not in ("liquidate", "record"):
         raise ValueError("margin_call: expected liquidate or record")
     vectors = [
-        vector(getattr(costs, k), t, k)
+        _time_vector(getattr(costs, k), t, k)
         for k in (
             "tax_sell",
             "tax_buy",
@@ -218,19 +244,14 @@ def _prepare(
         vector(config.qty_step, n, "qty_step"),
     ]
     vectors += [
-        vector(getattr(config, k), t, k) for k in ("dividend_tax_rate", "cash_rate")
+        _time_vector(getattr(config, k), t, k)
+        for k in ("dividend_tax_rate", "cash_rate")
     ]
     if (vectors[8] > 1).any():
         raise ValueError("dividend_tax_rate: expected [0, 1]")
-    flow = np.asarray(config.cash_flow, dtype=float)
-    if flow.ndim == 0:
-        flow = np.full(t, flow)
-    flow = array(flow, "cash_flow", np.float64, 1)
-    if flow.shape != (t,) or not np.isfinite(flow).all():
-        raise ValueError("cash_flow: expected finite length T")
-    vectors += [flow]
+    vectors += [_time_vector(config.cash_flow, t, "cash_flow", nonnegative=False)]
     vectors += [
-        vector(getattr(margin, k), t, k)
+        _time_vector(getattr(margin, k), t, k)
         for k in (
             "long_initial",
             "short_initial",
@@ -477,6 +498,53 @@ def run_batch(
         _validated(market, targets),
         bool(market.futures and market.futures.has_crypto),
         bool(market.futures and market.futures.liquidation),
+    )
+
+
+def run_batch_summary(
+    market: Market,
+    targets: Sequence[Targets],
+    costs: Costs | None = None,
+    config: Config | None = None,
+    threads: int = 0,
+) -> SummaryBatchResult:
+    """Run K strategies in constant memory and return per-strategy scalar summaries.
+
+    Executes the exact same kernel as `run_batch` without allocating (K, T) daily
+    arrays, ideal for large parameter sweeps on long intraday panels (e.g. 5m crypto).
+    """
+    if not isinstance(threads, int) or isinstance(threads, bool) or threads < 0:
+        raise ValueError("threads: expected nonnegative integer")
+    config = config or Config()
+    crypto = bool(market.futures and market.futures.has_crypto)
+    raw = _core.run_batch_summary(
+        *_prepare(market, targets, costs or Costs(), config),
+        *_checks(targets, config),
+        threads,
+        _rule_args(market, targets, config),
+    )
+    counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
+    counts = raw["counts"]
+    return SummaryBatchResult(
+        final_nav=raw["final_nav"],
+        final_unit_nav=raw["final_unit_nav"],
+        final_equity=raw["final_equity"],
+        final_cash=raw["final_cash"],
+        max_drawdown=raw["max_drawdown"],
+        return_mean=raw["return_mean"],
+        return_std=raw["return_std"],
+        total_turnover=raw["total_turnover"],
+        total_commission=raw["total_commission"],
+        total_tax=raw["total_tax"],
+        total_other_fee=raw["total_other_fee"],
+        total_slippage=raw["total_slippage"],
+        total_impact=raw["total_impact"],
+        total_funding=raw["total_funding"] if crypto else None,
+        total_clearance_fee=raw["total_clearance_fee"] if crypto else None,
+        total_bankruptcy_deficit=raw["total_bankruptcy_deficit"] if crypto else None,
+        diagnostics={k: counts[:, i] for i, k in enumerate(COUNTERS)},
+        coverage={k: counts[:, len(COUNTERS) + i] for i, k in enumerate(counters)},
+        inputs_validated=_validated(market, targets),
     )
 
 

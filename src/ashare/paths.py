@@ -40,6 +40,7 @@ DATASETS = MappingProxyType(
         "crypto": Dataset(False, "CRYPTO_DATA_ROOT"),
         "crypto_minute": Dataset(False),
         "crypto_metrics": Dataset(False),
+        "crypto_btc5m": Dataset(False),
         "ml": Dataset(True, "ASHARE_ML_DIR"),
         "hk": Dataset(True),
         "us": Dataset(True),

@@ -2,7 +2,7 @@
 
 from . import markets
 from ._numpy_compat import check_reduction_order as _check_reduction_order
-from .api import run, run_batch
+from .api import run, run_batch, run_batch_summary
 from .futures import HedgeRoundingWarning
 from .futures_book import FuturesAccount, FuturesBook
 from .group_weights import (
@@ -21,6 +21,7 @@ from .models import (
     Market,
     Result,
     Rules,
+    SummaryBatchResult,
     Targets,
     Trade,
     TradeReason,
@@ -49,6 +50,7 @@ __all__ = [
     "MarginModel",
     "Result",
     "Rules",
+    "SummaryBatchResult",
     "Simulator",
     "State",
     "Targets",
@@ -57,6 +59,7 @@ __all__ = [
     "markets",
     "run",
     "run_batch",
+    "run_batch_summary",
     "run_weights",
     "run_weights_batch",
     "run_group_weights",

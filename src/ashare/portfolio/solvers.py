@@ -5,6 +5,7 @@ import numpy as np
 import osqp
 
 from .canonical import canonicalize, structure_key
+from .problem import violations, weight_bounds
 from .reference import CvxpySession
 
 
@@ -72,6 +73,38 @@ class SolverSession:
             self.canonical_key = key
             self.clarabel_solvers.clear()
         data = self.canonical
+        if data.nf == 0:
+            lower_abs, _ = weight_bounds(p)
+            w = lower_abs.copy()
+            max_v = max(violations(p, w).values(), default=0.0)
+            if max_v <= max(tolerance * 100.0, 1e-9):
+                return (
+                    w,
+                    "optimal",
+                    {
+                        "primal_residual": float(max_v),
+                        "dual_residual": 0.0,
+                        "gap": 0.0,
+                        "iterations": 0,
+                        "vectors_only": vectors_only,
+                        "reused": False,
+                        "numerical_statuses": ["Solved"],
+                    },
+                )
+            infeas = "infeasible" if self.backend == "osqp" else "PrimalInfeasible"
+            return (
+                None,
+                infeas,
+                {
+                    "primal_residual": float(max_v),
+                    "dual_residual": 0.0,
+                    "gap": 0.0,
+                    "iterations": 0,
+                    "vectors_only": vectors_only,
+                    "reused": False,
+                    "numerical_statuses": [infeas],
+                },
+            )
         if self.backend == "rust":
             import portopt
 
@@ -84,9 +117,7 @@ class SolverSession:
                 tolerance,
             )
             return (
-                np.asarray(x[: data.n]) / data.n + p.benchmark
-                if status == "Solved"
-                else None,
+                data.reconstruct(x, p) if status == "Solved" else None,
                 "optimal" if status == "Solved" else status,
                 {
                     "primal_residual": rp,
@@ -138,9 +169,7 @@ class SolverSession:
                 if status in ("Solved", "PrimalInfeasible", "DualInfeasible"):
                     break
             return (
-                np.array(sol.x[: data.n]) / data.n + p.benchmark
-                if status == "Solved"
-                else None,
+                data.reconstruct(sol.x, p) if status == "Solved" else None,
                 "optimal" if status == "Solved" else status,
                 {
                     "primal_residual": sol.r_prim,
@@ -192,7 +221,7 @@ class SolverSession:
         sol = self.solver.solve(raise_error=False)
         status = sol.info.status
         return (
-            sol.x[: data.n] / data.n + p.benchmark if status == "solved" else None,
+            data.reconstruct(sol.x, p) if status == "solved" else None,
             "optimal"
             if status == "solved"
             else ("infeasible" if status == "primal infeasible" else status),

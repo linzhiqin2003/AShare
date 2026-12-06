@@ -193,11 +193,11 @@ impl Book<'_> {
             self.held.push(i);
             self.seen = true;
         }
-        out.daily[2 * m.t + day] += x.amount;
-        out.daily[3 * m.t + day] += x.fees.commission;
-        out.daily[6 * m.t + day] += x.slip;
-        out.daily[9 * m.t + day] += x.impact;
-        out.daily[26 * m.t + day] += pnl;
+        out.add_daily(2, m.t, day, x.amount);
+        out.add_daily(3, m.t, day, x.fees.commission);
+        out.add_daily(6, m.t, day, x.slip);
+        out.add_daily(9, m.t, day, x.impact);
+        out.add_daily(26, m.t, day, pnl);
         out.counts[0] += 1;
         if carry {
             out.counts[8] += 1;
@@ -247,7 +247,7 @@ impl Book<'_> {
             let pnl = futures_variation(shares[i], f.multiplier[i], self.basis[i], settlement);
             *cash += pnl;
             out.contribution[i] += pnl;
-            out.daily[26 * m.t + day] += pnl;
+            out.add_daily(26, m.t, day, pnl);
             self.basis[i] = settlement;
             if day as i64 == f.expiry[i] {
                 let qty = shares[i];
@@ -263,8 +263,8 @@ impl Book<'_> {
                 }
                 *cash -= fee;
                 out.contribution[i] -= fee;
-                out.daily[5 * m.t + day] += fee;
-                out.daily[28 * m.t + day] += fee;
+                out.add_daily(5, m.t, day, fee);
+                out.add_daily(28, m.t, day, fee);
                 out.expiries.push((day, i, qty, settlement, fee));
                 out.counts[36] += 1;
                 shares[i] = 0.0;
@@ -274,23 +274,25 @@ impl Book<'_> {
             }
         }
         self.held.retain(|&i| shares[i] != 0.0);
-        if C && let Some(c) = &f.crypto {
+        if C && let Some(c) = &f.crypto
+            && !c.funding.is_empty()
+        {
             for &i in &self.held {
-                if !c.funding.is_empty() {
-                    let per = c.funding[base + i];
-                    if !per.is_finite() {
-                        out.error = Some(format!(
-                            "funding: missing held value at row {day}, column {i}"
-                        ));
-                        break;
-                    }
+                let per = c.funding[base + i];
+                if !per.is_finite() {
+                    out.error = Some(format!(
+                        "funding: missing held value at row {day}, column {i}"
+                    ));
+                    break;
+                }
+                if per != 0.0 {
                     let paid = shares[i] * per;
                     *cash -= paid;
                     if let Some(w) = out.wallet.as_mut() {
                         w.balance -= paid;
                     }
                     out.contribution[i] -= paid;
-                    out.daily[30 * m.t + day] += paid;
+                    out.add_daily(30, m.t, day, paid);
                     if paid > 0.0 {
                         out.counts[39] += 1;
                     }

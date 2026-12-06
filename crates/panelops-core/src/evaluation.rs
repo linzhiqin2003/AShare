@@ -3,19 +3,39 @@ use super::{Panel, correlation};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
-fn order(pan: Panel<'_>, t: usize) -> Vec<usize> {
-    let mut pairs: Vec<_> = (0..pan.n)
-        .filter(|&j| pan.x(t * pan.n + j).is_finite())
-        .map(|j| (super::order_key(pan.x[t * pan.n + j]), j))
-        .collect();
-    pairs.sort_unstable();
-    pairs.into_iter().map(|(_, j)| j).collect()
+fn order(
+    pan: Panel<'_>,
+    t: usize,
+    pairs: &mut Vec<(u64, usize)>,
+    radix: &mut Vec<(u64, usize)>,
+) -> Vec<usize> {
+    pairs.clear();
+    pairs.extend(
+        (0..pan.n)
+            .filter(|&j| pan.x(t * pan.n + j).is_finite())
+            .map(|j| (super::order_key(pan.x[t * pan.n + j]), j)),
+    );
+    super::radix_sort_pairs(pairs, radix);
+    pairs.iter().map(|&(_, j)| j).collect()
 }
-fn labels(pan: Panel<'_>, t: usize, q: usize) -> Vec<usize> {
-    let ids = order(pan, t);
+fn labels(
+    pan: Panel<'_>,
+    t: usize,
+    q: usize,
+    pairs: &mut Vec<(u64, usize)>,
+    radix: &mut Vec<(u64, usize)>,
+) -> Vec<usize> {
+    pairs.clear();
+    pairs.extend(
+        (0..pan.n)
+            .filter(|&j| pan.x(t * pan.n + j).is_finite())
+            .map(|j| (super::order_key(pan.x[t * pan.n + j]), j)),
+    );
+    super::radix_sort_pairs(pairs, radix);
     let mut labels = vec![usize::MAX; pan.n];
-    for (i, &j) in ids.iter().enumerate() {
-        labels[j] = i * q / ids.len();
+    let count = pairs.len();
+    for (i, &(_, j)) in pairs.iter().enumerate() {
+        labels[j] = i * q / count;
     }
     labels
 }
@@ -51,10 +71,12 @@ pub fn autocorr(pan: Panel<'_>, periods: usize, rank: bool) -> Vec<f64> {
         .for_each(|(block, dest)| {
             let start = block * chunk;
             let cached = rank && periods > 0 && periods <= 32.min(chunk);
+            let mut pairs = Vec::with_capacity(pan.n);
+            let mut radix = Vec::with_capacity(pan.n);
             let mut orders = VecDeque::new();
             if cached {
                 for t in start.saturating_sub(periods)..start {
-                    orders.push_back(order(pan, t));
+                    orders.push_back(order(pan, t, &mut pairs, &mut radix));
                 }
             }
             let mut common = vec![false; pan.n];
@@ -62,7 +84,11 @@ pub fn autocorr(pan: Panel<'_>, periods: usize, rank: bool) -> Vec<f64> {
             let (mut x, mut y) = (Vec::with_capacity(pan.n), Vec::with_capacity(pan.n));
             for (offset, z) in dest.iter_mut().enumerate() {
                 let t = start + offset;
-                let now = if rank { order(pan, t) } else { Vec::new() };
+                let now = if rank {
+                    order(pan, t, &mut pairs, &mut radix)
+                } else {
+                    Vec::new()
+                };
                 if t >= periods {
                     let old = t - periods;
                     for (j, c) in common.iter_mut().enumerate() {
@@ -75,7 +101,7 @@ pub fn autocorr(pan: Panel<'_>, periods: usize, rank: bool) -> Vec<f64> {
                         } else if cached {
                             orders.front().unwrap()
                         } else {
-                            previous = order(pan, old);
+                            previous = order(pan, old, &mut pairs, &mut radix);
                             &previous
                         };
                         rank_subset(pan, t, &now, &common, &mut rx);
@@ -113,16 +139,18 @@ pub fn turnover(pan: Panel<'_>, q: usize, periods: usize) -> Vec<f64> {
         .for_each(|(block, rows)| {
             let start = block * chunk;
             let cached = periods > 0 && periods <= 32.min(chunk);
+            let mut pairs = Vec::with_capacity(pan.n);
+            let mut radix = Vec::with_capacity(pan.n);
             let mut past = VecDeque::new();
             if cached {
                 for t in start.saturating_sub(periods)..start {
-                    past.push_back(labels(pan, t, q));
+                    past.push_back(labels(pan, t, q, &mut pairs, &mut radix));
                 }
             }
             let (mut count, mut retained) = (vec![0usize; q], vec![0usize; q]);
             for (offset, row) in rows.chunks_mut(q).enumerate() {
                 let t = start + offset;
-                let now = labels(pan, t, q);
+                let now = labels(pan, t, q, &mut pairs, &mut radix);
                 if t >= periods {
                     let previous;
                     let old = if periods == 0 {
@@ -130,7 +158,7 @@ pub fn turnover(pan: Panel<'_>, q: usize, periods: usize) -> Vec<f64> {
                     } else if cached {
                         past.front().unwrap()
                     } else {
-                        previous = labels(pan, t - periods, q);
+                        previous = labels(pan, t - periods, q, &mut pairs, &mut radix);
                         &previous
                     };
                     count.fill(0);
@@ -187,14 +215,14 @@ pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
         .zip(tied.par_chunks_mut(n))
         .enumerate()
         .map_init(
-            Vec::new,
-            |pairs: &mut Vec<(u64, u32)>, (day, (row, ties))| {
+            || (Vec::<(u64, u32)>::new(), Vec::<(u64, u32)>::new()),
+            |(pairs, radix), (day, (row, ties))| {
                 pairs.clear();
                 pairs.extend((0..n).filter_map(|j| {
                     let y = returns.x(day * n + j);
                     y.is_finite().then(|| (super::order_key(y), j as u32))
                 }));
-                pairs.sort_unstable_by_key(|p| p.0);
+                super::radix_sort_pairs(pairs, radix);
                 for (k, &(key, j)) in pairs.iter().enumerate() {
                     row[k] = j;
                     ties[k] = k > 0 && pairs[k - 1].0 == key;
@@ -219,6 +247,7 @@ struct OrderedScratch {
     x: Vec<f64>,
     y: Vec<f64>,
     ids: Vec<(u64, usize)>,
+    radix: Vec<(u64, usize)>,
 }
 
 /// Daily rank IC against pre-sorted returns; equals `ic(.., rank=true)` bit for bit.
@@ -271,7 +300,7 @@ pub fn rank_ic_ordered(scores: &[f64], returns: &ReturnOrder) -> Vec<f64> {
                         s.y.push(s.ry[j]);
                     }
                 }
-                super::rank_in_place(&mut s.x, &mut s.ids, false);
+                super::rank_in_place(&mut s.x, &mut s.ids, &mut s.radix, false);
             }
             super::correlation(&s.x, &s.y)
         })

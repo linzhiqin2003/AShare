@@ -10,6 +10,7 @@ use super::{
 };
 
 /// Rule configuration. Percentages have length 0 (off), 1, N or T×N.
+#[derive(Clone, Copy)]
 pub struct Rules<'a> {
     pub open: &'a [f64],
     pub high: &'a [f64],

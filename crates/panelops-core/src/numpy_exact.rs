@@ -109,6 +109,7 @@ pub struct RowOps {
     y: Vec<f64>,
     ids: Vec<usize>,
     order: Vec<(u64, usize)>,
+    radix: Vec<(u64, usize)>,
     totals: Vec<f64>,
     counts: Vec<usize>,
     touched: Vec<usize>,
@@ -255,7 +256,9 @@ impl RowOps {
                 .filter(|(_, v)| !v.is_nan())
                 .map(|(j, &v)| (super::order_key(if descending { -v } else { v }), j)),
         );
-        self.order.sort_unstable(); // Secondary column key gives stable ties.
+        // Input column indices are strictly ascending; stable LSD radix sort preserves
+        // ascending column order for ties in O(N).
+        super::radix_sort_pairs(&mut self.order, &mut self.radix);
         let count = self.order.len();
         if count == 0 {
             return true;

@@ -906,6 +906,31 @@ class Result:
         return pd.DataFrame({k: getattr(self, k) for k in names}, index=index)
 
 
+@dataclass(frozen=True)
+class SummaryBatchResult:
+    """Per-strategy scalar summaries returned by `run_batch_summary`."""
+
+    final_nav: FloatArray
+    final_unit_nav: FloatArray
+    final_equity: FloatArray
+    final_cash: FloatArray
+    max_drawdown: FloatArray
+    return_mean: FloatArray
+    return_std: FloatArray
+    total_turnover: FloatArray
+    total_commission: FloatArray
+    total_tax: FloatArray
+    total_other_fee: FloatArray
+    total_slippage: FloatArray
+    total_impact: FloatArray
+    total_funding: FloatArray | None = None
+    total_clearance_fee: FloatArray | None = None
+    total_bankruptcy_deficit: FloatArray | None = None
+    diagnostics: dict[str, IntArray] = field(default_factory=dict)
+    coverage: dict[str, IntArray] = field(default_factory=dict)
+    inputs_validated: bool = True
+
+
 class _MissingWallet:
     """Old snapshots retain all old fields but cannot reconstruct entry P&L."""
 

@@ -138,7 +138,28 @@ def industry_factor_names(config):
     return tuple(f"industry_{x}" for x in labels) + ("industry_unknown",)
 
 
-def standardize(values, cap, estimation, industries, size=None, limit=5.0):
+def _onehot_groups(industries):
+    """若 industries 每行最多一个 1 其余为 0，返回长度 N 的组号（无组为 -1），否则 None。"""
+    if industries.ndim != 2 or industries.shape[1] == 0:
+        return None
+    if industries.dtype == bool:
+        counts = industries.sum(axis=1)
+        if np.any(counts > 1):
+            return None
+        ids = np.argmax(industries, axis=1)
+        return np.where(counts == 1, ids, -1)
+    if not np.all((industries == 0.0) | (industries == 1.0)):
+        return None
+    counts = np.count_nonzero(industries, axis=1)
+    if np.any(counts > 1):
+        return None
+    ids = np.argmax(industries, axis=1)
+    return np.where(counts == 1, ids, -1)
+
+
+def standardize(
+    values, cap, estimation, industries, size=None, limit=5.0, *, group_ids=None
+):
     """MAD 截断后，以行业和市值拟合缺失值；最后作估计池标准化。"""
     x = np.asarray(values, dtype=float).copy()
     est = estimation & np.isfinite(cap) & (cap > 0)
@@ -151,21 +172,87 @@ def standardize(values, cap, estimation, industries, size=None, limit=5.0):
         x = np.clip(x, med - limit * mad, med + limit * mad)
     missing = ~np.isfinite(x)
     if missing.any():
-        design = industries if size is None else np.column_stack((industries, size))
-        if observed.sum() >= 2:
-            coef = np.linalg.lstsq(design[observed], x[observed], rcond=1e-12)[0]
-            x[missing] = design[missing] @ coef
-            # 未见过的行业不能把零系数当作零原始暴露；回退到全池的 Size 回归。
-            known_groups = industries[observed].any(axis=0)
-            unsupported = missing & ~industries[:, known_groups].any(axis=1)
-            if unsupported.any():
-                fallback = (
-                    np.ones((len(x), 1))
-                    if size is None
-                    else np.column_stack((np.ones(len(x)), size))
+        n_obs = int(observed.sum())
+        if n_obs >= 2:
+            gids = _onehot_groups(industries) if group_ids is None else group_ids
+            imputed = False
+            if gids is not None:
+                g_obs = gids[observed]
+                if np.all(g_obs >= 0):
+                    n_groups = industries.shape[1]
+                    x_obs = x[observed]
+                    counts = np.bincount(g_obs, minlength=n_groups)
+                    has = counts > 0
+                    sum_x = np.bincount(g_obs, weights=x_obs, minlength=n_groups)
+                    mean_x = np.divide(sum_x, counts, out=np.zeros(n_groups), where=has)
+                    g_miss = gids[missing]
+                    supported_rel = (g_miss >= 0) & has[np.maximum(g_miss, 0)]
+                    if size is None:
+                        x_fill = np.empty(len(g_miss), dtype=float)
+                        if supported_rel.any():
+                            x_fill[supported_rel] = mean_x[g_miss[supported_rel]]
+                        if not supported_rel.all():
+                            x_fill[~supported_rel] = float(x_obs.mean())
+                        x[missing] = x_fill
+                        imputed = True
+                    else:
+                        s_obs = size[observed]
+                        sum_s = np.bincount(g_obs, weights=s_obs, minlength=n_groups)
+                        mean_s = np.divide(
+                            sum_s, counts, out=np.zeros(n_groups), where=has
+                        )
+                        dx = x_obs - mean_x[g_obs]
+                        ds = s_obs - mean_s[g_obs]
+                        denom = float(ds @ ds)
+                        scale_s = float(s_obs @ s_obs) + float(n_obs)
+                        if denom > 1e-20 * scale_s:
+                            # Frisch-Waugh-Lovell：互斥行业截距 + 单列市值回归的精确闭式解。
+                            beta_size = float(dx @ ds) / denom
+                            coef_g = np.where(has, mean_x - beta_size * mean_s, 0.0)
+                            s_miss = size[missing]
+                            x_fill = np.empty(len(g_miss), dtype=float)
+                            if supported_rel.any():
+                                x_fill[supported_rel] = (
+                                    coef_g[g_miss[supported_rel]]
+                                    + beta_size * s_miss[supported_rel]
+                                )
+                            if not supported_rel.all():
+                                unsup = ~supported_rel
+                                mx = float(x_obs.mean())
+                                ms = float(s_obs.mean())
+                                ds0 = s_obs - ms
+                                den0 = float(ds0 @ ds0)
+                                if den0 > 1e-20 * scale_s:
+                                    b1 = float((x_obs - mx) @ ds0) / den0
+                                    b0 = mx - b1 * ms
+                                    x_fill[unsup] = b0 + b1 * s_miss[unsup]
+                                else:
+                                    fallback = np.column_stack((np.ones(len(x)), size))
+                                    beta = np.linalg.lstsq(
+                                        fallback[observed], x_obs, rcond=1e-12
+                                    )[0]
+                                    x_fill[unsup] = beta[0] + beta[1] * s_miss[unsup]
+                            x[missing] = x_fill
+                            imputed = True
+            if not imputed:
+                design = (
+                    industries if size is None else np.column_stack((industries, size))
                 )
-                beta = np.linalg.lstsq(fallback[observed], x[observed], rcond=1e-12)[0]
-                x[unsupported] = fallback[unsupported] @ beta
+                coef = np.linalg.lstsq(design[observed], x[observed], rcond=1e-12)[0]
+                x[missing] = design[missing] @ coef
+                # 未见过的行业不能把零系数当作零原始暴露；回退到全池的 Size 回归。
+                known_groups = industries[observed].any(axis=0)
+                unsupported = missing & ~industries[:, known_groups].any(axis=1)
+                if unsupported.any():
+                    fallback = (
+                        np.ones((len(x), 1))
+                        if size is None
+                        else np.column_stack((np.ones(len(x)), size))
+                    )
+                    beta = np.linalg.lstsq(
+                        fallback[observed], x[observed], rcond=1e-12
+                    )[0]
+                    x[unsupported] = fallback[unsupported] @ beta
         else:
             x[missing] = med
     mean = np.average(x[est], weights=cap[est])
@@ -177,11 +264,15 @@ def orthogonalize(values, controls, cap, estimation):
     design = np.column_stack((np.ones(len(values)), controls))
     weights = np.sqrt(cap[estimation])
     weights /= max(weights.mean(), 1e-30)
-    coef = np.linalg.lstsq(
-        design[estimation] * np.sqrt(weights[:, None]),
-        values[estimation] * np.sqrt(weights),
-        rcond=1e-12,
-    )[0]
+    de = design[estimation]
+    ve = values[estimation]
+    gram = (de.T * weights) @ de
+    eig = np.linalg.eigvalsh(gram)
+    if eig[-1] > 0 and eig[0] > eig[-1] * 1e-18:
+        coef = np.linalg.solve(gram, (de.T * weights) @ ve)
+    else:
+        rw = np.sqrt(weights)
+        coef = np.linalg.lstsq(de * rw[:, None], ve * rw, rcond=1e-12)[0]
     return values - design @ coef
 
 
@@ -224,10 +315,12 @@ def exposures_at(
     )
     est &= np.isfinite(source["total_mv"][day]) & (source["total_mv"][day] > 0)
     codes = np.asarray(source["industry"][day])
-    inds = np.column_stack(
-        [codes == code for code in c.industry_codes]
-        + [~np.isin(codes, c.industry_codes)]
-    )
+    n_known = len(c.industry_codes)
+    group_ids = np.full(len(cap), n_known, dtype=np.intp)
+    for idx, code in enumerate(c.industry_codes):
+        group_ids[codes == code] = idx
+    inds = np.zeros((len(cap), n_known + 1), dtype=bool)
+    inds[np.arange(len(cap)), group_ids] = True
     # 冷启动时只用于暴露标度，正式收益回归仍使用 est。
     scale_est = (
         est
@@ -236,7 +329,9 @@ def exposures_at(
     )
 
     def norm(v, size=None):
-        return standardize(v, cap, scale_est, inds, size, c.winsor_mad)
+        return standardize(
+            v, cap, scale_est, inds, size, c.winsor_mad, group_ids=group_ids
+        )
 
     size = norm(raw_size)
     start = max(1, day - c.beta_window + 1)

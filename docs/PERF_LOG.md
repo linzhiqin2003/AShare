@@ -2,6 +2,18 @@
 
 每一项优化一条：改了什么、手段、改动前后的配对计时、一致性结论、对应提交。试过放弃的也记。发现不合理时按提交回滚。计时条件写在每条里；忙机上的数字只看相对关系，正式数字等空闲机器上重测。
 
+## 第三轮全系统算法级优化与高频 5m 引擎（2026-12-06，基于 `6656598`）
+
+本轮跨越 `panelops-core`、`portopt-core`、`ashare.risk`、`ashare.portfolio` 与 `panelbt` 实施 5 项算法与内存级优化（P-033..P-037），同时打通 BTC 5 分钟涨跌预测研究全链路。所有优化以冻结的 `6656598` 在同机（Apple M5 Pro 15 核 / 24 GB / macOS arm64）完成 3 轮交替 AB/BA 配对实测：29/29 场景全部提速（**1.01× – 41.77×**，0 回退），`panelops` 与 `panelbt` 100% 逐位一致、`risk` 机器精度（$\le 6.88 \times 10^{-15}$）、`portfolio` 在锥求解器容差内（目标差 $1.17 \times 10^{-13}$），全套检验通过（`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测 + 6,911 项 pytest，0 失败）。
+
+| 编号 | 做了什么 | 代表场景配对计时（`6656598` → 优化后） | 一致性与回归守卫 | 提交 |
+|---|---|---|---|---|
+| [P-033](perf_log.d/P-033-panelops-radix-sort.md) | `panelops-core` 截面稳定 LSD 基数排序（11-bit 6 趟 / 8-bit 8 趟，跳过全同位段）替代比较排序 | `turnover_1000x5000` `7.37 → 4.16 ms`（**1.77×**）；`group_returns_4000x5000` `26.53 → 18.74 ms`（**1.42×**）；`autocorr_rank` `10.33 → 7.70 ms`（**1.34×**）；`rank_ic` `39.22 → 34.12 ms`（**1.15×**）；`cs_rank` `20.44 → 18.47 ms`（**1.11×**） | 100% 逐位一致；覆盖 `-0.0/+0.0`、极值与三档阈值 | `main`（本批） |
+| [P-034](perf_log.d/P-034-panelops-rolling-tall.md) | 零分配 `RowSlice`、瘦高面板时间轴逐位并行、$O(\log W)$ 二分 `sorted_mad`、单移位 `update_sorted`、缓存调优 Treap 阈值与融合 `RANK` | BTC 5m（700k×1）：`ts_mad(288)` `336.1 → 8.05 ms`（**41.77×**）、`ts_median(288)` `179.8 → 4.96 ms`（**36.23×**）、`ts_mad(2016)` `1698.9 → 99.6 ms`（**17.06×**）、`ts_product(60)` **9.25×**、`ts_rank(2016)` **9.21×**、`ts_min(288)` **7.61×**、`ts_corr(288)` **6.84×**；A 股（2000×3000）：`ts_mad(252)` `300.4 → 51.3 ms`（**5.86×**）、`ts_mad(20)` **1.80×** | 100% 逐位一致；新增 19 算子时间并行与 Treap 回归 | `main`（本批） |
+| [P-035](perf_log.d/P-035-risk-fwl-sparse-gram.md) | 风险模型 `standardize` FWL $O(N)$ 闭式解、`orthogonalize` 正规方程 + 特征值条件数检查、`portopt.regress` 稀疏行上三角 Gram 累加 | `risk_standardize_N4500_x10` `13.96 → 3.31 ms`（**4.22×**）；`risk_regress_250x4500x42` `35.58 → 16.93 ms`（**2.10×**） | `max_diff ≤ 6.88e-15`（回归 `≤ 2.34e-17`）；异常/秩亏自动回退 SVD | `main`（本批） |
+| [P-036](perf_log.d/P-036-portfolio-presolve.md) | 组合优化固定股票精确消元预处理（折叠进预算/暴露/换手/跟踪误差 SOC 标量行）与 `portopt.solve_many` 零克隆 | `portfolio_N2000_40pctFixed_clarabel` `76.61 → 43.87 ms`（**1.75×**）；`rust` `81.92 → 47.53 ms`（**1.72×**） | `dw = 2.56e-7`、`dobj = 1.17e-13`；覆盖全冻结与 `update_vectors` | `main`（本批） |
+| [P-037](perf_log.d/P-037-panelbt-tall-batch.md) | `panelbt` 标量时间参数长度 1 零拷贝（省 78.4 MB）、`Output.written_daily` 稀疏平面追踪、新增恒定内存 `bt.run_batch_summary` | BTC 5m（700k×1）：全张量 `batch K=64` `1161.8 → 507.7 ms`（**2.29×**）；单次现货/永续 **1.18× – 1.29×**；新 `run_batch_summary` K=64 **300.5 ms**（4.70 ms/策，**3.84×**）、K=256 **1103.7 ms**（4.31 ms/策） | 既有接口 100% 逐位一致；跨快照哈希兼容；摘要与 `bt.run` 精确一致 | `main`（本批） |
+
 ## 回测引擎第二轮全面优化（2026-12-06，基于 `c1fc005`）
 
 本轮围绕 `panelbt` 内核、PyO3 绑定与 `ashare.backtest` 适配层实施 7 项无损（100% 逐位一致）优化，所有变更均以冻结的 `c1fc005` 构建在同机（Apple M5 Pro 15 核 / 24 GB / macOS 25.6 arm64）上做交替 AB/BA 配对实测与 SHA-256 逐位核对，并全部通过 `make check`（`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测与 6,844 项 pytest，0 失败）。
