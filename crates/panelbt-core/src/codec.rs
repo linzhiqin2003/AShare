@@ -69,12 +69,23 @@ impl Codec for u8 {
         Ok(bytes::<1>(r)?[0])
     }
 }
+pub fn put_slice<T: Codec>(s: &[T], w: &mut Vec<u8>) {
+    s.len().put(w);
+    for x in s {
+        x.put(w);
+    }
+}
+
+pub fn put_option_slice<T: Codec>(s: Option<&[T]>, w: &mut Vec<u8>) {
+    s.is_some().put(w);
+    if let Some(slice) = s {
+        put_slice(slice, w);
+    }
+}
+
 impl<T: Codec> Codec for Vec<T> {
     fn put(&self, w: &mut Vec<u8>) {
-        self.len().put(w);
-        for x in self {
-            x.put(w);
-        }
+        put_slice(self, w);
     }
     fn take(r: &mut &[u8]) -> Result<Self, String> {
         let k = usize::take(r)?;
@@ -82,7 +93,11 @@ impl<T: Codec> Codec for Vec<T> {
         if k > r.len() {
             return Err("snapshot: truncated".into());
         }
-        (0..k).map(|_| T::take(r)).collect()
+        let mut out = Vec::with_capacity(k);
+        for _ in 0..k {
+            out.push(T::take(r)?);
+        }
+        Ok(out)
     }
 }
 impl<T: Codec> Codec for Option<T> {
@@ -134,14 +149,45 @@ tuple!(A, B, C, D);
 tuple!(A, B, C, D, E);
 tuple!(A, B, C, D, E, F, G, H, I);
 
-/// CRC-32 (IEEE 802.3, reflected, as in zlib) of `data`.
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut t = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut b = 0;
+        while b < 8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            b += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 4 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = t[k - 1][j];
+            t[k][j] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// CRC-32 (IEEE 802.3, reflected, as in zlib) of `data`, using slice-by-4 tables.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut c = !0u32;
-    for &b in data {
-        c ^= u32::from(b);
-        for _ in 0..8 {
-            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
-        }
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ c;
+        c = CRC32_TABLES[3][(word & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((word >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((word >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(word >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        c = (c >> 8) ^ CRC32_TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize];
     }
     !c
 }
@@ -152,6 +198,23 @@ mod tests {
     fn crc32_matches_zlib() {
         assert_eq!(super::crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(super::crc32(b""), 0);
+        // Source: P-031 slice-by-4 CRC-32 regression across every remainder mod 4.
+        fn ref_crc32(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+                }
+            }
+            !c
+        }
+        for len in 0..=33 {
+            let buf: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            assert_eq!(super::crc32(&buf), ref_crc32(&buf), "len={len}");
+        }
+        let big: Vec<u8> = (0..4099).map(|i| ((i * 131) ^ (i >> 3)) as u8).collect();
+        assert_eq!(super::crc32(&big), ref_crc32(&big));
     }
 
     use super::*;

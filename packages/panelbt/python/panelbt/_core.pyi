@@ -39,12 +39,28 @@ def run(
     scalars: list[float],
     flags: list[bool],
     first_delist: NDArray,
-    actions: tuple[NDArray, NDArray],
+    actions: tuple[NDArray, NDArray, NDArray],
     future: tuple[NDArray, NDArray, NDArray, list[NDArray]],
     validated: list[bool],
     context: tuple[bool, bool],
     threads: int,
+    rule_spec: Any = None,
 ) -> list[dict[str, Any]]: ...
+def run_batch(
+    floats: list[NDArray],
+    masks: list[NDArray],
+    plans: list[tuple[NDArray, NDArray, NDArray, NDArray, bool, NDArray]],
+    vectors: list[NDArray],
+    scalars: list[float],
+    flags: list[bool],
+    first_delist: NDArray,
+    actions: tuple[NDArray, NDArray, NDArray],
+    future: tuple[NDArray, NDArray, NDArray, list[NDArray]],
+    validated: list[bool],
+    context: tuple[bool, bool],
+    threads: int,
+    rule_spec: Any = None,
+) -> dict[str, Any]: ...
 def prepare_market(
     price: NDArray,
     close: NDArray,
@@ -56,7 +72,18 @@ def prepare_market(
     delist: NDArray,
     can_short: NDArray,
     validate: bool,
-) -> tuple[NDArray, NDArray, NDArray]: ...
+) -> tuple[NDArray, NDArray, NDArray, NDArray]: ...
+def validate_ohlc(open: NDArray, high: NDArray, low: NDArray) -> None: ...
+def from_dense(
+    weights: NDArray, limits: NDArray, validate: bool
+) -> tuple[NDArray, NDArray, NDArray, NDArray, NDArray, bool, float]: ...
+def validate_crypto(
+    kind: NDArray,
+    margin: NDArray,
+    extras: list[NDArray],
+    liquidation: list[NDArray],
+    t: int,
+) -> None: ...
 def validate_futures(
     kind: NDArray,
     multiplier: NDArray,

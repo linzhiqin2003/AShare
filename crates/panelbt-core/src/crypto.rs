@@ -1,8 +1,9 @@
 //! Opt-in hourly, single-collateral futures liquidation semantics.
 //! The legacy row implementation is left intact when liquidation is absent.
 
-use super::{Core, Market, Row, Settings, State, futures};
+use super::{Core, Market, Row, Settings, State, futures, validate};
 use futures::{Book, rate};
+use rayon::prelude::*;
 use tradecore::{futures_charge, futures_margin, round_close, round_open};
 
 /// The two existing floating-point evaluation orders are intentional: retain
@@ -188,31 +189,71 @@ pub fn validate(kind: &[u8], margin: &[f64], a: &[&[f64]], t: usize) -> Result<(
         "clearance_fee_rate",
         "tier_cap",
     ];
+    let all_future = !kind.contains(&0);
+    let block_rows = (validate::CHUNK / n.max(1)).max(1);
     for (j, xs) in a.iter().enumerate() {
-        for (k, &x) in xs.iter().enumerate() {
-            if xs.len() != 1 && kind[k % n] == 0 {
-                continue;
+        if xs.is_empty() {
+            continue;
+        }
+        let is_bad = |x: f64| match j {
+            0 => x.is_infinite(),
+            2 => !x.is_finite() || x < 1.0 || x.fract() != 0.0,
+            3 => !x.is_finite() || x < 0.0 || x.fract() != 0.0,
+            5..=7 => x.is_infinite() || x <= 0.0,
+            9 => !x.is_finite() || x <= 0.0,
+            _ => !x.is_finite() || x < 0.0,
+        };
+        let fail: Option<usize> = if xs.len() <= validate::SERIAL {
+            if xs.len() == 1 {
+                is_bad(xs[0]).then_some(0)
+            } else {
+                xs.chunks(n).enumerate().find_map(|(r, row)| {
+                    row.iter().enumerate().find_map(|(col, &x)| {
+                        ((all_future || kind[col] != 0) && is_bad(x)).then_some(r * n + col)
+                    })
+                })
             }
-            let bad = match j {
-                0 => x.is_infinite(),
-                2 => !x.is_finite() || x < 1.0 || x.fract() != 0.0,
-                3 => !x.is_finite() || x < 0.0 || x.fract() != 0.0,
-                5..=7 => x.is_infinite() || x <= 0.0,
-                9 => !x.is_finite() || x <= 0.0,
-                _ => !x.is_finite() || x < 0.0,
-            };
-            if bad {
-                return Err(format!("{}: invalid value at cell {k}", names[j]));
-            }
+        } else {
+            let chunk = block_rows * n;
+            xs.par_chunks(chunk)
+                .enumerate()
+                .filter_map(|(blk, slice)| {
+                    let row0 = blk * block_rows;
+                    slice.chunks(n).enumerate().find_map(|(r, row)| {
+                        row.iter().enumerate().find_map(|(col, &x)| {
+                            ((all_future || kind[col] != 0) && is_bad(x))
+                                .then_some((row0 + r) * n + col)
+                        })
+                    })
+                })
+                .min()
+        };
+        if let Some(k) = fail {
+            return Err(format!("{}: invalid value at cell {k}", names[j]));
         }
     }
     if c.liquidation() {
-        for k in 0..t * n {
-            if c.low[k] > c.open[k] || c.open[k] > c.high[k] || c.low[k] > c.high[k] {
-                return Err(format!(
-                    "mark OHLC: expected low <= open <= high at cell {k}"
-                ));
-            }
+        let total = t * n;
+        let fail: Option<usize> = if total <= validate::SERIAL {
+            (0..total)
+                .find(|&k| c.low[k] > c.open[k] || c.open[k] > c.high[k] || c.low[k] > c.high[k])
+        } else {
+            let n_chunks = total.div_ceil(validate::CHUNK);
+            (0..n_chunks)
+                .into_par_iter()
+                .filter_map(|blk| {
+                    let start = blk * validate::CHUNK;
+                    let end = (start + validate::CHUNK).min(total);
+                    (start..end).find(|&k| {
+                        c.low[k] > c.open[k] || c.open[k] > c.high[k] || c.low[k] > c.high[k]
+                    })
+                })
+                .min()
+        };
+        if let Some(k) = fail {
+            return Err(format!(
+                "mark OHLC: expected low <= open <= high at cell {k}"
+            ));
         }
     }
     Ok(())
@@ -293,18 +334,47 @@ fn value(
     (equity, mm, nominal, initial)
 }
 
-fn exceeded(day: usize, mode: u8, m: &Market<'_>, st: &State<'_>, book: &Book<'_>) -> bool {
+type Valuation = (f64, f64, f64, f64);
+
+/// Single-pass open mark check, tier-cap check, and mark-to-market valuation.
+/// Preserves the exact ascending-column summation order of `value`.
+fn open_snapshot(
+    day: usize,
+    m: &Market<'_>,
+    st: &State<'_>,
+    book: &Book<'_>,
+) -> Result<(Valuation, bool), String> {
     let f = m.futures.as_ref().unwrap();
     let c = f.crypto.as_ref().unwrap();
-    book.held.iter().any(|&i| {
-        let k = day * m.n + i;
-        let p = match mode {
-            0 => c.open[k],
-            1 => c.high[k],
-            _ => f.settlement[k],
-        };
-        st.shares[i].abs() * f.multiplier[i] * p > rate(c.cap, day, i, m)
-    })
+    let base = day * m.n;
+    let maint_slice = if c.maint.is_empty() {
+        f.margin_rate
+    } else {
+        c.maint
+    };
+    let (mut equity, mut mm, mut nominal, mut initial) = (st.cash, 0.0, 0.0, 0.0);
+    let mut tier = false;
+    for &i in &book.held {
+        let k = base + i;
+        let o = c.open[k];
+        let h = c.high[k];
+        let l = c.low[k];
+        if !o.is_finite() || o <= 0.0 || !h.is_finite() || h <= 0.0 || !l.is_finite() || l <= 0.0 {
+            return Err(format!("mark: missing held value at row {day}, column {i}"));
+        }
+        let mult = f.multiplier[i];
+        let sh = st.shares[i];
+        let q = sh * mult;
+        let abs_notional = q.abs() * o;
+        if abs_notional > rate(c.cap, day, i, m) {
+            tier = true;
+        }
+        equity += q * (o - book.basis[i]);
+        nominal += abs_notional;
+        mm += abs_notional * rate(maint_slice, day, i, m);
+        initial += abs_notional * rate(f.margin_rate, day, i, m);
+    }
+    Ok(((equity, mm, nominal, initial), tier))
 }
 
 #[expect(
@@ -418,6 +488,21 @@ fn rounded(day: usize, i: usize, qty: f64, m: &Market<'_>) -> f64 {
     }
 }
 
+fn exceeded(day: usize, mode: u8, m: &Market<'_>, st: &State<'_>, book: &Book<'_>) -> bool {
+    let f = m.futures.as_ref().unwrap();
+    let c = f.crypto.as_ref().unwrap();
+    let base = day * m.n;
+    book.held.iter().any(|&i| {
+        let k = base + i;
+        let p = match mode {
+            0 => c.open[k],
+            1 => c.high[k],
+            _ => f.settlement[k],
+        };
+        st.shares[i].abs() * f.multiplier[i] * p > rate(c.cap, day, i, m)
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit row and account context"
@@ -435,38 +520,36 @@ pub(super) fn trade(
     let f = m.futures.as_ref().unwrap();
     let c = f.crypto.as_ref().unwrap();
     let base = day * m.n;
-    marks(day, m, &book.held)?;
-    let mut tier = exceeded(day, 0, m, st, book);
-    let opening = value(day, false, m, st, book);
+    let (opening, mut tier) = open_snapshot(day, m, st, book)?;
     let value_before = opening.0;
     let mut cleared = false;
     if !book.held.is_empty() && opening.0 - opening.1 <= opening.2 * 1e-12 {
         liquidate(core, day, 41, 0.0, m, s, st, book)?;
         cleared = true;
     }
+    let open_v = if cleared {
+        (st.cash, 0.0, 0.0, 0.0)
+    } else {
+        opening
+    };
     core.commands.clear();
     if !cleared && !core.bankrupt {
         if let Some(row) = row {
             core.pending.clear();
-            for &i in &book.held {
-                core.weights[i] = 0.0;
-                core.commands.push((i, 0.0));
-            }
-            for (&i, &w) in row.cols.iter().zip(row.weights) {
-                core.weights[i as usize] = w;
-                core.commands.push((i as usize, w));
-            }
-            core.commands.sort_unstable_by_key(|x| x.0);
-            core.commands.dedup_by_key(|x| x.0);
-            for x in &mut core.commands {
-                x.1 = core.weights[x.0];
-            }
+            super::merge_commands::<false>(
+                &mut core.commands,
+                &book.held,
+                &[],
+                row.cols,
+                row.weights,
+            );
         } else if s.flags[0] {
             std::mem::swap(&mut core.commands, &mut core.pending);
             core.pending.clear();
         }
     }
     core.orders.clear();
+    let mut traded = false;
     for &(i, w) in &core.commands {
         if day as i64 > f.expiry[i] {
             if w != 0.0 {
@@ -578,6 +661,7 @@ pub(super) fn trade(
                         &mut core.out,
                         x,
                     );
+                    traded = true;
                     used = q.abs();
                     if q.abs() == before.abs() {
                         core.out.counts[56] += 1;
@@ -632,7 +716,7 @@ pub(super) fn trade(
                         if before * q < 0.0 && used > 0.0 {
                             core.out.counts[30] += 1;
                         }
-                        core.orders.push((i, q));
+                        core.orders.push((i, q, x));
                     } else {
                         blocked[usize::from(desired < 0.0)] = true;
                         core.out.counts[28] += 1;
@@ -656,145 +740,212 @@ pub(super) fn trade(
             core.pending.push((i, w));
         }
     }
-    tidy(book, st);
-    // Independent opening basket evaluated at mark_open: fees and the
-    // execution-to-mark loss change equity, not the accounting cash basis.
-    let v = value(day, false, m, st, book);
-    let project = |orders: &[(usize, f64)], scale: f64| {
-        let mut budget = OpeningBudget {
-            equity: v.0,
-            margin: v.3,
-        };
-        for &(i, qty) in orders {
-            let q = rounded(day, i, qty * scale, m);
-            if q == 0.0 {
-                continue;
-            }
-            let x = futures::quote(q, i, day, m, s);
-            let mark = c.open[base + i];
-            budget.project(&Opening {
-                quantity: q,
-                multiplier: f.multiplier[i],
-                mark,
-                price: x.price,
-                fee: x.fees.commission,
-                rate: rate(f.margin_rate, day, i, m),
-            });
+    let post_v = if traded || !core.orders.is_empty() {
+        if traded {
+            tidy(book, st);
         }
-        budget.equity >= budget.margin
-    };
-    // Candidate execution gains cannot bootstrap an empty collateral account,
-    // including one just exhausted by ordinary reductions.
-    let scale = if v.0 <= 0.0 && !core.orders.is_empty() {
-        core.out.counts[33] += 1;
-        0.0
-    } else if project(&core.orders, 1.0) {
-        1.0
-    } else {
-        core.out.counts[33] += 1;
-        let (mut lo, mut hi) = (0.0, 1.0);
-        for _ in 0..64 {
-            let mid = (lo + hi) * 0.5;
-            if project(&core.orders, mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    };
-    let mut budget = OpeningBudget {
-        equity: v.0,
-        margin: v.3,
-    };
-    for &(i, qty) in &core.orders {
-        let mut q = rounded(day, i, qty * scale, m);
-        let feasible = |q: f64| {
-            let x = futures::quote(q, i, day, m, s);
-            budget.allows(&Opening {
-                quantity: q,
-                multiplier: f.multiplier[i],
-                mark: c.open[base + i],
-                price: x.price,
-                fee: x.fees.commission,
-                rate: rate(f.margin_rate, day, i, m),
-            })
+        // Independent opening basket evaluated at mark_open: fees and the
+        // execution-to-mark loss change equity, not the accounting cash basis.
+        let v = if traded {
+            value(day, false, m, st, book)
+        } else {
+            open_v
         };
-        if q != 0.0 && !feasible(q) {
-            let (mut lo, mut hi) = (0.0, q.abs());
-            for _ in 0..64 {
-                let mid = (lo + hi) * 0.5;
-                let q0 = rounded(day, i, qty.signum() * mid, m);
-                if q0 == 0.0 || feasible(q0) {
-                    lo = mid;
-                } else {
-                    hi = mid;
+        if core.orders.is_empty() {
+            if v.0 < v.3 || v.0.is_nan() || v.3.is_nan() {
+                core.out.counts[33] += 1;
+            }
+        } else {
+            let project = |orders: &[(usize, f64, super::Quote)], scale: f64| {
+                let mut budget = OpeningBudget {
+                    equity: v.0,
+                    margin: v.3,
+                };
+                for &(i, qty, x0) in orders {
+                    let (q, x) = if scale == 1.0 {
+                        (qty, x0)
+                    } else {
+                        let q = rounded(day, i, qty * scale, m);
+                        if q == 0.0 {
+                            continue;
+                        }
+                        (q, futures::quote(q, i, day, m, s))
+                    };
+                    let mark = c.open[base + i];
+                    budget.project(&Opening {
+                        quantity: q,
+                        multiplier: f.multiplier[i],
+                        mark,
+                        price: x.price,
+                        fee: x.fees.commission,
+                        rate: rate(f.margin_rate, day, i, m),
+                    });
                 }
+                budget.equity >= budget.margin
+            };
+            // Candidate execution gains cannot bootstrap an empty collateral account,
+            // including one just exhausted by ordinary reductions.
+            let scale = if v.0 <= 0.0 {
+                core.out.counts[33] += 1;
+                0.0
+            } else if project(&core.orders, 1.0) {
+                1.0
+            } else {
+                core.out.counts[33] += 1;
+                let max_units = core
+                    .orders
+                    .iter()
+                    .map(|&(i, qty, _)| {
+                        let (_, step) = terms(day, i, m);
+                        qty.abs() / step
+                    })
+                    .fold(0.0f64, f64::max);
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..64 {
+                    let mid = (lo + hi) * 0.5;
+                    if mid == lo || mid == hi {
+                        break;
+                    }
+                    if (hi - lo) * max_units < 1.0
+                        && core.orders.iter().all(|&(i, qty, _)| {
+                            rounded(day, i, qty * lo, m) == rounded(day, i, qty * hi, m)
+                        })
+                    {
+                        break;
+                    }
+                    if project(&core.orders, mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
+            let mut budget = OpeningBudget {
+                equity: v.0,
+                margin: v.3,
+            };
+            for &(i, qty, x0) in &core.orders {
+                let mut q = if scale == 1.0 {
+                    qty
+                } else {
+                    rounded(day, i, qty * scale, m)
+                };
+                let mut cached_x = (scale == 1.0).then_some(x0);
+                let feasible = |q: f64, x: super::Quote| {
+                    budget.allows(&Opening {
+                        quantity: q,
+                        multiplier: f.multiplier[i],
+                        mark: c.open[base + i],
+                        price: x.price,
+                        fee: x.fees.commission,
+                        rate: rate(f.margin_rate, day, i, m),
+                    })
+                };
+                if q != 0.0 {
+                    let x = cached_x.unwrap_or_else(|| futures::quote(q, i, day, m, s));
+                    if !feasible(q, x) {
+                        let (_, step) = terms(day, i, m);
+                        let (mut lo, mut hi) = (0.0, q.abs());
+                        for _ in 0..64 {
+                            let mid = (lo + hi) * 0.5;
+                            if mid == lo || mid == hi {
+                                break;
+                            }
+                            if hi - lo < step
+                                && rounded(day, i, qty.signum() * lo, m)
+                                    == rounded(day, i, qty.signum() * hi, m)
+                            {
+                                break;
+                            }
+                            let q0 = rounded(day, i, qty.signum() * mid, m);
+                            if q0 == 0.0 || feasible(q0, futures::quote(q0, i, day, m, s)) {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        q = rounded(day, i, qty.signum() * lo, m);
+                        cached_x = None;
+                    } else {
+                        cached_x = Some(x);
+                    }
+                }
+                if q.abs() < qty.abs() {
+                    core.out.counts[53] += 1;
+                }
+                if q == 0.0 {
+                    core.out.counts[38] += 1;
+                    continue;
+                }
+                let x = cached_x.unwrap_or_else(|| futures::quote(q, i, day, m, s));
+                budget.project(&Opening {
+                    quantity: q,
+                    multiplier: f.multiplier[i],
+                    mark: c.open[base + i],
+                    price: x.price,
+                    fee: x.fees.commission,
+                    rate: rate(f.margin_rate, day, i, m),
+                });
+                if core.out.counts[41..45].iter().sum::<u64>() > 0 {
+                    core.out.counts[57] += 1;
+                }
+                book.execute_quote(
+                    st.shares,
+                    &mut st.cash,
+                    i,
+                    q,
+                    day,
+                    row.is_none(),
+                    false,
+                    m,
+                    &mut core.out,
+                    x,
+                );
+                traded = true;
             }
-            q = rounded(day, i, qty.signum() * lo, m);
         }
-        if q.abs() < qty.abs() {
-            core.out.counts[53] += 1;
+        if traded {
+            tidy(book, st);
+            tier |= exceeded(day, 0, m, st, book);
+            let v = value(day, false, m, st, book);
+            if !book.held.is_empty() && v.0 - v.1 <= v.2 * 1e-12 {
+                liquidate(core, day, 42, 0.0, m, s, st, book)?;
+            }
+            v
+        } else {
+            open_v
         }
-        if q == 0.0 {
-            core.out.counts[38] += 1;
-            continue;
+    } else {
+        if open_v.0 < open_v.3 || open_v.0.is_nan() || open_v.3.is_nan() {
+            core.out.counts[33] += 1;
         }
-        let x = futures::quote(q, i, day, m, s);
-        budget.project(&Opening {
-            quantity: q,
-            multiplier: f.multiplier[i],
-            mark: c.open[base + i],
-            price: x.price,
-            fee: x.fees.commission,
-            rate: rate(f.margin_rate, day, i, m),
-        });
-        if core.out.counts[41..45].iter().sum::<u64>() > 0 {
-            core.out.counts[57] += 1;
-        }
-        book.execute_quote(
-            st.shares,
-            &mut st.cash,
-            i,
-            q,
-            day,
-            row.is_none(),
-            false,
-            m,
-            &mut core.out,
-            x,
-        );
-    }
-    tidy(book, st);
-    tier |= exceeded(day, 0, m, st, book);
-    let v = value(day, false, m, st, book);
-    if !book.held.is_empty() && v.0 - v.1 <= v.2 * 1e-12 {
-        liquidate(core, day, 42, 0.0, m, s, st, book)?;
-    }
-    tier |= exceeded(day, 1, m, st, book);
+        open_v
+    };
     if !book.held.is_empty() {
-        let v = value(day, false, m, st, book);
+        let maint_slice = if c.maint.is_empty() {
+            f.margin_rate
+        } else {
+            c.maint
+        };
         let mut slope = 0.0;
         for &i in &book.held {
-            let q = st.shares[i] * f.multiplier[i];
+            let sh = st.shares[i];
+            let mult = f.multiplier[i];
+            let q = sh * mult;
             let k = base + i;
-            let end = if q > 0.0 { c.low[k] } else { c.high[k] };
-            let r = rate(
-                if c.maint.is_empty() {
-                    f.margin_rate
-                } else {
-                    c.maint
-                },
-                day,
-                i,
-                m,
-            );
+            let h = c.high[k];
+            if q.abs() * h > rate(c.cap, day, i, m) {
+                tier = true;
+            }
+            let end = if q > 0.0 { c.low[k] } else { h };
+            let r = rate(maint_slice, day, i, m);
             slope += (q - r * q.abs()) * (end - c.open[k]);
         }
         if slope >= 0.0 {
             core.out.counts[49] += 1;
-        } else if v.0 - v.1 + slope <= v.2 * 1e-12 {
-            let lambda = (-(v.0 - v.1) / slope).min(1.0);
+        } else if post_v.0 - post_v.1 + slope <= post_v.2 * 1e-12 {
+            let lambda = (-(post_v.0 - post_v.1) / slope).min(1.0);
             core.out.counts[if book.held.len() == 1 { 45 } else { 46 }] += 1;
             if book.held.iter().any(|&i| st.shares[i] > 0.0)
                 && book.held.iter().any(|&i| st.shares[i] < 0.0)
@@ -816,10 +967,12 @@ pub(super) fn trade(
     if let Some(error) = &core.out.error {
         return Err(error.clone());
     }
-    let v = value(day, true, m, st, book);
-    if !book.held.is_empty() && v.0 - v.1 <= v.2 * 1e-12 {
-        liquidate(core, day, 44, 0.0, m, s, st, book)?;
-        fm = 0.0;
+    if !book.held.is_empty() {
+        let v = value(day, true, m, st, book);
+        if v.0 - v.1 <= v.2 * 1e-12 {
+            liquidate(core, day, 44, 0.0, m, s, st, book)?;
+            fm = 0.0;
+        }
     }
     core.out.counts[52] += u64::from(tier);
     let own = st.cash - fm;
@@ -828,7 +981,7 @@ pub(super) fn trade(
     st.cash += interest - financing;
     if let Some(w) = core.out.wallet.as_mut() {
         w.balance += interest - financing;
-        w.close(day, st.shares, m);
+        w.close(day, &book.held, st.shares, m);
     }
     if interest > 1e-10 {
         core.out.counts[14] += 1;

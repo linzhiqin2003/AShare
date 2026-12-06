@@ -5,8 +5,8 @@
 //! reduction excludes the futures collateral `fm`.
 
 use super::{
-    Account, Market, Output, Settings, State, Track, capacity, fill, lot, lot_terms, movement,
-    past_close, quantity_tolerance, quote_at, round_close,
+    Account, Market, Output, Settings, State, Track, capacity, fill, fill_quote, lot, lot_terms,
+    movement, past_close_cached, quantity_tolerance, quote_at, round_close, step_down_quantity,
 };
 
 /// Rule configuration. Percentages have length 0 (off), 1, N or T×N.
@@ -276,8 +276,12 @@ fn evaluate(
 /// Account valued at the carried `last` marks. A close followed by a reopening
 /// lists a column twice in `held`, so the list is deduplicated first.
 fn marked_account(st: &mut State<'_>) -> Account {
-    st.held.sort_unstable();
-    st.held.dedup();
+    if st.held_dirty {
+        st.held.sort_unstable();
+        st.held.dedup();
+        st.held.retain(|&i| st.shares[i] != 0.0);
+        st.held_dirty = false;
+    }
     let mut a = Account {
         cash: st.cash,
         ..Default::default()
@@ -350,7 +354,7 @@ fn reduce<const CLASSIC: bool>(
     if q == 0.0 {
         return 0.0;
     }
-    let x = quote_at(q, i, day, raw, m, s);
+    let mut x = quote_at(q, i, day, raw, m, s);
     if !(x.price > 0.0 && x.price.is_finite()) {
         return 0.0;
     }
@@ -373,6 +377,16 @@ fn reduce<const CLASSIC: bool>(
             let (mut lo, mut hi) = (0.0, q.abs());
             for _ in 0..64 {
                 let mid = (lo + hi) * 0.5;
+                if mid == lo || mid == hi {
+                    break;
+                }
+                if step > 0.0
+                    && hi - lo < step
+                    && round_close(lo, cur.abs(), minimum, step)
+                        == round_close(hi, cur.abs(), minimum, step)
+                {
+                    break;
+                }
                 let y = q.signum() * round_close(mid, cur.abs(), minimum, step);
                 if own(projected_at(a, i, y, cur, raw, day, m, s)) >= 0.0 {
                     lo = mid
@@ -384,9 +398,10 @@ fn reduce<const CLASSIC: bool>(
             if q == 0.0 {
                 return 0.0;
             }
+            x = quote_at(q, i, day, raw, m, s);
         }
     }
-    fill::<true>(day, i, q, raw, false, false, m, s, st, trk, rb, out);
+    fill_quote::<true>(day, i, q, raw, x, false, false, m, s, st, trk, rb, out);
     if let Some(t) = out.trades.as_ref() {
         out.reasons.push((t.len() - 1, reason));
     }
@@ -407,12 +422,17 @@ pub(super) fn intraday<const CLASSIC: bool>(
     trk: &mut Track<'_>,
     rb: &mut RuleBook,
     out: &mut Output,
+    past_day: &mut Vec<i64>,
+    past_val: &mut Vec<f64>,
 ) {
     let base = day * m.n;
     // The ordinary rebalance may have left duplicate or closed entries.
-    st.held.sort_unstable();
-    st.held.dedup();
-    st.held.retain(|&i| st.shares[i] != 0.0);
+    if st.held_dirty {
+        st.held.sort_unstable();
+        st.held.dedup();
+        st.held.retain(|&i| st.shares[i] != 0.0);
+        st.held_dirty = false;
+    }
     // (a) Exits, ascending columns held at the start of the phase.
     let mut cols = std::mem::take(&mut rb.scratch);
     cols.clear();
@@ -455,11 +475,16 @@ pub(super) fn intraday<const CLASSIC: bool>(
     rb.scratch = cols;
     // (b) Limit orders.
     if !rb.limits.is_empty() {
-        limit_orders::<CLASSIC>(day, shares, bankrupt, m, s, r, st, trk, rb, out);
+        limit_orders::<CLASSIC>(
+            day, shares, bankrupt, m, s, r, st, trk, rb, out, past_day, past_val,
+        );
     }
-    st.held.sort_unstable();
-    st.held.dedup();
-    st.held.retain(|&i| st.shares[i] != 0.0);
+    if st.held_dirty {
+        st.held.sort_unstable();
+        st.held.dedup();
+        st.held.retain(|&i| st.shares[i] != 0.0);
+        st.held_dirty = false;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,6 +499,8 @@ fn limit_orders<const CLASSIC: bool>(
     trk: &mut Track<'_>,
     rb: &mut RuleBook,
     out: &mut Output,
+    past_day: &mut Vec<i64>,
+    past_val: &mut Vec<f64>,
 ) {
     let base = day * m.n;
     let mut equity = st.cash;
@@ -622,6 +649,15 @@ fn limit_orders<const CLASSIC: bool>(
                     let (mut lo, mut hi) = (0.0, q);
                     for _ in 0..64 {
                         let mid = (lo + hi) * 0.5;
+                        if mid == lo || mid == hi {
+                            break;
+                        }
+                        if step > 0.0
+                            && hi - lo < step
+                            && lot(lo, minimum, step) == lot(hi, minimum, step)
+                        {
+                            break;
+                        }
                         if cost(mid) <= st.cash {
                             lo = mid
                         } else {
@@ -630,11 +666,7 @@ fn limit_orders<const CLASSIC: bool>(
                     }
                     q = lot(lo, minimum, step);
                     while q > 0.0 && cost(q) > st.cash {
-                        q = if step == 0.0 {
-                            q.next_down()
-                        } else {
-                            lot(q - step, minimum, step)
-                        };
+                        q = step_down_quantity(q, minimum, step, false);
                     }
                 }
             } else {
@@ -651,6 +683,15 @@ fn limit_orders<const CLASSIC: bool>(
                     let (mut lo, mut hi) = (0.0, q.abs());
                     for _ in 0..64 {
                         let mid = (lo + hi) * 0.5;
+                        if mid == lo || mid == hi {
+                            break;
+                        }
+                        if step > 0.0
+                            && hi - lo < step
+                            && lot(lo, minimum, step) == lot(hi, minimum, step)
+                        {
+                            break;
+                        }
                         if ok(q.signum() * lot(mid, minimum, step)) {
                             lo = mid
                         } else {
@@ -673,7 +714,7 @@ fn limit_orders<const CLASSIC: bool>(
         };
         if q.abs() > quantity_tolerance(target, after) {
             if after == 0.0 {
-                st.last[i] = past_close(m, day, i);
+                st.last[i] = past_close_cached(past_day, past_val, m, day, i);
             }
             fill::<true>(day, i, q, raw, false, false, m, s, st, trk, rb, out);
             if let Some(t) = out.trades.as_ref() {

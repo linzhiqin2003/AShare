@@ -70,6 +70,7 @@ def market_inputs(panel, exec="open"):
             p["is_suspended"] | ~p["has_quote"],
         )
     split = np.asarray(panel["split"])
+    cash_div = np.asarray(panel["cash_dividend"])
     return {
         "exec_price": np.asarray(panel[price]),
         "close": np.asarray(panel["close"]),
@@ -77,7 +78,7 @@ def market_inputs(panel, exec="open"):
         "can_sell": can_sell,
         "volume": np.asarray(panel["volume"]),
         "split": np.where(np.isnan(split), 1.0, split),
-        "cash_div": np.nan_to_num(np.asarray(panel["cash_dividend"])),
+        "cash_div": np.where(np.isnan(cash_div), 0.0, cash_div),
         "delist": np.asarray(panel["delist"]),
     }
 

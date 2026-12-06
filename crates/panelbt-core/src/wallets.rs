@@ -38,13 +38,14 @@ impl Ledger {
         }
     }
 
-    pub fn close(&mut self, day: usize, shares: &[f64], m: &Market<'_>) {
+    pub fn close(&mut self, day: usize, held: &[usize], shares: &[f64], m: &Market<'_>) {
         let f = m.futures.as_ref().unwrap();
+        let base = day * m.n;
         self.unrealized = 0.0;
-        for (i, &q) in shares.iter().enumerate() {
+        for &i in held {
+            let q = shares[i];
             if q != 0.0 {
-                self.unrealized +=
-                    q * f.multiplier[i] * (f.settlement[day * m.n + i] - self.entry[i]);
+                self.unrealized += q * f.multiplier[i] * (f.settlement[base + i] - self.entry[i]);
             }
         }
         self.balances[day] = self.balance;

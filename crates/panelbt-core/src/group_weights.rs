@@ -105,25 +105,40 @@ pub struct Output {
     pub holdings: Option<Holdings>,
 }
 
-struct Prices<'a> {
-    raw: Numbers<'a>,
-    adj: Numbers<'a>,
-    cols: usize,
-    next: usize,
-    last: Vec<f64>,
-    ring: Vec<Vec<f64>>,
+/// Column-tiled forward-filled execution and close price history.
+/// Forward-fill is strictly independent per column, so tiles advance in parallel
+/// while each tile's 241-row close ring stays resident in L2 cache.
+struct PriceTile {
+    c0: usize,
+    c1: usize,
+    exec_next: usize,
+    exec_last: Vec<f64>,
+    exec_ring: Vec<f64>,
+    close_next: usize,
+    close_last: Vec<f64>,
+    close_ring: Vec<f64>,
+    ret_buf: Vec<f64>,
+    risk_buf: [Vec<f64>; 3],
 }
-impl<'a> Prices<'a> {
-    fn new(raw: Numbers<'a>, adj: Numbers<'a>, cols: usize, history: usize, start: usize) -> Self {
-        // Seed each column with its last valid value. Backward lookup avoids
-        // evaluating every empty pre-window day, without truncating carry history.
-        let mut last = vec![f64::NAN; cols];
-        let mut missing: Vec<_> = (0..cols).collect();
+
+impl PriceTile {
+    fn seed(
+        raw: Numbers<'_>,
+        adj: Numbers<'_>,
+        cols: usize,
+        c0: usize,
+        c1: usize,
+        start: usize,
+    ) -> Vec<f64> {
+        let w = c1 - c0;
+        let mut last = vec![f64::NAN; w];
+        let mut missing: Vec<usize> = (0..w).collect();
         for day in (0..start).rev() {
-            missing.retain(|&j| {
-                let p = raw.get(day * cols + j) * adj.get(day * cols + j);
+            let base = day * cols + c0;
+            missing.retain(|&k| {
+                let p = raw.get(base + k) * adj.get(base + k);
                 if p.is_finite() && p > 0.0 {
-                    last[j] = p;
+                    last[k] = p;
                     false
                 } else {
                     true
@@ -133,31 +148,182 @@ impl<'a> Prices<'a> {
                 break;
             }
         }
+        last
+    }
+
+    fn new(input: &Input<'_>, c0: usize, c1: usize, block: usize) -> Self {
+        let w = c1 - c0;
+        let exec_start = input.execution_start.min(input.rows);
+        let close_start = input.signal_start.saturating_sub(240);
         Self {
-            raw,
-            adj,
-            cols,
-            next: start,
-            last,
-            ring: vec![vec![f64::NAN; cols]; history],
+            c0,
+            c1,
+            exec_next: exec_start,
+            exec_last: Self::seed(
+                input.price,
+                input.adjustment,
+                input.cols,
+                c0,
+                c1,
+                exec_start,
+            ),
+            exec_ring: vec![f64::NAN; 2 * w],
+            close_next: close_start,
+            close_last: Self::seed(
+                input.close,
+                input.adjustment,
+                input.cols,
+                c0,
+                c1,
+                close_start,
+            ),
+            close_ring: vec![f64::NAN; 241 * w],
+            ret_buf: vec![0.0; block * w],
+            risk_buf: [
+                vec![f64::NAN; block * w],
+                vec![f64::NAN; block * w],
+                vec![f64::NAN; block * w],
+            ],
         }
     }
-    fn advance(&mut self, until: usize) {
-        while self.next <= until {
-            let start = self.next * self.cols;
-            for (j, v) in self.last.iter_mut().enumerate() {
-                let p = self.raw.get(start + j) * self.adj.get(start + j);
-                if p.is_finite() && p > 0.0 {
-                    *v = p;
+
+    #[inline]
+    #[expect(clippy::too_many_arguments)]
+    fn advance_one(
+        raw: Numbers<'_>,
+        adj: Numbers<'_>,
+        cols: usize,
+        c0: usize,
+        w: usize,
+        next: &mut usize,
+        until: usize,
+        last: &mut [f64],
+        ring: &mut [f64],
+        history: usize,
+    ) {
+        while *next <= until {
+            let base = *next * cols + c0;
+            match (raw, adj) {
+                (Numbers::F64(r), Numbers::F64(a)) => {
+                    let rs = &r[base..base + w];
+                    let as_ = &a[base..base + w];
+                    for k in 0..w {
+                        let p = rs[k] * as_[k];
+                        if p.is_finite() && p > 0.0 {
+                            last[k] = p;
+                        }
+                    }
+                }
+                (Numbers::F32(r), Numbers::F32(a)) => {
+                    let rs = &r[base..base + w];
+                    let as_ = &a[base..base + w];
+                    for k in 0..w {
+                        let p = f64::from(rs[k]) * f64::from(as_[k]);
+                        if p.is_finite() && p > 0.0 {
+                            last[k] = p;
+                        }
+                    }
+                }
+                _ => {
+                    for (k, v) in last.iter_mut().enumerate() {
+                        let p = raw.get(base + k) * adj.get(base + k);
+                        if p.is_finite() && p > 0.0 {
+                            *v = p;
+                        }
+                    }
                 }
             }
-            let at = self.next % self.ring.len();
-            self.ring[at].copy_from_slice(&self.last);
-            self.next += 1;
+            let dst = (*next % history) * w;
+            ring[dst..dst + w].copy_from_slice(last);
+            *next += 1;
         }
     }
-    fn row(&self, index: usize) -> &[f64] {
-        &self.ring[index % self.ring.len()]
+
+    fn step_block(&mut self, begin: usize, end: usize, input: &Input<'_>) {
+        let w = self.c1 - self.c0;
+        let cols = input.cols;
+        let c0 = self.c0;
+        for s in begin..end {
+            let signal = input.signal_start + s;
+            let execution = input.execution_start + s;
+            if execution >= input.rows {
+                continue;
+            }
+            let at = (s - begin) * w;
+            Self::advance_one(
+                input.price,
+                input.adjustment,
+                cols,
+                c0,
+                w,
+                &mut self.exec_next,
+                (execution + 1).min(input.rows - 1),
+                &mut self.exec_last,
+                &mut self.exec_ring,
+                2,
+            );
+            let ret_dst = &mut self.ret_buf[at..at + w];
+            if execution + 1 < input.rows {
+                let r0 = (execution % 2) * w;
+                let r1 = ((execution + 1) % 2) * w;
+                let e0 = &self.exec_ring[r0..r0 + w];
+                let e1 = &self.exec_ring[r1..r1 + w];
+                for k in 0..w {
+                    ret_dst[k] = e1[k] / e0[k] - 1.0;
+                }
+            } else {
+                ret_dst.fill(f64::NAN);
+            }
+            Self::advance_one(
+                input.close,
+                input.adjustment,
+                cols,
+                c0,
+                w,
+                &mut self.close_next,
+                signal,
+                &mut self.close_last,
+                &mut self.close_ring,
+                241,
+            );
+            let ps = (signal % 241) * w;
+            let p_row = &self.close_ring[ps..ps + w];
+            let [rb0, rb1, rb2] = &mut self.risk_buf;
+            let r0_dst = &mut rb0[at..at + w];
+            let r1_dst = &mut rb1[at..at + w];
+            let r2_dst = &mut rb2[at..at + w];
+            if signal >= 240 {
+                let o20 = ((signal - 20) % 241) * w;
+                let o60 = ((signal - 60) % 241) * w;
+                let o240 = ((signal - 240) % 241) * w;
+                let d20 = &self.close_ring[o20..o20 + w];
+                let d60 = &self.close_ring[o60..o60 + w];
+                let d240 = &self.close_ring[o240..o240 + w];
+                for k in 0..w {
+                    let p = p_row[k];
+                    r0_dst[k] = 1.0 - p / d20[k];
+                    r1_dst[k] = 1.0 - p / d60[k];
+                    r2_dst[k] = d20[k] / d240[k] - 1.0;
+                }
+            } else {
+                let d20 = (signal >= 20).then(|| {
+                    let o = ((signal - 20) % 241) * w;
+                    &self.close_ring[o..o + w]
+                });
+                let d60 = (signal >= 60).then(|| {
+                    let o = ((signal - 60) % 241) * w;
+                    &self.close_ring[o..o + w]
+                });
+                for k in 0..w {
+                    let p = p_row[k];
+                    let v20 = d20.map_or(f64::NAN, |s| s[k]);
+                    let v60 = d60.map_or(f64::NAN, |s| s[k]);
+                    r0_dst[k] = 1.0 - p / v20;
+                    r1_dst[k] = 1.0 - p / v60;
+                    r2_dst[k] = f64::NAN;
+                }
+            }
+        }
     }
 }
 
@@ -238,7 +404,9 @@ impl Cross {
                 let bad = !self
                     .ops
                     .groups(&self.pool, &mut self.labels, input.groups, true, true);
-                let mut members = vec![Vec::new(); input.groups];
+                let est = n / input.groups.max(1) + 16;
+                let mut members: Vec<Vec<usize>> =
+                    (0..input.groups).map(|_| Vec::with_capacity(est)).collect();
                 for (j, &g) in self.labels.iter().enumerate() {
                     if g >= 0 {
                         members[g as usize].push(j);
@@ -380,11 +548,22 @@ fn run_distinct(
     }
     let block = BLOCK.min(t);
     let mut states = Vec::new();
-    let mut starts = Vec::new();
+    let mut ls_indices = Vec::with_capacity(variants.len() * pools);
+    // Place the heavier long-short (and weighted) books first so Rayon's
+    // calling thread (high-QoS P-core on hybrid CPUs) picks them up first.
     for (variant, config) in variants.iter().enumerate() {
-        starts.push(states.len());
         for pool in 0..pools {
-            for group in 0..books[variant] {
+            ls_indices.push(states.len());
+            let mut order = Vec::with_capacity(books[variant]);
+            order.push(input.groups);
+            if config.weighted {
+                order.push(books[variant] - 1);
+            }
+            for g in 0..input.groups {
+                order.push(g);
+            }
+            for group in order {
+                let is_weighted_book = config.weighted && group == books[variant] - 1;
                 states.push(Book {
                     variant,
                     pool,
@@ -399,12 +578,16 @@ fn run_distinct(
                     },
                     active: vec![false; block],
                     first_live: t,
-                    past: if config.weighted && group == books[variant] - 1 {
+                    past: if is_weighted_book && input.decay > 1 {
                         vec![vec![0.0; n]; input.decay.max(1).min(t)]
                     } else {
                         Vec::new()
                     },
-                    decayed: vec![0.0; n],
+                    decayed: if is_weighted_book && input.decay > 1 {
+                        vec![0.0; n]
+                    } else {
+                        Vec::new()
+                    },
                     holdings: (config.record_holdings && pool == 0 && group == input.groups).then(
                         || Holdings {
                             offsets: vec![0],
@@ -421,23 +604,25 @@ fn run_distinct(
         last: input.profile.then(Instant::now),
         stages: [Duration::ZERO; 5],
     };
-    let mut exec = Prices::new(
-        input.price,
-        input.adjustment,
-        n,
-        2,
-        input.execution_start.min(input.rows),
-    );
-    let mut close = Prices::new(
-        input.close,
-        input.adjustment,
-        n,
-        241,
-        input.signal_start.saturating_sub(240),
-    );
+    const COL_TILE: usize = 256;
+    let n_tiles = n.div_ceil(COL_TILE);
+    let mut tiles: Vec<PriceTile> = if n_tiles <= 1 {
+        (0..n_tiles)
+            .map(|ti| PriceTile::new(input, ti * COL_TILE, ((ti + 1) * COL_TILE).min(n), block))
+            .collect()
+    } else {
+        (0..n_tiles)
+            .into_par_iter()
+            .map(|ti| PriceTile::new(input, ti * COL_TILE, ((ti + 1) * COL_TILE).min(n), block))
+            .collect()
+    };
     clock.mark(1);
     let mut returns = vec![0.0; block * n];
-    let mut risk = vec![vec![f64::NAN; block * n]; 3];
+    let mut risk = [
+        vec![f64::NAN; block * n],
+        vec![f64::NAN; block * n],
+        vec![f64::NAN; block * n],
+    ];
     for begin in (0..t).step_by(block) {
         let end = (begin + block).min(t);
         let signals: Vec<_> = (begin..end)
@@ -445,42 +630,38 @@ fn run_distinct(
             .map_init(Cross::default, |cross, s| cross.prepare(input, s, &dot))
             .collect();
         clock.mark(0);
-        for s in begin..end {
-            let signal = input.signal_start + s;
-            let execution = input.execution_start + s;
-            let at = (s - begin) * n;
-            if execution >= input.rows {
-                continue;
+        if tiles.len() <= 1 {
+            if let Some(tile) = tiles.first_mut() {
+                tile.step_block(begin, end, input);
+                let len = (end - begin) * n;
+                returns[..len].copy_from_slice(&tile.ret_buf[..len]);
+                risk[0][..len].copy_from_slice(&tile.risk_buf[0][..len]);
+                risk[1][..len].copy_from_slice(&tile.risk_buf[1][..len]);
+                risk[2][..len].copy_from_slice(&tile.risk_buf[2][..len]);
             }
-            exec.advance((execution + 1).min(input.rows - 1));
-            for (j, r) in returns[at..at + n].iter_mut().enumerate() {
-                *r = if execution + 1 < input.rows {
-                    exec.row(execution + 1)[j] / exec.row(execution)[j] - 1.0
-                } else {
-                    f64::NAN
-                };
-            }
-            close.advance(signal);
-            for (j, &p) in close.row(signal).iter().enumerate() {
-                let d20 = if signal >= 20 {
-                    close.row(signal - 20)[j]
-                } else {
-                    f64::NAN
-                };
-                let d60 = if signal >= 60 {
-                    close.row(signal - 60)[j]
-                } else {
-                    f64::NAN
-                };
-                let d240 = if signal >= 240 {
-                    close.row(signal - 240)[j]
-                } else {
-                    f64::NAN
-                };
-                risk[0][at + j] = 1.0 - p / d20;
-                risk[1][at + j] = 1.0 - p / d60;
-                risk[2][at + j] = d20 / d240 - 1.0;
-            }
+        } else {
+            tiles
+                .par_iter_mut()
+                .for_each(|tile| tile.step_block(begin, end, input));
+            let rows_in_blk = end - begin;
+            let [r0_all, r1_all, r2_all] = &mut risk;
+            returns[..rows_in_blk * n]
+                .par_chunks_mut(n)
+                .zip(r0_all[..rows_in_blk * n].par_chunks_mut(n))
+                .zip(r1_all[..rows_in_blk * n].par_chunks_mut(n))
+                .zip(r2_all[..rows_in_blk * n].par_chunks_mut(n))
+                .enumerate()
+                .for_each(|(offset, (((ret_row, r0), r1), r2))| {
+                    for tile in &tiles {
+                        let (c0, c1) = (tile.c0, tile.c1);
+                        let w = c1 - c0;
+                        let src = offset * w;
+                        ret_row[c0..c1].copy_from_slice(&tile.ret_buf[src..src + w]);
+                        r0[c0..c1].copy_from_slice(&tile.risk_buf[0][src..src + w]);
+                        r1[c0..c1].copy_from_slice(&tile.risk_buf[1][src..src + w]);
+                        r2[c0..c1].copy_from_slice(&tile.risk_buf[2][src..src + w]);
+                    }
+                });
         }
         clock.mark(1);
         states.par_iter_mut().for_each(|state| {
@@ -548,25 +729,30 @@ fn run_distinct(
                     },
                 };
                 let scheduled = s.is_multiple_of(config.rebalance);
-                (state.pnl[dest], state.turnover[dest]) = state.engine.step(
+                (state.pnl[dest], state.turnover[dest]) = state.engine.step_opt(
                     0,
                     if scheduled { target } else { RowTarget::Hold },
                     &market,
                     0,
                     &dot,
+                    false,
                 );
                 if scheduled && let Some(snapshot) = &mut state.holdings {
                     snapshot.days.push(dest);
-                    for (col, &weight) in state.engine.held().iter().enumerate() {
-                        if weight != 0.0 {
-                            snapshot.columns.push(col as u32);
-                            snapshot.weights.push(weight);
-                        }
+                    let (live, weights) = state.engine.live_entries(0);
+                    for &col in live {
+                        snapshot.columns.push(col as u32);
+                        snapshot.weights.push(weights[col]);
                     }
                     snapshot.offsets.push(snapshot.columns.len());
                 }
                 if group == input.groups {
-                    state.held[r..r + n].copy_from_slice(state.engine.held());
+                    let dst = &mut state.held[r..r + n];
+                    dst.fill(0.0);
+                    let (live, weights) = state.engine.live_entries(0);
+                    for &col in live {
+                        dst[col] = weights[col];
+                    }
                     state.active[offset] = state.engine.active(0);
                     if state.active[offset] {
                         state.first_live = state.first_live.min(dest);
@@ -582,7 +768,7 @@ fn run_distinct(
                 let variant = (item / pools) % variants.len();
                 let offset = item / (pools * variants.len());
                 let s = begin + offset;
-                let state = &states[starts[variant] + pool * books[variant] + input.groups];
+                let state = &states[ls_indices[variant * pools + pool]];
                 let mut out = [f64::NAN; 4];
                 if input.execution_start + s < input.rows && state.active[offset] {
                     let at = offset * n;

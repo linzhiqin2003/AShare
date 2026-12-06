@@ -100,11 +100,34 @@ pub(super) fn realized(before: f64, q: f64, basis: f64, price: f64, multiplier: 
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "Explicit account state")]
+#[inline]
+pub(super) fn project_with_quote(
+    mut a: Account,
+    mut fm: f64,
+    i: usize,
+    q: f64,
+    x: Quote,
+    before: f64,
+    basis: f64,
+    day: usize,
+    m: &Market<'_>,
+) -> (Account, f64) {
+    if q == 0.0 {
+        return (a, fm);
+    }
+    let mult = m.futures.as_ref().unwrap().multiplier[i];
+    a.cash += realized(before, q, basis, x.price, mult) - x.fees.commission;
+    fm -= margin(before, basis, day, i, m);
+    fm += margin(before + q, x.price, day, i, m);
+    (a, fm)
+}
+
 /// Account and total collateral after a hypothetical contract fill.
 #[expect(clippy::too_many_arguments, reason = "Explicit account state")]
 pub(super) fn project(
-    mut a: Account,
-    mut fm: f64,
+    a: Account,
+    fm: f64,
     i: usize,
     q: f64,
     before: f64,
@@ -117,11 +140,7 @@ pub(super) fn project(
         return (a, fm);
     }
     let x = quote(q, i, day, m, s);
-    let mult = m.futures.as_ref().unwrap().multiplier[i];
-    a.cash += realized(before, q, basis, x.price, mult) - x.fees.commission;
-    fm -= margin(before, basis, day, i, m);
-    fm += margin(before + q, x.price, day, i, m);
-    (a, fm)
+    project_with_quote(a, fm, i, q, x, before, basis, day, m)
 }
 
 /// Contract state owned by the runner when `FUT = true`.
@@ -136,24 +155,6 @@ pub struct Book<'s> {
 impl Book<'_> {
     /// Execute a contract fill. The runner never reverses a position in one
     /// fill: reversals are a complete close followed by a separate opening.
-    #[expect(clippy::too_many_arguments, reason = "Explicit fill context")]
-    pub(super) fn execute(
-        &mut self,
-        shares: &mut [f64],
-        cash: &mut f64,
-        i: usize,
-        q: f64,
-        day: usize,
-        carry: bool,
-        forced: bool,
-        m: &Market<'_>,
-        s: &Settings<'_>,
-        out: &mut Output,
-    ) {
-        let x = quote(q, i, day, m, s);
-        self.execute_quote(shares, cash, i, q, day, carry, forced, m, out, x);
-    }
-
     #[expect(clippy::too_many_arguments, reason = "Explicit fill context")]
     pub(super) fn execute_quote(
         &mut self,

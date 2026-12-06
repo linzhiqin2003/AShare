@@ -280,6 +280,7 @@ class Market:
     crypto_spot: bool = field(default=False, kw_only=True)
     validate: bool = field(default=True, kw_only=True)
     first_delist: IntArray = field(init=False, repr=False)
+    first_close: IntArray = field(init=False, repr=False)
     action_indptr: IntArray = field(init=False, repr=False)
     action_cols: IntArray = field(init=False, repr=False)
 
@@ -334,18 +335,12 @@ class Market:
             raise ValueError("crypto_spot: expected bool, spot-only market")
         if not isinstance(self.validate, bool):
             raise ValueError("validate: expected bool")
+        empty, none = np.empty((0, 0)), np.empty((0, 0), np.uint8)
         bars = [getattr(self, k) for k in ("open", "high", "low")]
         if self.validate and any(b is not None for b in bars):
-            for name, b in zip(("open", "high", "low"), bars, strict=True):
-                if b is not None:
-                    nonnegative(b, name, nan=True, positive=True)
-            if all(b is not None for b in bars):
-                o, h, lo = bars
-                with np.errstate(invalid="ignore"):
-                    bad = (lo > h) | (lo > o) | (o > h)
-                if np.any(bad):
-                    raise ValueError("open/high/low: expected low <= open <= high")
-        empty, none = np.empty((0, 0)), np.empty((0, 0), np.uint8)
+            _core.validate_ohlc(
+                *(empty if b is None else b for b in bars),
+            )
 
         def floats(name):
             value = getattr(self, name)
@@ -357,7 +352,7 @@ class Market:
 
         # Content checks (if requested), the first delist row and the sparse
         # daily corporate-action index are computed in parallel in Rust.
-        first, pointers, columns = _core.prepare_market(
+        first, first_close, pointers, columns = _core.prepare_market(
             self.exec_price,
             self.close,
             masks("can_buy"),
@@ -369,9 +364,10 @@ class Market:
             masks("can_short"),
             self.validate,
         )
-        for a in (first, pointers, columns):
+        for a in (first, first_close, pointers, columns):
             a.flags.writeable = False
         object.__setattr__(self, "first_delist", first)
+        object.__setattr__(self, "first_close", first_close)
         object.__setattr__(self, "action_indptr", pointers)
         object.__setattr__(self, "action_cols", columns)
         if self.futures is not None:
@@ -480,29 +476,36 @@ class Targets:
         `limits` (T×N, NaN = ordinary) attaches a limit price to a cell; a
         cell with a limit is kept even when its weight is 0 (a limit exit).
         """
+        from . import _core
+
         w = array(weights, "weights", np.float64, 2)
-        days = np.flatnonzero(~np.all(np.isnan(w), axis=1))
-        keep = (w != 0) & ~np.isnan(w)
         lim = None
         if limits is not None:
             lim = array(limits, "limits", np.float64, 2)
             if lim.shape != w.shape:
                 raise ValueError("limits: expected the shape of weights")
-            row_on = ~np.all(np.isnan(w), axis=1)[:, None]
-            keep = keep | (~np.isnan(lim) & row_on)
-        rows, cols = np.nonzero(keep)
-        counts = np.bincount(rows, minlength=w.shape[0])[days]
-        indptr = np.concatenate(([0], np.cumsum(counts)))
-        values = np.nan_to_num(w[rows, cols], nan=0.0)
-        return cls(
-            days,
-            indptr,
-            cols,
-            values,
-            kind,
-            None if lim is None else lim[rows, cols],
-            validate=validate,
+        if kind not in ("weights", "shares"):
+            raise ValueError("kind: expected weights or shares")
+        if not isinstance(validate, bool):
+            raise ValueError("validate: expected bool")
+        days, indptr, cols, values, lim_out, has_neg, max_sum = _core.from_dense(
+            w, np.empty((0, 0)) if lim is None else lim, validate
         )
+        for a in (days, indptr, cols, values):
+            a.flags.writeable = False
+        if lim is not None:
+            lim_out.flags.writeable = False
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "days", days)
+        object.__setattr__(obj, "indptr", indptr)
+        object.__setattr__(obj, "cols", cols)
+        object.__setattr__(obj, "weights", values)
+        object.__setattr__(obj, "kind", kind)
+        object.__setattr__(obj, "limits", None if lim is None else lim_out)
+        object.__setattr__(obj, "validate", validate)
+        object.__setattr__(obj, "has_negative", has_neg)
+        object.__setattr__(obj, "max_row_sum", max_sum)
+        return obj
 
     def to_dense(self, t: int, n: int) -> FloatArray:
         if not isinstance(t, int) or not isinstance(n, int) or t < 0 or n < 0:
@@ -610,7 +613,7 @@ class TradeReason(IntEnum):
     LIMIT = 5
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Trade:
     day: int
     col: int
@@ -624,7 +627,7 @@ class Trade:
     reason: TradeReason = TradeReason.REBALANCE
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DelistEvent:
     day: int
     col: int
@@ -633,14 +636,14 @@ class DelistEvent:
     proceeds: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LiquidationEvent:
     day: int
     col: int
     qty: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExpiryEvent:
     day: int
     col: int

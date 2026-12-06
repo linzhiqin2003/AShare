@@ -2,6 +2,22 @@
 
 每一项优化一条：改了什么、手段、改动前后的配对计时、一致性结论、对应提交。试过放弃的也记。发现不合理时按提交回滚。计时条件写在每条里；忙机上的数字只看相对关系，正式数字等空闲机器上重测。
 
+## 回测引擎第二轮全面优化（2026-12-06，基于 `c1fc005`）
+
+本轮围绕 `panelbt` 内核、PyO3 绑定与 `ashare.backtest` 适配层实施 7 项无损（100% 逐位一致）优化，所有变更均以冻结的 `c1fc005` 构建在同机（Apple M5 Pro 15 核 / 24 GB / macOS 25.6 arm64）上做交替 AB/BA 配对实测与 SHA-256 逐位核对，并全部通过 `make check`（`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测与 6,844 项 pytest，0 失败）。
+
+| 编号 | 做了什么 | 代表场景配对计时（`c1fc005` → 优化后） | 一致性与回归守卫 | 提交 |
+|---|---|---|---|---|
+| [P-026](perf_log.d/P-026-panelbt-past-close-and-buffers.md) | `past_close` 惰性缓存与 `first_close`、`affordable` 严格递减、`merge_commands` 归并与纯退市快路径 | 合成 IPO `233.4 → 2.78 ms`（**83.9×**）；真实 A 股（4841×5927）月度 `493.4 → 12.1 ms`（**40.6×**）、周度 `3.67 s → 45.8 ms`（**80.1×**）、全市场 `18.2 s → 164.1 ms`（**110.9×**） | 全字段逐位一致；新增 ULP 收敛与 IPO 对拍回归 | `main`（本批） |
+| [P-027](perf_log.d/P-027-panelbt-batch-packed-and-pool.md) | `BatchOutput` 连续张量直出、每线程 `RunScratch`、Rayon 线程池缓存、CSR 校验顺序修补 | `bench/benchmark.py` K=1000 `491.1 → 171.0 ms`（**2.87×**，后处理 `213.9 → 0.414 ms` **517×**）；交替 `batch_k1000_15t` `321.2 → 172.8 ms`（1.86×）；小批量 `K=2` `0.674 → 0.338 ms`（2.00×） | 与单次 `bt.run` 逐位一致；畸形 `indptr` 不再 panic | `main`（本批） |
+| [P-028](perf_log.d/P-028-panelbt-quotes-bisection-crypto-icache.md) | 成交 `Quote` 复用、二分收敛与 L1 `SpotPrep`、加密静默小时融合、稀疏 `wallets.close`、去掉巨型函数 `#[inline(always)]` | `crypto_70k` `177.0 → 95.2 ms`（**1.86×**）；`long_short_scaled` `12.89 → 6.43 ms`（**2.01×**）；`lots_d100` `20.99 → 13.97 ms`（1.50×）；`__text` 净减 34 KiB | 174 项加密/参考对照全过；放弃无效整手篮子早停 | `main`（本批） |
+| [P-029](perf_log.d/P-029-panelbt-validation-from-dense-market.md) | `scan_close`/`scan_delist`/`action_index_checked` 单遍融合、并行 `validate_ohlc`/`validate_crypto`/`from_dense`、`market_inputs` 去 `nan_to_num` | `from_dense` `48.62 → 0.995 ms`（**48.9×**）；`market_crypto_val` `62.68 → 8.29 ms`（**7.57×**）；`market_val_ohlc` `52.41 → 15.31 ms`（**3.42×**）；`market_val_8` `17.35 → 9.37 ms`（1.85×）；真实 `market_inputs` `55.7 → 38.7 ms`（1.44×） | 字段报错优先级不变；`cash_dividend=inf` 不再被截断 | `main`（本批） |
+| [P-030](perf_log.d/P-030-panelbt-weights-and-group-weights-parallel.md) | `weights` `held_dirty` 与第 0 轮短路、`run_weights_batch` 分块并行、`group_weights` `PriceTile` 256 列并行与重账本优先调度 | `weights_batch_11g` `135.2 → 27.6 ms`（**4.90×**）；`group_weights_10g` `121.6 → 75.0 ms`（**1.62×**）；真实 A 股 `group_weights` `352.1 → 300.7 ms`（1.17×，阶段 1 `68.0 → 25.9 ms` **2.63×**） | 含 `-0.0` 符号位逐位一致；1567 项 `test/factor/` 全过 | `main`（本批） |
+| [P-031](perf_log.d/P-031-panelbt-simulator-snapshot-and-trades.md) | Slice-by-4 CRC32 与零克隆 `Stepper::encode`、栈数组 `with_market!`、聚合 `state_info`、`DayRecord._make`、惰性市场摘要、`slots` + Rust `TradeFactory` | `sim_init_full` `688.7 → 0.161 ms`（**4269×**）；`sim_state_step_4000` `20.55 → 6.90 ms`（**2.98×**）；`sim_snapshot_roundtrip` `27.71 → 12.59 ms`（**2.20×**）；`record_trades_d100` `293.5 → 110.8 ms`（**2.65×**） | `PBTSTEP2/3/4` 快照逐字节兼容；`Trade` 保持标准 dataclass | `main`（本批） |
+| [P-032](perf_log.d/P-032-ashare-backtest-adapters.md) | `TwoWallet.step` 在无外部回调小时跳过 16 数组 `_frozen` 深拷贝 | `TwoWallet` 4800 小时（`MarginBand` + `follow_spot`）`229.6 → 167.3 ms`（**1.37×**） | 与原版逐位一致；外部读取 `.state` 与自定义回调仍全冻结 | `main`（本批） |
+
+24 项标准交替配对场景全部提速（**1.17× – 4269×**，0 回退、24/24 SHA-256 逐位一致）；`bench/benchmark.py` 完整 A 股规则单次 `lots` 达到 **1.50 ms**（min 1.39 ms，低于原定 2 ms 目标）、`fractional` **1.12 ms**、`batch (K=1000)` **171.0 ms**。
+
 ## 分组回测与平台共享（2026-11-14，基于 `a5ea630`，未提交）
 
 每项分别开关并交替测量；不将内核、Python 准备和平台总耗时相加。完整验收和保守取舍见

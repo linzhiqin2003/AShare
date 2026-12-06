@@ -346,7 +346,7 @@ def _prepare(
         scalars,
         flags,
         market.first_delist,
-        (market.action_indptr, market.action_cols),
+        (market.action_indptr, market.action_cols, market.first_close),
         futures,
     )
 
@@ -371,6 +371,8 @@ def _validated(market: Market, targets: Sequence[Targets]) -> bool:
 def _trades(raw: dict[str, Any]):
     if raw["trades"] is None:
         return None
+    if raw.get("trades_built"):
+        return raw["trades"]
     if not raw["reasons"]:
         return [Trade(*x) for x in raw["trades"]]
     reasons = dict(raw["reasons"])
@@ -445,6 +447,13 @@ def run(
     )
 
 
+_F64_METRICS_BASE = tuple(
+    k for k in METRICS if not k.startswith("n_") and k != "margin_call"
+)
+_F64_METRICS_CRYPTO = _F64_METRICS_BASE + CRYPTO_METRICS
+_I64_METRICS = tuple(k for k in METRICS if k.startswith("n_"))
+
+
 def run_batch(
     market: Market,
     targets: Sequence[Targets],
@@ -457,7 +466,7 @@ def run_batch(
         raise ValueError("threads: expected nonnegative integer")
     config = config or Config()
     return _batch_result(
-        _core.run(
+        _core.run_batch(
             *_prepare(market, targets, costs or Costs(), config),
             *_checks(targets, config),
             threads,
@@ -471,9 +480,69 @@ def run_batch(
     )
 
 
+def _batch_trades(trades_list, reasons_list):
+    out = []
+    for raw_trades, raw_reasons in zip(trades_list, reasons_list, strict=True):
+        if not raw_reasons:
+            out.append([Trade(*x) for x in raw_trades])
+        else:
+            reasons = dict(raw_reasons)
+            out.append(
+                [
+                    Trade(*x, TradeReason(reasons[k])) if k in reasons else Trade(*x)
+                    for k, x in enumerate(raw_trades)
+                ]
+            )
+    return out
+
+
 def _batch_result(raw, t, n, record, validated=True, crypto=False, wallet=False):
     metrics = METRICS + (CRYPTO_METRICS if crypto else ())
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
+    if isinstance(raw, dict) and raw.get("packed"):
+        f64_keys = _F64_METRICS_CRYPTO if crypto else _F64_METRICS_BASE
+        daily_f64 = raw["daily_f64"]
+        daily_i64 = raw["daily_i64"]
+        daily = {key: daily_f64[i] for i, key in enumerate(f64_keys)}
+        for i, key in enumerate(_I64_METRICS):
+            daily[key] = daily_i64[i]
+        daily["margin_call"] = raw["margin_call"]
+        counts = raw["counts"]
+        rule_counts = raw["rule_counts"]
+        return Result(
+            **daily,
+            wallet_balance=raw.get("wallet_balance")
+            if "wallet_balance" in raw
+            else (np.empty((0, t)) if wallet else None),
+            unrealized=raw.get("unrealized")
+            if "unrealized" in raw
+            else (np.empty((0, t)) if wallet else None),
+            positions=raw["positions"] if record else None,
+            trades=(
+                raw["trades"]
+                if raw.get("trades_built")
+                else _batch_trades(raw["trades"], raw["reasons"])
+            )
+            if record
+            else None,
+            diagnostics={key: counts[:, i] for i, key in enumerate(COUNTERS)}
+            | (
+                {}
+                if rule_counts is None
+                else {k: rule_counts[:, i] for i, k in enumerate(RULE_COUNTERS)}
+            ),
+            coverage={
+                key: counts[:, len(COUNTERS) + i] for i, key in enumerate(counters)
+            },
+            delist_events=[[DelistEvent(*e) for e in row] for row in raw["events"]],
+            liquidation_events=[
+                [LiquidationEvent(*e) for e in row] for row in raw["liquidations"]
+            ],
+            bankruptcy_events=raw["bankruptcies"],
+            expiry_events=[[ExpiryEvent(*e) for e in row] for row in raw["expiries"]],
+            contribution=raw["contribution"],
+            inputs_validated=validated,
+        )
     if not record:
         # Assemble one contiguous daily tensor without K intermediate Results.
         tensor = (

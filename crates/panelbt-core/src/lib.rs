@@ -33,6 +33,7 @@ pub struct Market<'a> {
     pub split: &'a [f64],
     pub dividend: &'a [f64],
     pub first_delist: &'a [i64],
+    pub first_close: &'a [i64],
     pub action_indptr: &'a [i64],
     pub action_cols: &'a [i64],
     pub futures: Option<Futures<'a>>,
@@ -47,7 +48,7 @@ pub struct Targets<'a> {
     pub shares: bool,
 }
 pub struct Settings<'a> {
-    pub vectors: Vec<&'a [f64]>,
+    pub vectors: [&'a [f64]; 16],
     pub scalars: &'a [f64],
     pub flags: &'a [bool],
     pub slippage: &'a [f64],
@@ -77,6 +78,8 @@ impl Settings<'_> {
 }
 pub type Trade = (usize, usize, f64, f64, f64, f64, f64, f64, f64);
 pub type DelistEvent = (usize, usize, f64, f64, f64);
+pub type LiquidationEvent = (usize, usize, f64);
+pub type ExpiryEvent = (usize, usize, f64, f64, f64);
 #[derive(Clone)]
 pub struct Output {
     pub wallet: Option<wallets::Ledger>,
@@ -156,6 +159,7 @@ pub struct State<'s> {
     pub shares: &'s mut [f64],
     pub last: &'s mut [f64],
     pub held: Vec<usize>,
+    pub held_dirty: bool,
 }
 /// Per-position bookkeeping maintained only when `T` (tracking) is compiled
 /// in: the stepping interface and declarative rules. Empty slices otherwise.
@@ -230,6 +234,26 @@ fn fill<const T: bool>(
     out: &mut Output,
 ) {
     let x = quote_at(q, i, day, raw, m, s);
+    fill_quote::<T>(day, i, q, raw, x, carry, forced, m, s, st, trk, rb, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_quote<const T: bool>(
+    day: usize,
+    i: usize,
+    q: f64,
+    raw: f64,
+    x: Quote,
+    carry: bool,
+    forced: bool,
+    m: &Market<'_>,
+    s: &Settings<'_>,
+    st: &mut State<'_>,
+    trk: &mut Track<'_>,
+    rb: &mut rules::RuleBook,
+    out: &mut Output,
+) {
     let before = st.shares[i];
     st.cash += movement(q, x);
     st.shares[i] += q;
@@ -289,29 +313,162 @@ fn fill<const T: bool>(
     }
     if before == 0.0 && st.shares[i] != 0.0 {
         st.held.push(i);
+        st.held_dirty = true;
+    } else if before != 0.0 && st.shares[i] == 0.0 {
+        st.held_dirty = true;
     }
     if T {
         track_fill(trk, i, before, st.shares[i], q, raw, day);
         rb.on_fill(i, before, q, st.shares[i]);
     }
 }
-fn past_close(m: &Market<'_>, day: usize, i: usize) -> f64 {
-    for d in (0..day).rev() {
+fn past_close_cached(
+    past_day: &mut Vec<i64>,
+    past_val: &mut Vec<f64>,
+    m: &Market<'_>,
+    day: usize,
+    i: usize,
+) -> f64 {
+    let d_i64 = day as i64;
+    if !m.first_close.is_empty() && d_i64 <= m.first_close[i] {
+        return 0.0;
+    }
+    if past_day.is_empty() {
+        past_day.resize(m.n, -1);
+        past_val.resize(m.n, 0.0);
+    }
+    if past_day[i] == d_i64 {
+        return past_val[i];
+    }
+    let prev_d = past_day[i];
+    let has_prev = prev_d >= 0 && prev_d < d_i64;
+    let stop = if has_prev { prev_d as usize } else { 0 };
+    let mut found_d: Option<usize> = None;
+    let mut mark = 0.0;
+    for d in (stop..day).rev() {
         let p = m.close[d * m.n + i];
         if p.is_finite() {
-            let mut mark = p;
-            for j in d + 1..=day {
-                if !m.dividend.is_empty() {
-                    mark = (mark - m.dividend[j * m.n + i]).max(0.0);
-                }
-                if !m.split.is_empty() {
-                    mark /= m.split[j * m.n + i];
-                }
-            }
-            return mark;
+            found_d = Some(d);
+            mark = p;
+            break;
         }
     }
-    0.0
+    let start_j = if let Some(d) = found_d {
+        d + 1
+    } else if has_prev {
+        mark = past_val[i];
+        (prev_d as usize) + 1
+    } else {
+        past_day[i] = d_i64;
+        past_val[i] = 0.0;
+        return 0.0;
+    };
+    if !m.dividend.is_empty() || !m.split.is_empty() {
+        for j in start_j..=day {
+            if !m.dividend.is_empty() {
+                mark = (mark - m.dividend[j * m.n + i]).max(0.0);
+            }
+            if !m.split.is_empty() {
+                mark /= m.split[j * m.n + i];
+            }
+        }
+    }
+    past_day[i] = d_i64;
+    past_val[i] = mark;
+    mark
+}
+
+#[inline]
+fn step_down_quantity(q: f64, minimum: f64, step: f64, crypto_spot: bool) -> f64 {
+    if step == 0.0 {
+        q.next_down().max(0.0)
+    } else {
+        let next = spot_quantity(q - step, minimum, step, crypto_spot);
+        if next < q {
+            next
+        } else {
+            let lower = spot_quantity(q.next_down(), minimum, step, crypto_spot);
+            if lower < q {
+                lower
+            } else {
+                let units = (q / step).floor() - 1.0;
+                let cand = units * step;
+                if cand < q && cand >= minimum {
+                    cand
+                } else if q.next_down() >= minimum {
+                    q.next_down()
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn merge_commands<const FUT: bool>(
+    commands: &mut Vec<(usize, f64)>,
+    spot_held: &[usize],
+    fut_held: &[usize],
+    cols: &[i64],
+    weights: &[f64],
+) {
+    commands.clear();
+    if !FUT || fut_held.is_empty() {
+        let (mut a, mut b) = (0, 0);
+        while a < spot_held.len() && b < cols.len() {
+            let ha = spot_held[a];
+            let cb = cols[b] as usize;
+            if ha < cb {
+                commands.push((ha, 0.0));
+                a += 1;
+            } else {
+                while b + 1 < cols.len() && cols[b + 1] as usize == cb {
+                    b += 1;
+                }
+                commands.push((cb, weights[b]));
+                if ha == cb {
+                    a += 1;
+                }
+                b += 1;
+            }
+        }
+        for &ha in &spot_held[a..] {
+            commands.push((ha, 0.0));
+        }
+        while b < cols.len() {
+            let cb = cols[b] as usize;
+            while b + 1 < cols.len() && cols[b + 1] as usize == cb {
+                b += 1;
+            }
+            commands.push((cb, weights[b]));
+            b += 1;
+        }
+    } else {
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        loop {
+            let ha = spot_held.get(a).copied().unwrap_or(usize::MAX);
+            let hb = fut_held.get(b).copied().unwrap_or(usize::MAX);
+            let cc = cols.get(c).map_or(usize::MAX, |&x| x as usize);
+            let col = ha.min(hb).min(cc);
+            if col == usize::MAX {
+                break;
+            }
+            let w = if col == cc {
+                while c + 1 < cols.len() && cols[c + 1] as usize == col {
+                    c += 1;
+                }
+                let val = weights[c];
+                c += 1;
+                val
+            } else {
+                0.0
+            };
+            commands.push((col, w));
+            a += usize::from(col == ha);
+            b += usize::from(col == hb);
+        }
+    }
 }
 fn capacity(m: &Market<'_>, s: &Settings<'_>, day: usize, i: usize, step: f64) -> f64 {
     if s.scalars[6] > 0.0 && !m.volume.is_empty() {
@@ -343,8 +500,28 @@ fn spot_quantity(quantity: f64, minimum: f64, step: f64, enabled: bool) -> f64 {
     let rounded = units * step;
     if rounded < minimum { 0.0 } else { rounded }
 }
-fn projected(
+#[inline]
+fn projected_with_quote(
     mut a: Account,
+    i: usize,
+    q: f64,
+    x: Quote,
+    current: f64,
+    day: usize,
+    m: &Market<'_>,
+) -> Account {
+    if q == 0.0 {
+        return a;
+    }
+    a.cash += movement(q, x);
+    let p = m.price[day * m.n + i];
+    a.long += ((current + q).max(0.0) - current.max(0.0)) * p;
+    a.short += ((current + q).min(0.0) - current.min(0.0)) * -p;
+    a
+}
+#[inline]
+fn projected(
+    a: Account,
     i: usize,
     q: f64,
     current: f64,
@@ -355,11 +532,7 @@ fn projected(
     if q == 0.0 {
         return a;
     }
-    a.cash += movement(q, quote(q, i, day, m, s));
-    let p = m.price[day * m.n + i];
-    a.long += ((current + q).max(0.0) - current.max(0.0)) * p;
-    a.short += ((current + q).min(0.0) - current.min(0.0)) * -p;
-    a
+    projected_with_quote(a, i, q, quote(q, i, day, m, s), current, day, m)
 }
 #[allow(clippy::too_many_arguments)]
 fn affordable(
@@ -396,6 +569,12 @@ fn affordable(
         let (mut lo, mut hi) = (0.0, desired);
         for _ in 0..64 {
             let mid = (lo + hi) * 0.5;
+            if mid == lo || mid == hi {
+                break;
+            }
+            if step > 0.0 && hi - lo < step && lot(lo, min, step) == lot(hi, min, step) {
+                break;
+            }
             if cost(mid) <= cash {
                 lo = mid
             } else {
@@ -405,36 +584,20 @@ fn affordable(
         lot(lo, min, step)
     };
     while q > 0.0 && cost(q) > cash {
-        q = if step == 0.0 {
-            q.next_down()
-        } else {
-            lot(q - step, min, step)
-        }
+        q = step_down_quantity(q, min, step, crypto_spot);
     }
     q
 }
 
 pub fn run(m: &Market<'_>, targets: &Targets<'_>, s: &Settings<'_>) -> Output {
-    if m.futures.as_ref().is_some_and(|f| f.crypto.is_some()) {
-        run_selected::<true>(m, targets, s)
-    } else {
-        run_selected::<false>(m, targets, s)
-    }
-}
-fn run_selected<const C: bool>(m: &Market<'_>, targets: &Targets<'_>, s: &Settings<'_>) -> Output {
-    // Rules and limit targets compile in position tracking. With futures
-    // columns only exit rules are accepted at input (they act on spot columns).
     let track = s.rules.is_some() || !targets.limits.is_empty();
-    match (s.flags[6], m.futures.is_some(), track) {
-        (true, false, false) => run_impl::<true, false, false, C>(m, targets, s),
-        (false, false, false) => run_impl::<false, false, false, C>(m, targets, s),
-        (true, true, false) => run_impl::<true, true, false, C>(m, targets, s),
-        (false, true, false) => run_impl::<false, true, false, C>(m, targets, s),
-        (true, false, true) => run_impl::<true, false, true, C>(m, targets, s),
-        (false, false, true) => run_impl::<false, false, true, C>(m, targets, s),
-        (true, true, true) => run_impl::<true, true, true, C>(m, targets, s),
-        (false, true, true) => run_impl::<false, true, true, C>(m, targets, s),
+    let fut = m.futures.is_some();
+    let mut sc = RunScratch::new(m, s, track, fut, s.flags[6] && !fut);
+    if s.flags[1] {
+        sc.core.out.positions = Some(vec![0.0; m.t * m.n]);
     }
+    run_into_scratch(m, targets, s, &mut sc, None);
+    sc.core.out
 }
 #[inline]
 fn is_future<const FUT: bool>(m: &Market<'_>, i: usize) -> bool {
@@ -469,6 +632,25 @@ fn lot_terms<const FUT: bool, const C: bool>(
 fn feasible(a: Account, fm: f64, s: &Settings<'_>, day: usize) -> bool {
     a.margin(s.v(11, day), s.v(12, day), fm) <= a.equity()
         && (s.flags[3] || a.own_cash(s.flags[4]) - fm >= 0.0)
+}
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn project_any_quote<const FUT: bool>(
+    a: Account,
+    fm: f64,
+    i: usize,
+    q: f64,
+    x: Quote,
+    shares: &[f64],
+    basis: &[f64],
+    day: usize,
+    m: &Market<'_>,
+) -> (Account, f64) {
+    if is_future::<FUT>(m, i) {
+        futures::project_with_quote(a, fm, i, q, x, shares[i], basis[i], day, m)
+    } else {
+        (projected_with_quote(a, i, q, x, shares[i], day, m), fm)
+    }
 }
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -508,7 +690,7 @@ fn quote_any<const FUT: bool>(
 /// that reserve collateral before the legacy cash-funded spot basket.
 #[allow(clippy::too_many_arguments)]
 fn open_basket<const FUT: bool, const T: bool, const C: bool>(
-    orders: &mut [(usize, f64)],
+    orders: &mut [(usize, f64, Quote)],
     account: &mut Account,
     fm: &mut f64,
     count_spot_scaling: bool,
@@ -527,34 +709,155 @@ fn open_basket<const FUT: bool, const T: bool, const C: bool>(
     let lot = |q, min, step| spot_quantity(q, min, step, crypto_spot);
     if FUT {
         // Hedge openings reserve collateral before short sales and spot buys.
-        orders.sort_by_key(|&(i, q)| (!is_future::<FUT>(m, i), q > 0.0, i));
+        orders.sort_by_key(|&(i, q, _)| (!is_future::<FUT>(m, i), q > 0.0, i));
     } else {
-        orders.sort_by_key(|&(i, q)| (q > 0.0, i));
+        orders.sort_by_key(|&(i, q, _)| (q > 0.0, i));
     }
-    let trial = |scale: f64| {
+    // Evaluate full basket using the already-computed initial quotes.
+    let full = {
         let (mut a, mut margin) = (*account, *fm);
-        for &(i, q) in orders.iter() {
+        for &(i, q, x0) in orders.iter() {
             let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
-            let q = q.signum() * lot(q.abs() * scale, minimum, step);
-            if q != 0.0 {
-                (a, margin) = project_any::<FUT>(a, margin, i, q, st.shares, book.basis, day, m, s);
+            let q1 = q.signum() * lot(q.abs(), minimum, step);
+            if q1 != 0.0 {
+                if q1 == q {
+                    (a, margin) = project_any_quote::<FUT>(
+                        a, margin, i, q1, x0, st.shares, book.basis, day, m,
+                    );
+                } else {
+                    (a, margin) =
+                        project_any::<FUT>(a, margin, i, q1, st.shares, book.basis, day, m, s);
+                }
             }
         }
         (a, margin)
     };
-    let full = trial(1.0);
     let scale = if feasible(full.0, full.1, s, day) {
         1.0
     } else {
         if count_spot_scaling && !(T && rb.limit_scaled[1]) {
             out.counts[20] += 1;
         }
-        if FUT && orders.iter().any(|&(i, _)| is_future::<FUT>(m, i)) {
+        if FUT && orders.iter().any(|&(i, _, _)| is_future::<FUT>(m, i)) {
             out.counts[33] += 1;
         }
+        struct SpotPrep {
+            desired: f64,
+            sign: f64,
+            minimum: f64,
+            step: f64,
+            raw: f64,
+            price: f64,
+            terms: FeeTerms,
+            current: f64,
+            fut: bool,
+            mult: f64,
+            basis: f64,
+            margin_rate: f64,
+            fee_rate: f64,
+            fee_per_contract: f64,
+        }
+        let prep: Option<Vec<SpotPrep>> = s.impact.is_empty().then(|| {
+            orders
+                .iter()
+                .map(|&(i, q, _)| {
+                    let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
+                    let raw = m.price[day * m.n + i];
+                    let slip = cell(s.slippage, day, i, m);
+                    let sign = q.signum();
+                    let fut = is_future::<FUT>(m, i);
+                    let (mult, basis, margin_rate, fee_rate, fee_per_contract) = if fut {
+                        let f = m.futures.as_ref().unwrap();
+                        (
+                            f.multiplier[i],
+                            book.basis[i],
+                            futures::rate(f.margin_rate, day, i, m),
+                            futures::rate(f.fee_rate, day, i, m),
+                            futures::rate(f.fee_per_contract, day, i, m),
+                        )
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, 0.0)
+                    };
+                    SpotPrep {
+                        desired: q.abs(),
+                        sign,
+                        minimum,
+                        step,
+                        raw,
+                        price: raw * (1.0 + sign * slip),
+                        terms: s.terms(day, q > 0.0),
+                        current: st.shares[i],
+                        fut,
+                        mult,
+                        basis,
+                        margin_rate,
+                        fee_rate,
+                        fee_per_contract,
+                    }
+                })
+                .collect()
+        });
+        let trial = |scale: f64| {
+            let (mut a, mut margin) = (*account, *fm);
+            if let Some(items) = &prep {
+                for it in items {
+                    let mag = lot(it.desired * scale, it.minimum, it.step);
+                    if mag == 0.0 {
+                        continue;
+                    }
+                    let q = it.sign * mag;
+                    if it.fut {
+                        let fee = tradecore::futures_charge(
+                            q,
+                            it.mult,
+                            it.price,
+                            it.fee_rate,
+                            it.fee_per_contract,
+                        );
+                        a.cash +=
+                            futures::realized(it.current, q, it.basis, it.price, it.mult) - fee;
+                        margin -= tradecore::futures_margin(
+                            it.current,
+                            it.mult,
+                            it.basis,
+                            it.margin_rate,
+                        );
+                        margin += tradecore::futures_margin(
+                            it.current + q,
+                            it.mult,
+                            it.price,
+                            it.margin_rate,
+                        );
+                    } else {
+                        let amount = mag * it.price;
+                        let fees = it.terms.charge(mag, it.price);
+                        a.cash += if q > 0.0 {
+                            -(amount + fees.commission + fees.tax + fees.other)
+                        } else {
+                            amount - fees.commission - fees.tax - fees.other
+                        };
+                        a.long += ((it.current + q).max(0.0) - it.current.max(0.0)) * it.raw;
+                        a.short += ((it.current + q).min(0.0) - it.current.min(0.0)) * -it.raw;
+                    }
+                }
+            } else {
+                for &(i, q, _) in orders.iter() {
+                    let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
+                    let q = q.signum() * lot(q.abs() * scale, minimum, step);
+                    if q != 0.0 {
+                        (a, margin) =
+                            project_any::<FUT>(a, margin, i, q, st.shares, book.basis, day, m, s);
+                    }
+                }
+            }
+            (a, margin)
+        };
         let (mut lo, mut hi) = (0.0, 1.0);
         for _ in 0..64 {
             let mid = (lo + hi) * 0.5;
+            if mid == lo || mid == hi {
+                break;
+            }
             let x = trial(mid);
             if feasible(x.0, x.1, s, day) {
                 lo = mid
@@ -564,17 +867,34 @@ fn open_basket<const FUT: bool, const T: bool, const C: bool>(
         }
         lo
     };
-    for &(i, desired) in orders.iter() {
+    for &(i, desired, x0) in orders.iter() {
         let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
-        let mut q = desired.signum() * lot(desired.abs() * scale, minimum, step);
+        let mut q = if scale == 1.0 {
+            desired.signum() * lot(desired.abs(), minimum, step)
+        } else {
+            desired.signum() * lot(desired.abs() * scale, minimum, step)
+        };
+        let mut cached_x: Option<Quote> = (q == desired).then_some(x0);
+        let mut cached_proj: Option<(Account, f64)> = None;
         // An already deficient own-cash balance can make an early
         // short opening infeasible even when the whole basket fits.
         if q != 0.0 {
-            let x = project_any::<FUT>(*account, *fm, i, q, st.shares, book.basis, day, m, s);
+            let qx = cached_x.unwrap_or_else(|| quote_any::<FUT>(q, i, day, m, s));
+            let x =
+                project_any_quote::<FUT>(*account, *fm, i, q, qx, st.shares, book.basis, day, m);
             if !feasible(x.0, x.1, s, day) {
                 let (mut lo, mut hi) = (0.0, q.abs());
                 for _ in 0..64 {
                     let mid = (lo + hi) * 0.5;
+                    if mid == lo || mid == hi {
+                        break;
+                    }
+                    if step > 0.0
+                        && hi - lo < step
+                        && lot(lo, minimum, step) == lot(hi, minimum, step)
+                    {
+                        break;
+                    }
                     let c = q.signum() * lot(mid, minimum, step);
                     let y =
                         project_any::<FUT>(*account, *fm, i, c, st.shares, book.basis, day, m, s);
@@ -585,16 +905,22 @@ fn open_basket<const FUT: bool, const T: bool, const C: bool>(
                     }
                 }
                 q = q.signum() * lot(lo, minimum, step);
+                cached_x = None;
+            } else {
+                cached_x = Some(qx);
+                cached_proj = Some(x);
             }
         }
         if C && q == 0.0 && is_future::<FUT>(m, i) && crypto::quantity_rules(m) {
             out.counts[38] += 1;
         }
         if q.abs() > quantity_tolerance(st.shares[i] + desired, st.shares[i]) {
-            (*account, *fm) =
-                project_any::<FUT>(*account, *fm, i, q, st.shares, book.basis, day, m, s);
+            let qx = cached_x.unwrap_or_else(|| quote_any::<FUT>(q, i, day, m, s));
+            (*account, *fm) = cached_proj.unwrap_or_else(|| {
+                project_any_quote::<FUT>(*account, *fm, i, q, qx, st.shares, book.basis, day, m)
+            });
             if is_future::<FUT>(m, i) {
-                book.execute(
+                book.execute_quote(
                     st.shares,
                     &mut st.cash,
                     i,
@@ -603,15 +929,16 @@ fn open_basket<const FUT: bool, const T: bool, const C: bool>(
                     !rebalance,
                     false,
                     m,
-                    s,
                     out,
+                    qx,
                 );
             } else {
-                fill::<T>(
+                fill_quote::<T>(
                     day,
                     i,
                     q,
                     m.price[day * m.n + i],
+                    qx,
                     !rebalance,
                     false,
                     m,
@@ -643,8 +970,8 @@ pub struct Core {
     pub out: Output,
     pending: Vec<(usize, f64)>,
     commands: Vec<(usize, f64)>,
-    orders: Vec<(usize, f64)>,
-    future_orders: Vec<(usize, f64)>,
+    orders: Vec<(usize, f64, Quote)>,
+    future_orders: Vec<(usize, f64, Quote)>,
     weights: Vec<f64>,
     forced_quantities: Vec<f64>,
     previous: f64,
@@ -655,10 +982,19 @@ pub struct Core {
     flow: f64,
     pub rb: rules::RuleBook,
     static_flow: bool,
+    past_day: Vec<i64>,
+    past_val: Vec<f64>,
 }
 impl Core {
     /// `track` allocates the rule state (stepping interface, rules).
     pub fn new(m: &Market<'_>, s: &Settings<'_>, track: bool) -> Core {
+        Self::new_inner(m, s, track, true)
+    }
+    /// Lightweight constructor for `run_impl` (skips unused stepper buffers).
+    fn new_run(m: &Market<'_>, s: &Settings<'_>, track: bool, classic_spot: bool) -> Core {
+        Self::new_inner(m, s, track, !classic_spot)
+    }
+    fn new_inner(m: &Market<'_>, s: &Settings<'_>, track: bool, alloc_extra: bool) -> Core {
         Core {
             out: Output {
                 wallet: m
@@ -687,13 +1023,17 @@ impl Core {
                 rule_counts: Vec::new(),
                 error: None,
             },
-            static_flow: s.vectors[10].iter().any(|&x| x != 0.0),
+            static_flow: track && s.vectors[10].iter().any(|&x| x != 0.0),
             pending: Vec::new(),
             commands: Vec::new(),
             orders: Vec::new(),
             future_orders: Vec::new(),
-            weights: vec![0.0; m.n],
-            forced_quantities: vec![0.0; m.n],
+            weights: if track { vec![0.0; m.n] } else { Vec::new() },
+            forced_quantities: if track || alloc_extra {
+                vec![0.0; m.n]
+            } else {
+                Vec::new()
+            },
             previous: s.scalars[5],
             unit: 1.0,
             call: false,
@@ -705,10 +1045,11 @@ impl Core {
             } else {
                 rules::RuleBook::default()
             },
+            past_day: Vec::new(),
+            past_val: Vec::new(),
         }
     }
     /// Pre-open phase of `day`: external flow, corporate actions, delisting.
-    #[inline(always)]
     pub fn open<const CLASSIC: bool, const FUT: bool, const T: bool>(
         &mut self,
         day: usize,
@@ -840,7 +1181,6 @@ impl Core {
     }
     /// Trading and closing phase of `day`; `row` is the day's new target row.
     #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
     pub fn trade<const CLASSIC: bool, const FUT: bool, const T: bool, const C: bool>(
         &mut self,
         day: usize,
@@ -883,7 +1223,6 @@ impl Core {
             commands,
             orders,
             future_orders,
-            weights,
             forced_quantities,
             previous,
             unit,
@@ -892,6 +1231,8 @@ impl Core {
             fm_before,
             flow,
             rb,
+            past_day,
+            past_val,
             ..
         } = self;
         let base = day * m.n;
@@ -915,21 +1256,8 @@ impl Core {
         commands.clear();
         if rebalance {
             pending.clear();
-            for &i in st.held.iter().chain(&book.held) {
-                weights[i] = 0.0;
-                commands.push((i, 0.0));
-            }
             let row = row.unwrap();
-            for j in 0..row.cols.len() {
-                let i = row.cols[j] as usize;
-                weights[i] = row.weights[j];
-                commands.push((i, weights[i]));
-            }
-            commands.sort_unstable_by_key(|x| x.0);
-            commands.dedup_by_key(|x| x.0);
-            for c in commands.iter_mut() {
-                c.1 = weights[c.0];
-            }
+            merge_commands::<FUT>(commands, &st.held, &book.held, row.cols, row.weights);
         } else if s.flags[0] {
             std::mem::swap(commands, pending);
             pending.clear();
@@ -939,7 +1267,7 @@ impl Core {
             && !forced
         {
             rules::intraday::<CLASSIC>(
-                day, shares, *bankrupt, *fm_before, m, s, r, st, trk, rb, out,
+                day, shares, *bankrupt, *fm_before, m, s, r, st, trk, rb, out, past_day, past_val,
             );
         }
         let mut account = if !commands.is_empty() || forced || rules.is_some() {
@@ -993,6 +1321,9 @@ impl Core {
                 let (mut lo, mut hi) = (0.0, 1.0);
                 for _ in 0..64 {
                     let mid = (lo + hi) * 0.5;
+                    if mid == lo || mid == hi {
+                        break;
+                    }
                     let x = after_liquidation(mid);
                     if feasible(x.0, x.1, s, day) {
                         lo = mid
@@ -1008,7 +1339,8 @@ impl Core {
                 let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
                 let mut amount =
                     round_close(current.abs() * (1.0 - keep), current.abs(), minimum, step);
-                if rebalance && let Some(&(_, w)) = requested_commands.iter().find(|x| x.0 == i) {
+                if rebalance && let Ok(idx) = requested_commands.binary_search_by_key(&i, |x| x.0) {
+                    let w = requested_commands[idx].1;
                     let p = m.price[base + i];
                     let mark = if p.is_finite() {
                         p
@@ -1069,9 +1401,6 @@ impl Core {
                 }
                 continue;
             }
-            if !future && st.shares[i] == 0.0 {
-                st.last[i] = past_close(m, day, i);
-            }
             let p = m.price[base + i];
             let mark = if p.is_finite() {
                 p
@@ -1086,6 +1415,9 @@ impl Core {
                     0.0
                 }
             } else {
+                if st.shares[i] == 0.0 {
+                    st.last[i] = past_close_cached(past_day, past_val, m, day, i);
+                }
                 st.last[i]
             };
             let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
@@ -1202,18 +1534,18 @@ impl Core {
                     if q != 0.0 {
                         let x = futures::quote(q, i, day, m, s);
                         if x.price > 0.0 && x.price.is_finite() {
-                            (account, fm) = futures::project(
+                            (account, fm) = futures::project_with_quote(
                                 account,
                                 fm,
                                 i,
                                 q,
+                                x,
                                 st.shares[i],
                                 book.basis[i],
                                 day,
                                 m,
-                                s,
                             );
-                            book.execute(
+                            book.execute_quote(
                                 st.shares,
                                 &mut st.cash,
                                 i,
@@ -1222,8 +1554,8 @@ impl Core {
                                 !rebalance,
                                 forced,
                                 m,
-                                s,
                                 out,
+                                x,
                             );
                             used = q.abs();
                         } else {
@@ -1231,23 +1563,36 @@ impl Core {
                             out.counts[28] += 1;
                         }
                     }
-                } else {
+                } else if q != 0.0 {
+                    let mut x = quote(q, i, day, m, s);
+                    let mut candidate = if CLASSIC {
+                        account
+                    } else {
+                        projected_with_quote(account, i, q, x, st.shares[i], day, m)
+                    };
                     if !CLASSIC
-                        && q != 0.0
-                        && quote(q, i, day, m, s).price > 0.0
-                        && quote(q, i, day, m, s).price.is_finite()
+                        && x.price > 0.0
+                        && x.price.is_finite()
                         && !s.flags[3]
                         && account.own_cash(s.flags[4]) - fm >= -1e-10 * s.scalars[5]
-                        && projected(account, i, q, st.shares[i], day, m, s).own_cash(s.flags[4])
-                            - fm
-                            < 0.0
+                        && candidate.own_cash(s.flags[4]) - fm < 0.0
                     {
                         let requested_quantity = q;
                         let (mut lo, mut hi) = (0.0, q.abs());
                         for _ in 0..64 {
                             let mid = (lo + hi) * 0.5;
-                            let x = q.signum() * round_close(mid, current.abs(), minimum, step);
-                            if projected(account, i, x, st.shares[i], day, m, s)
+                            if mid == lo || mid == hi {
+                                break;
+                            }
+                            if step > 0.0
+                                && hi - lo < step
+                                && round_close(lo, current.abs(), minimum, step)
+                                    == round_close(hi, current.abs(), minimum, step)
+                            {
+                                break;
+                            }
+                            let c = q.signum() * round_close(mid, current.abs(), minimum, step);
+                            if projected(account, i, c, st.shares[i], day, m, s)
                                 .own_cash(s.flags[4])
                                 - fm
                                 >= 0.0
@@ -1264,14 +1609,13 @@ impl Core {
                             out.daily[24 * m.t + day] += 1.0;
                             out.counts[27] += 1;
                         }
+                        if q != 0.0 {
+                            x = quote(q, i, day, m, s);
+                            candidate =
+                                projected_with_quote(account, i, q, x, st.shares[i], day, m);
+                        }
                     }
                     if q != 0.0 {
-                        let x = quote(q, i, day, m, s);
-                        let candidate = if CLASSIC {
-                            account
-                        } else {
-                            projected(account, i, q, st.shares[i], day, m, s)
-                        };
                         // Reductions remain possible in a deficient margin account.
                         // The cash-only special case retains its exact legacy check
                         // while cash is nonnegative. Once a futures loss has left
@@ -1287,7 +1631,9 @@ impl Core {
                                     x.amount >= x.fees.commission + x.fees.tax + x.fees.other
                                 })
                         {
-                            fill::<T>(day, i, q, p, !rebalance, forced, m, s, st, trk, rb, out);
+                            fill_quote::<T>(
+                                day, i, q, p, x, !rebalance, forced, m, s, st, trk, rb, out,
+                            );
                             account = candidate;
                             used = q.abs();
                         } else if !x.price.is_finite() || x.price <= 0.0 {
@@ -1348,12 +1694,15 @@ impl Core {
                 if C && future && crypto::quantity_rules(m) && allowed && q == 0.0 {
                     out.counts[38] += 1;
                 }
+                let mut cached_quote = None;
                 if q != 0.0 {
                     let x = quote_any::<FUT>(q, i, day, m, s);
                     if !x.price.is_finite() || x.price <= 0.0 {
                         q = 0.0;
                         out.daily[25 * m.t + day] += 1.0;
                         out.counts[28] += 1;
+                    } else {
+                        cached_quote = Some(x);
                     }
                 }
                 if opening != q {
@@ -1363,14 +1712,20 @@ impl Core {
                         blocked_sell = true
                     }
                 }
-                if q != 0.0 {
+                if let Some(qx) = cached_quote {
+                    if !future
+                        && current == 0.0
+                        && (rules.is_some() || !m.close[base + i].is_finite())
+                    {
+                        st.last[i] = past_close_cached(past_day, past_val, m, day, i);
+                    }
                     if current * q < 0.0 && used > 0.0 {
                         out.counts[30] += 1;
                     }
                     if CLASSIC && future {
-                        future_orders.push((i, q));
+                        future_orders.push((i, q, qx));
                     } else {
-                        orders.push((i, q));
+                        orders.push((i, q, qx));
                     }
                 }
             }
@@ -1421,10 +1776,7 @@ impl Core {
             if CLASSIC {
                 // Spot purchases may use cash not reserved as futures collateral.
                 let free = |cash: f64| if FUT { cash - fm } else { cash };
-                let total: f64 = orders
-                    .iter()
-                    .map(|&(i, q)| -movement(q, quote(q, i, day, m, s)))
-                    .sum();
+                let total: f64 = orders.iter().map(|&(_, q, x)| -movement(q, x)).sum();
                 let scale = if total > free(st.cash) {
                     if !(T && rb.limit_scaled[0]) {
                         out.counts[3] += 1;
@@ -1433,22 +1785,29 @@ impl Core {
                 } else {
                     1.0
                 };
-                for &(i, desired) in orders.iter() {
+                for &(i, desired, x0) in orders.iter() {
                     let (min, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
-                    let mut q = if scale < 1.0 {
-                        lot(desired * scale, min, step)
+                    let (mut q, mut qx) = if scale < 1.0 {
+                        let q = lot(desired * scale, min, step);
+                        let qx = (q > 0.0).then(|| quote(q, i, day, m, s));
+                        (q, qx)
                     } else {
-                        desired
+                        (desired, Some(x0))
                     };
-                    if q > 0.0 && -movement(q, quote(q, i, day, m, s)) > free(st.cash) {
+                    if let Some(x) = qx
+                        && -movement(q, x) > free(st.cash)
+                    {
                         q = affordable(free(st.cash), q, i, day, step, min, m, s, crypto_spot);
+                        qx = (q > 0.0).then(|| quote(q, i, day, m, s));
                     }
                     if q > quantity_tolerance(st.shares[i] + desired, st.shares[i]) {
-                        fill::<T>(
+                        let x = qx.unwrap_or_else(|| quote(q, i, day, m, s));
+                        fill_quote::<T>(
                             day,
                             i,
                             q,
                             m.price[base + i],
+                            x,
                             !rebalance,
                             false,
                             m,
@@ -1483,17 +1842,20 @@ impl Core {
             && r.timing == 0
             && !forced
         {
-            rules::intraday::<CLASSIC>(day, shares, *bankrupt, fm, m, s, r, st, trk, rb, out);
+            rules::intraday::<CLASSIC>(
+                day, shares, *bankrupt, fm, m, s, r, st, trk, rb, out, past_day, past_val,
+            );
         }
-        if !commands.is_empty() {
+        if st.held_dirty {
             st.held.sort_unstable();
             st.held.dedup();
             st.held.retain(|&i| st.shares[i] != 0.0);
-            if FUT {
-                book.held.sort_unstable();
-                book.held.dedup();
-                book.held.retain(|&i| st.shares[i] != 0.0);
-            }
+            st.held_dirty = false;
+        }
+        if FUT && !commands.is_empty() {
+            book.held.sort_unstable();
+            book.held.dedup();
+            book.held.retain(|&i| st.shares[i] != 0.0);
         }
         let (mut long, mut short) = (0.0, 0.0);
         for &i in &st.held {
@@ -1637,6 +1999,68 @@ impl Core {
             p[base..base + m.n].copy_from_slice(st.shares);
         }
     }
+    fn reset(&mut self, m: &Market<'_>, s: &Settings<'_>, track: bool) {
+        self.out.daily.fill(0.0);
+        self.out.contribution.fill(0.0);
+        self.out.counts = [0; COUNTS];
+        self.out.events.clear();
+        self.out.liquidations.clear();
+        self.out.bankruptcies.clear();
+        self.out.expiries.clear();
+        self.out.reasons.clear();
+        self.out.rule_counts.clear();
+        self.out.error = None;
+        if let Some(trades) = self.out.trades.as_mut() {
+            trades.clear();
+        }
+        if let Some(w) = self.out.wallet.as_mut() {
+            w.balance = s.scalars[5];
+            w.unrealized = 0.0;
+            w.entry.fill(0.0);
+            w.balances.fill(0.0);
+            w.unrealized_rows.fill(0.0);
+        }
+        self.pending.clear();
+        self.commands.clear();
+        self.orders.clear();
+        self.future_orders.clear();
+        if !self.forced_quantities.is_empty() {
+            self.forced_quantities.fill(0.0);
+        }
+        self.previous = s.scalars[5];
+        self.unit = 1.0;
+        self.call = false;
+        self.bankrupt = false;
+        self.fm_before = 0.0;
+        self.flow = 0.0;
+        if !self.past_day.is_empty() {
+            self.past_day.fill(-1);
+            self.past_val.fill(0.0);
+        }
+        if track {
+            if self.rb.bought.len() != m.n {
+                self.rb = rules::RuleBook::new(m.n);
+            } else {
+                let b = &mut self.rb;
+                b.bought.fill(0.0);
+                b.used.fill(0.0);
+                b.fresh.fill(false);
+                b.exited.fill(false);
+                b.marked.fill(false);
+                b.touched.clear();
+                b.due.fill(0);
+                b.block.fill(-1);
+                b.blocked.clear();
+                b.limits.clear();
+                b.limit_today.fill(false);
+                b.limit_cols.clear();
+                b.entry_fresh = false;
+                b.counts = [0; rules::RULE_COUNTS];
+                b.row_scaled = [0, 0];
+                b.limit_scaled = [false, false];
+            }
+        }
+    }
     /// Final marks: contribution of the positions still held after the last row.
     pub fn finish(&mut self, st: &State<'_>, s: &Settings<'_>) {
         for &i in &st.held {
@@ -1657,6 +2081,10 @@ impl Core {
     pub fn equity(&self) -> f64 {
         self.previous
     }
+    /// Futures collateral held before the current row trades.
+    pub fn fm_before(&self) -> f64 {
+        self.fm_before
+    }
     /// Carried price-, mask- or volume-blocked orders: (column, target).
     pub fn pending(&self) -> &[(usize, f64)] {
         &self.pending
@@ -1666,41 +2094,81 @@ impl Core {
 /// long-only cash specialization; `FUT` compiles in futures columns. With
 /// `FUT = true`, a futures column that is never held or targeted executes no
 /// futures arithmetic, so spot results equal the `FUT = false` build bit for bit.
-/// `run` drives the same two phases as the stepping interface, with position
-/// tracking compiled out (`T = false`).
-fn run_impl<const CLASSIC: bool, const FUT: bool, const T: bool, const C: bool>(
+/// `run` and `run_batch_packed` share the same per-thread scratch workspace.
+struct RunScratch {
+    shares: Vec<f64>,
+    last: Vec<f64>,
+    basis: Vec<f64>,
+    cost: Vec<f64>,
+    peak: Vec<f64>,
+    entry: Vec<i64>,
+    core: Core,
+    dirty: bool,
+}
+
+impl RunScratch {
+    fn new(m: &Market<'_>, s: &Settings<'_>, track: bool, fut: bool, classic_spot: bool) -> Self {
+        let mut core = Core::new_run(m, s, track, classic_spot);
+        // Batch packed mode writes positions directly into the shared (K, T, N) buffer.
+        core.out.positions = None;
+        Self {
+            shares: vec![0.0; m.n],
+            last: vec![0.0; m.n],
+            basis: if fut { vec![0.0; m.n] } else { Vec::new() },
+            cost: if track { vec![0.0; m.n] } else { Vec::new() },
+            peak: if track { vec![0.0; m.n] } else { Vec::new() },
+            entry: if track { vec![-1; m.n] } else { Vec::new() },
+            core,
+            dirty: false,
+        }
+    }
+    fn reset(&mut self, m: &Market<'_>, s: &Settings<'_>, track: bool) {
+        if !self.dirty {
+            self.dirty = true;
+            return;
+        }
+        self.shares.fill(0.0);
+        self.last.fill(0.0);
+        if !self.basis.is_empty() {
+            self.basis.fill(0.0);
+        }
+        if track {
+            self.cost.fill(0.0);
+            self.peak.fill(0.0);
+            self.entry.fill(-1);
+        }
+        self.core.reset(m, s, track);
+    }
+}
+
+fn run_loop_scratch<const CLASSIC: bool, const FUT: bool, const T: bool, const C: bool>(
     m: &Market<'_>,
     targets: &Targets<'_>,
     s: &Settings<'_>,
-) -> Output {
-    let mut shares = vec![0.0; m.n];
-    let mut last = vec![0.0; m.n];
-    let mut basis = if FUT { vec![0.0; m.n] } else { Vec::new() };
+    sc: &mut RunScratch,
+    mut pos_dst: Option<&mut [f64]>,
+) {
     let mut st = State {
         cash: s.scalars[5],
-        shares: &mut shares,
-        last: &mut last,
+        shares: &mut sc.shares,
+        last: &mut sc.last,
         held: Vec::new(),
+        held_dirty: false,
     };
     let mut book = futures::Book {
-        basis: &mut basis,
+        basis: &mut sc.basis,
         held: Vec::new(),
         seen: false,
     };
-    let (mut cost, mut peak, mut entry) = if T {
-        (vec![0.0; m.n], vec![0.0; m.n], vec![-1; m.n])
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
     let mut trk = Track {
-        cost: &mut cost,
-        entry: &mut entry,
-        peak: &mut peak,
+        cost: &mut sc.cost,
+        entry: &mut sc.entry,
+        peak: &mut sc.peak,
     };
-    let mut core = Core::new(m, s, T);
     let mut cursor = 0;
     for day in 0..m.t {
-        core.open::<CLASSIC, FUT, T>(day, m, s, &mut st, &mut book, &mut trk);
+        sc.core
+            .open::<CLASSIC, FUT, T>(day, m, s, &mut st, &mut book, &mut trk);
         let row = if cursor < targets.days.len() && targets.days[cursor] as usize == day {
             let (a, b) = (
                 targets.indptr[cursor] as usize,
@@ -1719,7 +2187,7 @@ fn run_impl<const CLASSIC: bool, const FUT: bool, const T: bool, const C: bool>(
         } else {
             None
         };
-        core.trade::<CLASSIC, FUT, T, C>(
+        sc.core.trade::<CLASSIC, FUT, T, C>(
             day,
             row,
             targets.shares,
@@ -1729,9 +2197,73 @@ fn run_impl<const CLASSIC: bool, const FUT: bool, const T: bool, const C: bool>(
             &mut book,
             &mut trk,
         );
+        if let Some(p) = pos_dst.as_deref_mut() {
+            let base = day * m.n;
+            p[base..base + m.n].copy_from_slice(st.shares);
+        }
     }
-    core.finish(&st, s);
-    core.out
+    sc.core.finish(&st, s);
+}
+
+fn run_into_scratch(
+    m: &Market<'_>,
+    targets: &Targets<'_>,
+    s: &Settings<'_>,
+    sc: &mut RunScratch,
+    pos_dst: Option<&mut [f64]>,
+) {
+    let crypto = m.futures.as_ref().is_some_and(|f| f.crypto.is_some());
+    let track = s.rules.is_some() || !targets.limits.is_empty();
+    match (s.flags[6], m.futures.is_some(), track, crypto) {
+        (true, false, false, false) => {
+            run_loop_scratch::<true, false, false, false>(m, targets, s, sc, pos_dst)
+        }
+        (false, false, false, false) => {
+            run_loop_scratch::<false, false, false, false>(m, targets, s, sc, pos_dst)
+        }
+        (true, true, false, false) => {
+            run_loop_scratch::<true, true, false, false>(m, targets, s, sc, pos_dst)
+        }
+        (false, true, false, false) => {
+            run_loop_scratch::<false, true, false, false>(m, targets, s, sc, pos_dst)
+        }
+        (true, false, true, false) => {
+            run_loop_scratch::<true, false, true, false>(m, targets, s, sc, pos_dst)
+        }
+        (false, false, true, false) => {
+            run_loop_scratch::<false, false, true, false>(m, targets, s, sc, pos_dst)
+        }
+        (true, true, true, false) => {
+            run_loop_scratch::<true, true, true, false>(m, targets, s, sc, pos_dst)
+        }
+        (false, true, true, false) => {
+            run_loop_scratch::<false, true, true, false>(m, targets, s, sc, pos_dst)
+        }
+        (true, false, false, true) => {
+            run_loop_scratch::<true, false, false, true>(m, targets, s, sc, pos_dst)
+        }
+        (false, false, false, true) => {
+            run_loop_scratch::<false, false, false, true>(m, targets, s, sc, pos_dst)
+        }
+        (true, true, false, true) => {
+            run_loop_scratch::<true, true, false, true>(m, targets, s, sc, pos_dst)
+        }
+        (false, true, false, true) => {
+            run_loop_scratch::<false, true, false, true>(m, targets, s, sc, pos_dst)
+        }
+        (true, false, true, true) => {
+            run_loop_scratch::<true, false, true, true>(m, targets, s, sc, pos_dst)
+        }
+        (false, false, true, true) => {
+            run_loop_scratch::<false, false, true, true>(m, targets, s, sc, pos_dst)
+        }
+        (true, true, true, true) => {
+            run_loop_scratch::<true, true, true, true>(m, targets, s, sc, pos_dst)
+        }
+        (false, true, true, true) => {
+            run_loop_scratch::<false, true, true, true>(m, targets, s, sc, pos_dst)
+        }
+    }
 }
 
 pub mod crypto;
@@ -1741,6 +2273,73 @@ pub mod rules;
 pub mod validate;
 pub mod wallets;
 pub mod weights;
+
+pub const F64_DAILY_BASE: [usize; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 26, 27, 28,
+];
+pub const F64_DAILY_CRYPTO: [usize; 27] = [
+    0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 23, 26, 27, 28, 30, 31,
+    32,
+];
+pub const I64_DAILY: [usize; 5] = [7, 8, 24, 25, 29];
+pub const BOOL_DAILY: usize = 22;
+
+/// Contiguous typed batch output: eliminates per-strategy Python dicts and `np.stack` copies.
+pub struct BatchOutput {
+    pub crypto: bool,
+    pub has_wallet: bool,
+    pub has_rules: bool,
+    pub n_f64: usize,
+    pub count_len: usize,
+    pub daily_f64: Vec<f64>,
+    pub daily_i64: Vec<i64>,
+    pub margin_call: Vec<bool>,
+    pub contribution: Vec<f64>,
+    pub counts: Vec<i64>,
+    pub rule_counts: Option<Vec<i64>>,
+    pub wallet_balance: Option<Vec<f64>>,
+    pub unrealized: Option<Vec<f64>>,
+    pub positions: Option<Vec<f64>>,
+    pub trades: Option<Vec<Vec<Trade>>>,
+    pub events: Vec<Vec<DelistEvent>>,
+    pub liquidations: Vec<Vec<LiquidationEvent>>,
+    pub bankruptcies: Vec<Vec<usize>>,
+    pub expiries: Vec<Vec<ExpiryEvent>>,
+    pub reasons: Vec<Vec<(usize, u8)>>,
+    pub error: Option<String>,
+}
+
+fn with_pool<R: Send>(
+    threads: usize,
+    tasks: usize,
+    f: impl FnOnce() -> R + Send,
+) -> Result<R, rayon::ThreadPoolBuildError> {
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = if threads == 0 { avail } else { threads }.min(tasks);
+    if workers <= 1 || (threads == 0 && workers >= avail) {
+        return Ok(f());
+    }
+    static POOLS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<rayon::ThreadPool>>>,
+    > = std::sync::OnceLock::new();
+    let map = POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let pool = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = guard.get(&workers) {
+            std::sync::Arc::clone(p)
+        } else {
+            let p = std::sync::Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()?,
+            );
+            guard.insert(workers, std::sync::Arc::clone(&p));
+            p
+        }
+    };
+    Ok(pool.install(f))
+}
+
 pub fn run_batch(
     m: &Market<'_>,
     targets: &[Targets<'_>],
@@ -1750,15 +2349,225 @@ pub fn run_batch(
     if threads == 1 || targets.len() <= 1 {
         return Ok(targets.iter().map(|t| run(m, t, s)).collect());
     }
-    let workers = if threads == 0 {
-        std::thread::available_parallelism().map_or(1, usize::from)
+    with_pool(threads, targets.len(), || {
+        targets.par_iter().map(|t| run(m, t, s)).collect()
+    })
+}
+
+/// Run K strategies into pre-allocated typed contiguous batch tensors using per-thread scratch.
+pub fn run_batch_packed(
+    m: &Market<'_>,
+    targets: &[Targets<'_>],
+    s: &Settings<'_>,
+    threads: usize,
+) -> Result<BatchOutput, rayon::ThreadPoolBuildError> {
+    let k = targets.len();
+    let t = m.t;
+    let n = m.n;
+    let crypto = m.futures.as_ref().is_some_and(|f| f.crypto.is_some());
+    let has_wallet = m
+        .futures
+        .as_ref()
+        .and_then(|f| f.crypto.as_ref())
+        .is_some_and(|c| c.liquidation());
+    let has_rules = s.rules.is_some();
+    let record = s.flags[1];
+    let f64_idx: &[usize] = if crypto {
+        &F64_DAILY_CRYPTO
     } else {
-        threads
+        &F64_DAILY_BASE
     };
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .map(|p| p.install(|| targets.par_iter().map(|t| run(m, t, s)).collect()))
+    let n_f64 = f64_idx.len();
+    let count_len = if crypto { COUNTS } else { 39 };
+
+    let mut daily_f64 = vec![0.0f64; n_f64 * k * t];
+    let mut daily_i64 = vec![0i64; I64_DAILY.len() * k * t];
+    let mut margin_call = vec![false; k * t];
+    let mut contribution = vec![0.0f64; k * n];
+    let mut counts = vec![0i64; k * count_len];
+    let mut rule_counts = has_rules.then(|| vec![0i64; k * rules::RULE_COUNTS]);
+    let mut wallet_balance = has_wallet.then(|| vec![0.0f64; k * t]);
+    let mut unrealized = has_wallet.then(|| vec![0.0f64; k * t]);
+    let mut positions = record.then(|| vec![0.0f64; k * t * n]);
+    let mut trades = record.then(|| vec![Vec::new(); k]);
+    let mut events: Vec<Vec<DelistEvent>> = vec![Vec::new(); k];
+    let mut liquidations: Vec<Vec<LiquidationEvent>> = vec![Vec::new(); k];
+    let mut bankruptcies: Vec<Vec<usize>> = vec![Vec::new(); k];
+    let mut expiries: Vec<Vec<ExpiryEvent>> = vec![Vec::new(); k];
+    let mut reasons: Vec<Vec<(usize, u8)>> = vec![Vec::new(); k];
+    let mut errors: Vec<Option<String>> = vec![None; k];
+
+    if k > 0 {
+        let any_track = has_rules || targets.iter().any(|p| !p.limits.is_empty());
+        let fut = m.futures.is_some();
+        let classic_spot = s.flags[6] && !fut;
+
+        struct Slot<'a> {
+            target: &'a Targets<'a>,
+            f64_rows: Vec<&'a mut [f64]>,
+            i64_rows: Vec<&'a mut [i64]>,
+            margin_row: &'a mut [bool],
+            contrib_row: &'a mut [f64],
+            counts_row: &'a mut [i64],
+            rule_row: Option<&'a mut [i64]>,
+            wb_row: Option<&'a mut [f64]>,
+            unr_row: Option<&'a mut [f64]>,
+            pos_row: Option<&'a mut [f64]>,
+            trades_slot: Option<&'a mut Vec<Trade>>,
+            events_slot: &'a mut Vec<DelistEvent>,
+            liq_slot: &'a mut Vec<LiquidationEvent>,
+            bank_slot: &'a mut Vec<usize>,
+            exp_slot: &'a mut Vec<ExpiryEvent>,
+            reasons_slot: &'a mut Vec<(usize, u8)>,
+            err_slot: &'a mut Option<String>,
+        }
+
+        let mut f64_per_k: Vec<Vec<&mut [f64]>> =
+            (0..k).map(|_| Vec::with_capacity(n_f64)).collect();
+        for plane in daily_f64.chunks_exact_mut(k * t) {
+            for (dst, row) in f64_per_k.iter_mut().zip(plane.chunks_exact_mut(t)) {
+                dst.push(row);
+            }
+        }
+        let mut i64_per_k: Vec<Vec<&mut [i64]>> = (0..k)
+            .map(|_| Vec::with_capacity(I64_DAILY.len()))
+            .collect();
+        for plane in daily_i64.chunks_exact_mut(k * t) {
+            for (dst, row) in i64_per_k.iter_mut().zip(plane.chunks_exact_mut(t)) {
+                dst.push(row);
+            }
+        }
+        let mut margin_iter = margin_call.chunks_exact_mut(t);
+        let mut contrib_iter = contribution.chunks_exact_mut(n);
+        let mut counts_iter = counts.chunks_exact_mut(count_len);
+        let mut rule_iter = rule_counts
+            .as_mut()
+            .map(|v| v.chunks_exact_mut(rules::RULE_COUNTS));
+        let mut wb_iter = wallet_balance.as_mut().map(|v| v.chunks_exact_mut(t));
+        let mut unr_iter = unrealized.as_mut().map(|v| v.chunks_exact_mut(t));
+        let mut pos_iter = positions.as_mut().map(|v| v.chunks_exact_mut(t * n));
+        let mut trades_iter = trades.as_mut().map(|v| v.iter_mut());
+        let mut events_iter = events.iter_mut();
+        let mut liq_iter = liquidations.iter_mut();
+        let mut bank_iter = bankruptcies.iter_mut();
+        let mut exp_iter = expiries.iter_mut();
+        let mut reasons_iter = reasons.iter_mut();
+        let mut err_iter = errors.iter_mut();
+
+        let mut slots: Vec<Slot<'_>> = (0..k)
+            .zip(f64_per_k)
+            .zip(i64_per_k)
+            .map(|((idx, f64_rows), i64_rows)| Slot {
+                target: &targets[idx],
+                f64_rows,
+                i64_rows,
+                margin_row: margin_iter.next().unwrap(),
+                contrib_row: contrib_iter.next().unwrap(),
+                counts_row: counts_iter.next().unwrap(),
+                rule_row: rule_iter.as_mut().and_then(|it| it.next()),
+                wb_row: wb_iter.as_mut().and_then(|it| it.next()),
+                unr_row: unr_iter.as_mut().and_then(|it| it.next()),
+                pos_row: pos_iter.as_mut().and_then(|it| it.next()),
+                trades_slot: trades_iter.as_mut().and_then(|it| it.next()),
+                events_slot: events_iter.next().unwrap(),
+                liq_slot: liq_iter.next().unwrap(),
+                bank_slot: bank_iter.next().unwrap(),
+                exp_slot: exp_iter.next().unwrap(),
+                reasons_slot: reasons_iter.next().unwrap(),
+                err_slot: err_iter.next().unwrap(),
+            })
+            .collect();
+
+        let exec_slot = |sc: &mut RunScratch, slot: &mut Slot<'_>| {
+            sc.reset(m, s, any_track);
+            run_into_scratch(m, slot.target, s, sc, slot.pos_row.as_deref_mut());
+            let o = &mut sc.core.out;
+            if let Some(err) = o.error.take() {
+                *slot.err_slot = Some(err);
+                return;
+            }
+            for (dst, &src_idx) in slot.f64_rows.iter_mut().zip(f64_idx) {
+                dst.copy_from_slice(&o.daily[src_idx * t..(src_idx + 1) * t]);
+            }
+            for (dst, &src_idx) in slot.i64_rows.iter_mut().zip(&I64_DAILY) {
+                for (d, &v) in dst.iter_mut().zip(&o.daily[src_idx * t..(src_idx + 1) * t]) {
+                    *d = v as i64;
+                }
+            }
+            for (d, &v) in slot
+                .margin_row
+                .iter_mut()
+                .zip(&o.daily[BOOL_DAILY * t..(BOOL_DAILY + 1) * t])
+            {
+                *d = v != 0.0;
+            }
+            slot.contrib_row.copy_from_slice(&o.contribution);
+            for (d, &c) in slot.counts_row.iter_mut().zip(&o.counts[..count_len]) {
+                *d = c as i64;
+            }
+            if let Some(r_dst) = slot.rule_row.as_deref_mut() {
+                for (d, &c) in r_dst.iter_mut().zip(&o.rule_counts) {
+                    *d = c as i64;
+                }
+            }
+            if let (Some(wb_dst), Some(unr_dst), Some(w)) = (
+                slot.wb_row.as_deref_mut(),
+                slot.unr_row.as_deref_mut(),
+                o.wallet.as_ref(),
+            ) {
+                wb_dst.copy_from_slice(&w.balances);
+                unr_dst.copy_from_slice(&w.unrealized_rows);
+            }
+            if let (Some(t_dst), Some(t_src)) = (slot.trades_slot.as_deref_mut(), o.trades.as_mut())
+            {
+                *t_dst = std::mem::take(t_src);
+            }
+            *slot.events_slot = std::mem::take(&mut o.events);
+            *slot.liq_slot = std::mem::take(&mut o.liquidations);
+            *slot.bank_slot = std::mem::take(&mut o.bankruptcies);
+            *slot.exp_slot = std::mem::take(&mut o.expiries);
+            *slot.reasons_slot = std::mem::take(&mut o.reasons);
+        };
+
+        if threads == 1 || k <= 1 {
+            let mut sc = RunScratch::new(m, s, any_track, fut, classic_spot);
+            for slot in &mut slots {
+                exec_slot(&mut sc, slot);
+            }
+        } else {
+            with_pool(threads, k, || {
+                slots.par_iter_mut().for_each_init(
+                    || RunScratch::new(m, s, any_track, fut, classic_spot),
+                    exec_slot,
+                );
+            })?;
+        }
+    }
+
+    let error = errors.into_iter().find_map(|e| e);
+    Ok(BatchOutput {
+        crypto,
+        has_wallet,
+        has_rules,
+        n_f64,
+        count_len,
+        daily_f64,
+        daily_i64,
+        margin_call,
+        contribution,
+        counts,
+        rule_counts,
+        wallet_balance,
+        unrealized,
+        positions,
+        trades,
+        events,
+        liquidations,
+        bankruptcies,
+        expiries,
+        reasons,
+        error,
+    })
 }
 
 pub mod codec;
@@ -1830,6 +2639,8 @@ impl Stepper {
                 fm_before: 0.0,
                 flow: 0.0,
                 rb: rules::RuleBook::default(),
+                past_day: Vec::new(),
+                past_val: Vec::new(),
             },
             cash: 0.0,
             held: Vec::new(),
@@ -1858,6 +2669,7 @@ impl Stepper {
             shares: v.shares,
             last: v.last,
             held: std::mem::take(&mut self.held),
+            held_dirty: false,
         };
         let mut book = futures::Book {
             basis: v.basis,
@@ -2025,81 +2837,60 @@ impl Stepper {
     }
     /// Serialize; `header` fingerprints the inputs the snapshot belongs to.
     pub fn encode(&self, header: &[u64], v: &Vectors<'_>) -> Vec<u8> {
-        let mut w = if self.core.out.wallet.is_some() {
-            b"PBTSTEP4".to_vec()
-        } else {
-            SNAPSHOT_MAGIC.to_vec()
-        };
-        header.to_vec().put(&mut w);
         let c = &self.core;
         let o = &c.out;
-        (
-            o.daily.clone(),
-            o.positions.clone(),
-            o.trades.clone(),
-            o.events.clone(),
-        )
-            .put(&mut w);
+        let est = 4096
+            + o.daily.len() * 8
+            + o.positions.as_ref().map_or(0, |p| p.len() * 8)
+            + o.trades.as_ref().map_or(0, |t| t.len() * 72)
+            + o.contribution.len() * 8
+            + v.shares.len() * 48;
+        let mut w = Vec::with_capacity(est);
+        w.extend_from_slice(if o.wallet.is_some() {
+            b"PBTSTEP4"
+        } else {
+            SNAPSHOT_MAGIC
+        });
+        codec::put_slice(header, &mut w);
+        codec::put_slice(&o.daily, &mut w);
+        codec::put_option_slice(o.positions.as_deref(), &mut w);
+        codec::put_option_slice(o.trades.as_deref(), &mut w);
+        codec::put_slice(&o.events, &mut w);
         o.counts.put(&mut w);
-        (
-            o.contribution.clone(),
-            o.liquidations.clone(),
-            o.bankruptcies.clone(),
-            o.expiries.clone(),
-            c.pending.clone(),
-        )
-            .put(&mut w);
-        (
-            c.weights.clone(),
-            c.forced_quantities.clone(),
-            c.previous,
-            c.unit,
-            c.call,
-        )
-            .put(&mut w);
-        (
-            c.bankrupt,
-            c.fm_before,
-            c.flow,
-            self.cash,
-            self.held.clone(),
-        )
-            .put(&mut w);
-        (self.book_held.clone(), self.seen, self.day).put(&mut w);
-        (
-            v.shares.to_vec(),
-            v.last.to_vec(),
-            v.basis.to_vec(),
-            v.cost.to_vec(),
-            v.peak.to_vec(),
-        )
-            .put(&mut w);
-        v.entry.to_vec().put(&mut w);
-        (o.reasons.clone(), o.rule_counts.clone()).put(&mut w);
+        codec::put_slice(&o.contribution, &mut w);
+        codec::put_slice(&o.liquidations, &mut w);
+        codec::put_slice(&o.bankruptcies, &mut w);
+        codec::put_slice(&o.expiries, &mut w);
+        codec::put_slice(&c.pending, &mut w);
+        codec::put_slice(&c.weights, &mut w);
+        codec::put_slice(&c.forced_quantities, &mut w);
+        (c.previous, c.unit, c.call).put(&mut w);
+        (c.bankrupt, c.fm_before, c.flow, self.cash).put(&mut w);
+        codec::put_slice(&self.held, &mut w);
+        codec::put_slice(&self.book_held, &mut w);
+        (self.seen, self.day).put(&mut w);
+        codec::put_slice(v.shares, &mut w);
+        codec::put_slice(v.last, &mut w);
+        codec::put_slice(v.basis, &mut w);
+        codec::put_slice(v.cost, &mut w);
+        codec::put_slice(v.peak, &mut w);
+        codec::put_slice(v.entry, &mut w);
+        codec::put_slice(&o.reasons, &mut w);
+        codec::put_slice(&o.rule_counts, &mut w);
         let b = &c.rb;
-        (
-            b.bought.clone(),
-            b.used.clone(),
-            b.fresh.clone(),
-            b.exited.clone(),
-            b.marked.clone(),
-        )
-            .put(&mut w);
-        (
-            b.touched.clone(),
-            b.due.clone(),
-            b.block.clone(),
-            b.blocked.clone(),
-            b.limits.clone(),
-        )
-            .put(&mut w);
-        (
-            b.limit_today.clone(),
-            b.limit_cols.clone(),
-            b.entry_fresh,
-            b.counts,
-        )
-            .put(&mut w);
+        codec::put_slice(&b.bought, &mut w);
+        codec::put_slice(&b.used, &mut w);
+        codec::put_slice(&b.fresh, &mut w);
+        codec::put_slice(&b.exited, &mut w);
+        codec::put_slice(&b.marked, &mut w);
+        codec::put_slice(&b.touched, &mut w);
+        codec::put_slice(&b.due, &mut w);
+        codec::put_slice(&b.block, &mut w);
+        codec::put_slice(&b.blocked, &mut w);
+        codec::put_slice(&b.limits, &mut w);
+        codec::put_slice(&b.limit_today, &mut w);
+        codec::put_slice(&b.limit_cols, &mut w);
+        (b.entry_fresh, b.counts).put(&mut w);
         if let Some(wallet) = &o.wallet {
             wallet.put(&mut w);
         }
@@ -2311,6 +3102,8 @@ impl Stepper {
             ..Default::default()
         };
         (c.pending, c.weights, c.forced_quantities) = (pending, weights, forced_quantities);
+        c.past_day.fill(-1);
+        c.past_val.fill(0.0);
         (c.previous, c.unit, c.call, c.bankrupt) = (previous, unit, call, bankrupt);
         (c.fm_before, c.flow) = (fm_before, flow);
         (self.cash, self.held, self.book_held, self.seen, self.day) =

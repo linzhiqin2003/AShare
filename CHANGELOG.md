@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-06（回测引擎第二轮全面性能优化，P-026 至 P-032）
+- `panelbt` 内核与绑定（详细配对数据见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-026..P-032`）：
+  - **P-026**：新增 `Market.first_close` 与按列惰性 `past_close` 缓存，根治晚上市/长期停牌回扫的 $O(T^2 N)$ 悬崖（合成 IPO 233.4 → 2.78 ms **83.9×**；真实 A 股 4841×5927 月度 493 → 12.1 ms **40.6×**、周度 3.67 s → 45.8 ms **80.1×**、全市场 18.2 s → 164.1 ms **110.9×**）；`step_down_quantity` 修复 `affordable` 细步长 ULP 死循环隐患；`merge_commands` 线性归并替代全数组排序去重；纯退市 $O(N+T)$ 快路径。
+  - **P-027**：新增 `BatchOutput` 与 `_core.run_batch` 直接写入 C 连续 `(K, T)` 张量、复用每线程 `RunScratch`、缓存 Rayon 线程池，并在 `py.detach` 中先做 CSR 结构校验防越界 panic；`bench/benchmark.py` K=1000 批量回测 491.1 → 171.0 ms（**2.87×**，后处理 213.9 → 0.414 ms **517×**），小批量 `K=2` 0.674 → 0.338 ms（**2.00×**）。
+  - **P-028**：订单 `Quote` 缓存复用、去除 `Core::open`/`Core::trade` 的 `#[inline(always)]`（`_core.abi3.so` `__text` 净减 34 KiB）、`open_basket` L1 `SpotPrep` 预计算（`long_short_scaled` 12.89 → 6.43 ms **2.01×**）、加密货币静默小时融合与稀疏 `wallets.close`（`crypto_70k` 177.0 → 95.2 ms **1.86×**）。
+  - **P-029**：`scan_close`/`scan_delist`/`action_index_checked` 单遍融合、并行 `_core.validate_ohlc`/`validate_crypto`/`from_dense`，`from_dense` 48.62 → 0.995 ms（**48.9×**）、`market_crypto_val` 62.68 → 8.29 ms（**7.57×**）、`market_val_ohlc` 52.41 → 15.31 ms（**3.42×**）、`market_val_8` 17.35 → 9.37 ms（**1.85×**）；`ashare.backtest.market.market_inputs` 改 `np.where` 提速 1.44× 并保留 `inf` 校验。
+  - **P-030**：`weights` 第 0 轮无冻结短路与 `held_dirty` 增量清零、`run_weights_batch` 64 行分块多线程并行（`weights_batch_11g` 135.2 → 27.6 ms **4.90×**）；`group_weights` `PriceTile` 256 列分块并行与重账本优先调度（`group_weights_10g` 121.6 → 75.0 ms **1.62×**；真实 A 股阶段 1 68.0 → 25.9 ms **2.63×**）。
+  - **P-031 / P-032**：Slice-by-4 CRC32 与零克隆 `Stepper::encode`（`sim_snapshot_roundtrip` 27.7 → 12.6 ms **2.20×**，保持 `PBTSTEP2/3/4` 逐字节兼容）、栈数组 `with_market!`、聚合 `state_info` + `DayRecord._make`（`sim_state_step_4000` 20.55 → 6.90 ms **2.98×**）、惰性零拷贝 `_market_digest`（`sim_init_full` 688.7 → 0.161 ms **4269×**）、`Trade` `slots=True` + Rust `TradeFactory`（`record_trades_d100` 293.5 → 110.8 ms **2.65×**）；`TwoWallet.step` 无回调小时免 16 数组深拷贝（4800h 229.6 → 167.3 ms **1.37×**）。
+- 验证：24 项交替 AB/BA 配对场景与真实 A 股（4841×5927）全部 100% SHA-256 逐位一致；新增 Rust 单测与 `test/test_perf_round2_regressions.py`（9 项），`make check` 全绿（35 项 Rust 单测 + 6,844 项 pytest，0 失败）。
+
 ## 2026-11-15（加密货币第二批、分钟线、数据存放位置）
 - C4 两钱包（`ashare.backtest.crypto_wallets`）：现货腿 + U 本位腿动态划转，币安式 W/U 账本、可划转额规则、`MarginBand` 加预补资、按币数对冲、下架退出意图保留到两腿都处理完。内核导出与成交共用的开仓保证金判定，预补资用它回验（浮点舍入少开一张的问题追了三轮，最后从这里根治）。四轮独立审查；变异 28/28；旧接口 1,600 项输出逐位一致、400 份旧快照可恢复。
 - C5 / 历史规则：最近一个月资金费的推断延伸（显式开启、单独版本）；BTC/ETH 第一档、清算费按公告补齐历史，证据与推断分级。

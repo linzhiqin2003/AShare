@@ -40,6 +40,8 @@ def _view(a: np.ndarray) -> np.ndarray:
     return np.frombuffer(memoryview(a).toreadonly(), dtype=a.dtype).reshape(a.shape)
 
 
+_EMPTY_I64 = _view(np.empty(0, dtype=np.int64))
+_EMPTY_F64 = _view(np.empty(0, dtype=np.float64))
 _SAMPLE = 65536
 
 
@@ -55,15 +57,15 @@ def _market_digest(arrays, n: int, full: bool) -> bytes:
         flat = np.ascontiguousarray(a).reshape(-1)
         h.update(f"{np.shape(a)}{flat.dtype.str}".encode())
         if full:
-            h.update(flat.tobytes())
+            h.update(memoryview(flat).cast("B"))
             continue
-        h.update(flat[:n].tobytes())
-        h.update(flat[-n:].tobytes())
+        h.update(memoryview(flat[:n]).cast("B"))
+        h.update(memoryview(flat[-n:]).cast("B"))
         h.update(flat[:: max(1, flat.size // _SAMPLE)].tobytes())
     return h.digest()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class State:
     """What is known before row `day` trades.
 
@@ -126,6 +128,72 @@ class _LegacyWalletDay(_MissingWallet, CryptoDayRecord):
     pass
 
 
+_STATE_NEW = object.__new__
+_STATE_SET = (
+    State.day.__set__,
+    State.cash.__set__,
+    State.equity.__set__,
+    State.margin_call.__set__,
+    State.bankrupt.__set__,
+    State.shares.__set__,
+    State.cost.__set__,
+    State.entry_day.__set__,
+    State.last.__set__,
+    State.futures_basis.__set__,
+    State.pending_cols.__set__,
+    State.pending_targets.__set__,
+    State.wallet_balance.__set__,
+    State.unrealized.__set__,
+    State.transferable.__set__,
+    State.entry_price.__set__,
+    State.notional.__set__,
+    State.initial_margin.__set__,
+)
+
+
+def _make_state(
+    day,
+    cash,
+    equity,
+    call,
+    bankrupt,
+    shares,
+    cost,
+    entry,
+    last,
+    basis,
+    cols,
+    targets,
+    wallet,
+    unrealized,
+    transferable,
+    entry_price,
+    notional,
+    initial_margin,
+):
+    obj = _STATE_NEW(State)
+    s = _STATE_SET
+    s[0](obj, day)
+    s[1](obj, cash)
+    s[2](obj, equity)
+    s[3](obj, call)
+    s[4](obj, bankrupt)
+    s[5](obj, shares)
+    s[6](obj, cost)
+    s[7](obj, entry)
+    s[8](obj, last)
+    s[9](obj, basis)
+    s[10](obj, cols)
+    s[11](obj, targets)
+    s[12](obj, wallet)
+    s[13](obj, unrealized)
+    s[14](obj, transferable)
+    s[15](obj, entry_price)
+    s[16](obj, notional)
+    s[17](obj, initial_margin)
+    return obj
+
+
 class Simulator:
     """Advance one backtest a row at a time; the same result as `bt.run`.
 
@@ -167,7 +235,9 @@ class Simulator:
         margin = config.margin
         rules = _rules(market, config.rules, False)
         panels = [*floats, *masks, *futures[3]] + (list(rules[0][:3]) if rules else [])
-        digest = _market_digest(panels, market.shape[1], fingerprint == "full")
+        # Market panels are immutable read-only views, so digest lazily on snapshot/load.
+        self._digest_spec = (panels, market.shape[1], fingerprint == "full")
+        self._digest_cache: bytes | None = None
         self._args = (
             floats,
             masks,
@@ -181,13 +251,24 @@ class Simulator:
             (margin.allow_short, not margin.allow_financing and not margin.allow_short),
             market.validated,
             rules,
-            digest,
+            b"",
         )
         self._legacy_wallet = False
         self._core = _core.Simulator(*self._args)
         self._market, self._costs, self._config, self.kind = market, costs, config, kind
         self.n_days, self.n_securities = market.shape
         self._views = tuple(_view(a) for a in self._core.arrays())
+        if market.futures is not None and market.futures.liquidation is not None:
+            self._record_make = WalletDayRecord._make
+        elif market.futures is not None and market.futures.has_crypto:
+            self._record_make = CryptoDayRecord._make
+        else:
+            self._record_make = DayRecord._make
+
+    def _get_digest(self) -> bytes:
+        if self._digest_cache is None:
+            self._digest_cache = _market_digest(*self._digest_spec)
+        return self._digest_cache
 
     @property
     def day(self) -> int:
@@ -211,16 +292,37 @@ class Simulator:
 
     @property
     def state(self) -> State:
-        day, cash, equity, call, bankrupt = self._core.scalars()
+        (
+            (day, cash, equity, call, bankrupt),
+            (cols, targets),
+            (wallet, unrealized, transferable, entry_price, notional, initial_margin),
+        ) = self._core.state_info(self._legacy_wallet)
         shares, last, basis, cost, _peak, entry = self._views
-        cols, targets = self._core.pending()
-        wallet, unrealized, transferable, entry_price, notional, initial_margin = (
-            (None, None, 0.0, np.empty(0), 0.0, 0.0)
-            if self._legacy_wallet
-            else self._core.wallet()
-        )
-        state_type = _LegacyWalletState if self._legacy_wallet else State
-        return state_type(
+        p_cols = _EMPTY_I64 if cols is None else cols
+        p_targets = _EMPTY_F64 if targets is None else targets
+        ep = _EMPTY_F64 if entry_price is None else _view(entry_price)
+        if self._legacy_wallet:
+            return _LegacyWalletState(
+                day,
+                cash,
+                equity,
+                call,
+                bankrupt,
+                shares,
+                cost,
+                entry,
+                last,
+                basis,
+                p_cols,
+                p_targets,
+                wallet,
+                unrealized,
+                transferable,
+                ep,
+                notional,
+                initial_margin,
+            )
+        return _make_state(
             day,
             cash,
             equity,
@@ -231,12 +333,12 @@ class Simulator:
             entry,
             last,
             basis,
-            cols,
-            targets,
+            p_cols,
+            p_targets,
             wallet,
             unrealized,
             transferable,
-            _view(entry_price),
+            ep,
             notional,
             initial_margin,
         )
@@ -300,18 +402,7 @@ class Simulator:
         Omitting flow preserves the existing static-flow path.
         """
         cols, values, limits = self._row(target)
-        day = self.day
-        values = self._core.step(cols, values, limits, flow)
-        if self._legacy_wallet:
-            return _LegacyWalletDay(day, *values)
-        if (
-            self._market.futures is not None
-            and self._market.futures.liquidation is not None
-        ):
-            return WalletDayRecord(day, *values)
-        if self._market.futures is not None and self._market.futures.has_crypto:
-            return CryptoDayRecord(day, *values)
-        return DayRecord(day, *values[: len(METRICS)])
+        return self._record_make(self._core.step(cols, values, limits, flow))
 
     def run(self, strategy: Callable[[int, State], Any]) -> Result:
         """Step every remaining row with `strategy(day, state)`; return the result."""
@@ -333,7 +424,7 @@ class Simulator:
 
     def snapshot(self) -> bytes:
         """Serialize the simulation; restore it with `Simulator.restore`."""
-        return bytes(self._core.snapshot())
+        return bytes(self._core.snapshot(self._get_digest()))
 
     @classmethod
     def restore(
@@ -356,10 +447,12 @@ class Simulator:
         snapshot was taken.
         """
         sim = cls(market, costs, config, kind=kind, fingerprint=fingerprint)
-        sim._core.load(bytes(snapshot))
+        sim._core.load(bytes(snapshot), sim._get_digest())
         sim._legacy_wallet = bool(
             market.futures
             and market.futures.liquidation is not None
             and not snapshot.startswith(b"PBTSTEP4")
         )
+        if sim._legacy_wallet:
+            sim._record_make = _LegacyWalletDay._make
         return sim

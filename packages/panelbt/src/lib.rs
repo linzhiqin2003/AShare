@@ -8,17 +8,18 @@ mod numpy_dot;
 mod weights;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
-    PyUntypedArrayMethods, ndarray::Array2,
+    PyUntypedArrayMethods,
+    ndarray::{Array2, Array3},
 };
 use panelbt_core::{
-    Futures, Market, Output, Row, Settings, Stepper, Targets, Vectors,
+    BatchOutput, Futures, Market, Output, Row, Settings, Stepper, Targets, Vectors,
     rules::Rules,
     validate::{self, Context, Domain},
 };
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
-    types::{PyBytes, PyDict},
+    types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use rayon::prelude::*;
 type Plan<'a> = (
@@ -70,10 +71,11 @@ fn assemble<'a>(
     n: usize,
     fs: &[&'a [f64]],
     ms: &[&'a [u8]],
-    vs: Vec<&'a [f64]>,
+    vs: [&'a [f64]; 16],
     scalars: &'a [f64],
     flags: &'a [bool],
     first: &'a [i64],
+    first_close: &'a [i64],
     action_indptr: &'a [i64],
     action_cols: &'a [i64],
     kind: &'a [u8],
@@ -82,12 +84,7 @@ fn assemble<'a>(
     panels: &[&'a [f64]],
     validate_actions: bool,
 ) -> PyResult<(Market<'a>, Settings<'a>)> {
-    if fs.len() != 8
-        || ms.len() != 4
-        || vs.len() != 16
-        || scalars.len() != 10
-        || !(7..=8).contains(&flags.len())
-    {
+    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=8).contains(&flags.len()) {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
     }
     for (i, a) in fs.iter().enumerate() {
@@ -112,7 +109,7 @@ fn assemble<'a>(
             return Err(PyValueError::new_err("invalid vector length"));
         }
     }
-    if first.len() != n {
+    if first.len() != n || (!first_close.is_empty() && first_close.len() != n) {
         return Err(PyValueError::new_err("invalid delist length"));
     }
     if action_indptr.len() != t + 1
@@ -170,6 +167,7 @@ fn assemble<'a>(
         sell: ms[1],
         can_short: ms[3],
         first_delist: first,
+        first_close,
         action_indptr,
         action_cols,
         futures,
@@ -185,6 +183,86 @@ fn assemble<'a>(
     };
     Ok((m, s))
 }
+struct TradeFactory<'py> {
+    new_fn: Bound<'py, PyAny>,
+    trade_cls: Bound<'py, PyAny>,
+    setters: [Bound<'py, PyAny>; 10],
+    reasons: [Bound<'py, PyAny>; 6],
+}
+
+impl<'py> TradeFactory<'py> {
+    fn load(py: Python<'py>) -> PyResult<Self> {
+        let new_fn = py
+            .import("builtins")?
+            .getattr("object")?
+            .getattr("__new__")?;
+        let models = py.import("panelbt.models")?;
+        let trade_cls = models.getattr("Trade")?;
+        let setters = [
+            trade_cls.getattr("day")?.getattr("__set__")?,
+            trade_cls.getattr("col")?.getattr("__set__")?,
+            trade_cls.getattr("qty")?.getattr("__set__")?,
+            trade_cls.getattr("price")?.getattr("__set__")?,
+            trade_cls.getattr("commission")?.getattr("__set__")?,
+            trade_cls.getattr("tax")?.getattr("__set__")?,
+            trade_cls.getattr("other_fee")?.getattr("__set__")?,
+            trade_cls.getattr("slippage_cost")?.getattr("__set__")?,
+            trade_cls.getattr("impact_cost")?.getattr("__set__")?,
+            trade_cls.getattr("reason")?.getattr("__set__")?,
+        ];
+        let reason_cls = models.getattr("TradeReason")?;
+        let reasons = [
+            reason_cls.call1((0u8,))?,
+            reason_cls.call1((1u8,))?,
+            reason_cls.call1((2u8,))?,
+            reason_cls.call1((3u8,))?,
+            reason_cls.call1((4u8,))?,
+            reason_cls.call1((5u8,))?,
+        ];
+        Ok(Self {
+            new_fn,
+            trade_cls,
+            setters,
+            reasons,
+        })
+    }
+
+    fn build(
+        &self,
+        py: Python<'py>,
+        trades: &[panelbt_core::Trade],
+        reasons: &[(usize, u8)],
+    ) -> PyResult<Bound<'py, PyList>> {
+        if trades.is_empty() {
+            return Ok(PyList::empty(py));
+        }
+        let mut rpos = 0usize;
+        let mut out = Vec::with_capacity(trades.len());
+        for (idx, t) in trades.iter().enumerate() {
+            let reason_code = if rpos < reasons.len() && reasons[rpos].0 == idx {
+                let code = reasons[rpos].1 as usize;
+                rpos += 1;
+                code.min(5)
+            } else {
+                0
+            };
+            let obj = self.new_fn.call1((&self.trade_cls,))?;
+            self.setters[0].call1((&obj, t.0))?;
+            self.setters[1].call1((&obj, t.1))?;
+            self.setters[2].call1((&obj, t.2))?;
+            self.setters[3].call1((&obj, t.3))?;
+            self.setters[4].call1((&obj, t.4))?;
+            self.setters[5].call1((&obj, t.5))?;
+            self.setters[6].call1((&obj, t.6))?;
+            self.setters[7].call1((&obj, t.7))?;
+            self.setters[8].call1((&obj, t.8))?;
+            self.setters[9].call1((&obj, &self.reasons[reason_code]))?;
+            out.push(obj);
+        }
+        PyList::new(py, out)
+    }
+}
+
 fn output_dict<'py>(
     py: Python<'py>,
     o: Output,
@@ -221,7 +299,17 @@ fn output_dict<'py>(
     } else {
         d.set_item("positions", py.None())?;
     }
-    d.set_item("trades", o.trades)?;
+    if let Some(trades) = &o.trades {
+        let list = if trades.is_empty() {
+            PyList::empty(py)
+        } else {
+            TradeFactory::load(py)?.build(py, trades, &o.reasons)?
+        };
+        d.set_item("trades", list)?;
+        d.set_item("trades_built", true)?;
+    } else {
+        d.set_item("trades", py.None())?;
+    }
     d.set_item("events", o.events)?;
     d.set_item("counts", o.counts[..count_len].to_vec())?;
     d.set_item("contribution", o.contribution.into_pyarray(py))?;
@@ -232,6 +320,162 @@ fn output_dict<'py>(
     d.set_item("rule_counts", o.rule_counts)?;
     Ok(d)
 }
+fn check_plans(
+    py: Python<'_>,
+    m: &Market<'_>,
+    s: &Settings<'_>,
+    targets: &[Targets<'_>],
+    validated: &[bool],
+    kind: &[u8],
+    context: (bool, bool),
+) -> PyResult<()> {
+    if validated.len() != targets.len() {
+        return Err(PyValueError::new_err("invalid internal argument lengths"));
+    }
+    let future_mask: Vec<bool> = kind.iter().map(|&x| x != 0).collect();
+    let ctx = Context {
+        t: m.t,
+        n: m.n,
+        future: &future_mask,
+        allow_short: context.0,
+        cash_weights: context.1,
+    };
+    let has_futures = m.futures.is_some();
+    let has_rules = s.rules.is_some();
+    // Structural checks run BEFORE context indexing so malformed CSR pointers
+    // never panic out-of-bounds, and without a redundant GIL-held rescan.
+    let check_one = |(p, &v): (&Targets<'_>, &bool)| -> Result<(), String> {
+        if p.indptr.len() != p.days.len() + 1
+            || p.indptr.first() != Some(&0)
+            || p.indptr.last().copied() != Some(p.cols.len() as i64)
+            || p.cols.len() != p.weights.len()
+            || (!p.limits.is_empty() && p.limits.len() != p.weights.len())
+            || (!p.limits.is_empty() && !has_rules)
+            || p.indptr.windows(2).any(|w| w[0] > w[1])
+        {
+            return Err("invalid sparse plan".into());
+        }
+        if has_futures && p.limits.iter().any(|x| x.is_finite()) {
+            return Err(
+                "limits: limit targets are not supported in markets with futures columns".into(),
+            );
+        }
+        validate::check_context(p.days, p.indptr, p.cols, p.weights, p.shares, v, &ctx)
+    };
+    let checked: Vec<Result<(), String>> = py.detach(|| {
+        if targets.len() <= 1 {
+            targets.iter().zip(validated).map(check_one).collect()
+        } else {
+            targets.par_iter().zip(validated).map(check_one).collect()
+        }
+    });
+    if let Some(Err(message)) = checked.into_iter().find(|r| r.is_err()) {
+        return Err(PyValueError::new_err(message));
+    }
+    Ok(())
+}
+
+fn batch_dict<'py>(
+    py: Python<'py>,
+    o: BatchOutput,
+    k: usize,
+    t: usize,
+    n: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Some(error) = o.error {
+        return Err(PyValueError::new_err(error));
+    }
+    let d = PyDict::new(py);
+    d.set_item("packed", true)?;
+    d.set_item("crypto", o.crypto)?;
+    d.set_item(
+        "daily_f64",
+        Array3::from_shape_vec((o.n_f64, k, t), o.daily_f64)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "daily_i64",
+        Array3::from_shape_vec((panelbt_core::I64_DAILY.len(), k, t), o.daily_i64)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "margin_call",
+        Array2::from_shape_vec((k, t), o.margin_call)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "contribution",
+        Array2::from_shape_vec((k, n), o.contribution)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py),
+    )?;
+    d.set_item(
+        "counts",
+        Array2::from_shape_vec((k, o.count_len), o.counts)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py),
+    )?;
+    if let Some(rc) = o.rule_counts {
+        d.set_item(
+            "rule_counts",
+            Array2::from_shape_vec((k, panelbt_core::rules::RULE_COUNTS), rc)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py),
+        )?;
+    } else {
+        d.set_item("rule_counts", py.None())?;
+    }
+    if let (Some(wb), Some(unr)) = (o.wallet_balance, o.unrealized) {
+        d.set_item(
+            "wallet_balance",
+            Array2::from_shape_vec((k, t), wb)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py),
+        )?;
+        d.set_item(
+            "unrealized",
+            Array2::from_shape_vec((k, t), unr)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py),
+        )?;
+    }
+    if let Some(p) = o.positions {
+        d.set_item(
+            "positions",
+            Array3::from_shape_vec((k, t, n), p)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py),
+        )?;
+    } else {
+        d.set_item("positions", py.None())?;
+    }
+    if let Some(trades_list) = &o.trades {
+        let any_nonempty = trades_list.iter().any(|x| !x.is_empty());
+        let factory = any_nonempty.then(|| TradeFactory::load(py)).transpose()?;
+        let mut lists = Vec::with_capacity(trades_list.len());
+        for (tr, rs) in trades_list.iter().zip(&o.reasons) {
+            if let Some(f) = &factory {
+                lists.push(f.build(py, tr, rs)?);
+            } else {
+                lists.push(PyList::empty(py));
+            }
+        }
+        d.set_item("trades", PyList::new(py, lists)?)?;
+        d.set_item("trades_built", true)?;
+    } else {
+        d.set_item("trades", py.None())?;
+    }
+    d.set_item("events", o.events)?;
+    d.set_item("liquidations", o.liquidations)?;
+    d.set_item("bankruptcies", o.bankruptcies)?;
+    d.set_item("expiries", o.expiries)?;
+    d.set_item("reasons", o.reasons)?;
+    Ok(d)
+}
+
 #[pyfunction]
 #[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
 #[allow(clippy::too_many_arguments)]
@@ -244,7 +488,11 @@ fn run<'py>(
     scalars: Vec<f64>,
     flags: Vec<bool>,
     first_delist: PyReadonlyArray1<'py, i64>,
-    actions: (PyReadonlyArray1<'py, i64>, PyReadonlyArray1<'py, i64>),
+    actions: (
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+    ),
     future: (
         PyReadonlyArray1<'py, u8>,
         PyReadonlyArray1<'py, f64>,
@@ -269,10 +517,13 @@ fn run<'py>(
         .iter()
         .map(|x| x.as_slice())
         .collect::<Result<_, _>>()?;
-    let vs: Vec<&[f64]> = vectors
+    let vs_vec: Vec<&[f64]> = vectors
         .iter()
         .map(|x| x.as_slice())
         .collect::<Result<_, _>>()?;
+    let vs: [&[f64]; 16] = vs_vec
+        .try_into()
+        .map_err(|_| PyValueError::new_err("invalid internal argument lengths"))?;
     let panels: Vec<&[f64]> = future
         .3
         .iter()
@@ -292,6 +543,7 @@ fn run<'py>(
         &scalars,
         &flags,
         first_delist.as_slice()?,
+        actions.2.as_slice()?,
         actions.0.as_slice()?,
         actions.1.as_slice()?,
         kind,
@@ -316,52 +568,7 @@ fn run<'py>(
             })
         })
         .collect::<PyResult<_>>()?;
-    if validated.len() != targets.len() {
-        return Err(PyValueError::new_err("invalid internal argument lengths"));
-    }
-    // Context checks for every plan in parallel; the first failure in input
-    // order is reported. Index bounds are checked even for unvalidated plans.
-    let future_mask: Vec<bool> = kind.iter().map(|&x| x != 0).collect();
-    let ctx = Context {
-        t,
-        n,
-        future: &future_mask,
-        allow_short: context.0,
-        cash_weights: context.1,
-    };
-    let checked: Vec<Result<(), String>> = py.detach(|| {
-        targets
-            .par_iter()
-            .zip(&validated)
-            .map(|(p, &v)| {
-                validate::check_context(p.days, p.indptr, p.cols, p.weights, p.shares, v, &ctx)
-            })
-            .collect()
-    });
-    if let Some(Err(message)) = checked.into_iter().find(|r| r.is_err()) {
-        return Err(PyValueError::new_err(message));
-    }
-    for plan in &targets {
-        // Exit rules act on spot columns of a mixed market; limit targets
-        // size against spot cash and margin only, so they stay rejected.
-        if m.futures.is_some() && plan.limits.iter().any(|x| x.is_finite()) {
-            return Err(PyValueError::new_err(
-                "limits: limit targets are not supported in markets with futures columns",
-            ));
-        }
-        if plan.indptr.len() != plan.days.len() + 1
-            || plan.indptr.first() != Some(&0)
-            || plan.indptr.last().copied() != Some(plan.cols.len() as i64)
-            || plan.cols.len() != plan.weights.len()
-            || (!plan.limits.is_empty() && plan.limits.len() != plan.weights.len())
-            || (!plan.limits.is_empty() && s.rules.is_none())
-            || plan.cols.iter().any(|&i| i < 0 || i as usize >= n)
-            || plan.days.iter().any(|&d| d < 0 || d as usize >= t)
-            || plan.indptr.windows(2).any(|w| w[0] > w[1])
-        {
-            return Err(PyValueError::new_err("invalid sparse plan"));
-        }
-    }
+    check_plans(py, &m, &s, &targets, &validated, kind, context)?;
     let outputs = py
         .detach(|| panelbt_core::run_batch(&m, &targets, &s, threads))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -369,6 +576,106 @@ fn run<'py>(
         .into_iter()
         .map(|o| output_dict(py, o, t, n))
         .collect()
+}
+
+#[pyfunction]
+#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
+#[allow(clippy::too_many_arguments)]
+fn run_batch<'py>(
+    py: Python<'py>,
+    floats: Vec<PyReadonlyArray2<'py, f64>>,
+    masks: Vec<PyReadonlyArray2<'py, u8>>,
+    plans: Vec<Plan<'py>>,
+    vectors: Vec<PyReadonlyArray1<'py, f64>>,
+    scalars: Vec<f64>,
+    flags: Vec<bool>,
+    first_delist: PyReadonlyArray1<'py, i64>,
+    actions: (
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+        PyReadonlyArray1<'py, i64>,
+    ),
+    future: (
+        PyReadonlyArray1<'py, u8>,
+        PyReadonlyArray1<'py, f64>,
+        PyReadonlyArray1<'py, i64>,
+        Vec<PyReadonlyArray2<'py, f64>>,
+    ),
+    validated: Vec<bool>,
+    context: (bool, bool),
+    threads: usize,
+    rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if floats.is_empty() {
+        return Err(PyValueError::new_err("invalid internal argument lengths"));
+    }
+    let shape = floats[0].shape();
+    let (t, n) = (shape[0], shape[1]);
+    let fs: Vec<&[f64]> = floats
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let ms: Vec<&[u8]> = masks
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let vs_vec: Vec<&[f64]> = vectors
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let vs: [&[f64]; 16] = vs_vec
+        .try_into()
+        .map_err(|_| PyValueError::new_err("invalid internal argument lengths"))?;
+    let panels: Vec<&[f64]> = future
+        .3
+        .iter()
+        .map(|x| x.as_slice())
+        .collect::<Result<_, _>>()?;
+    let kind = future.0.as_slice()?;
+    let rule_arrays: Vec<&[f64]> = match &rule_spec {
+        Some((a, _)) => a.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
+    let (m, mut s) = assemble(
+        t,
+        n,
+        &fs,
+        &ms,
+        vs,
+        &scalars,
+        &flags,
+        first_delist.as_slice()?,
+        actions.2.as_slice()?,
+        actions.0.as_slice()?,
+        actions.1.as_slice()?,
+        kind,
+        future.1.as_slice()?,
+        future.2.as_slice()?,
+        &panels,
+        true,
+    )?;
+    if let Some((_, terms)) = rule_spec {
+        s.rules = Some(rules(t, n, &rule_arrays, terms)?);
+    }
+    let targets: Vec<Targets<'_>> = plans
+        .iter()
+        .map(|p| {
+            Ok(Targets {
+                days: p.0.as_slice()?,
+                indptr: p.1.as_slice()?,
+                cols: p.2.as_slice()?,
+                weights: p.3.as_slice()?,
+                limits: p.5.as_slice()?,
+                shares: p.4,
+            })
+        })
+        .collect::<PyResult<_>>()?;
+    check_plans(py, &m, &s, &targets, &validated, kind, context)?;
+    let k = targets.len();
+    let packed = py
+        .detach(|| panelbt_core::run_batch_packed(&m, &targets, &s, threads))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    batch_dict(py, packed, k, t, n)
 }
 /// Market content checks (when `validate`) and preparation: first delist row
 /// per column and the sparse corporate-action index.
@@ -387,6 +694,7 @@ fn prepare_market<'py>(
     can_short: PyReadonlyArray2<'py, u8>,
     validate: bool,
 ) -> PyResult<(
+    Bound<'py, numpy::PyArray1<i64>>,
     Bound<'py, numpy::PyArray1<i64>>,
     Bound<'py, numpy::PyArray1<i64>>,
     Bound<'py, numpy::PyArray1<i64>>,
@@ -419,14 +727,11 @@ fn prepare_market<'py>(
     let [price, close, volume, split, dividend] = floats;
     let [buy, sell, delist, can_short] = bytes;
     let result = py.detach(|| -> Result<_, &'static str> {
+        if validate && validate::any_bad(price, Domain::PositiveOrNan) {
+            return Err("exec_price: expected finite positive values or NaN");
+        }
+        let first_close = validate::scan_close(close, t, n, validate)?;
         if validate {
-            // The original per-field order: the first invalid field is reported.
-            if validate::any_bad(price, Domain::PositiveOrNan) {
-                return Err("exec_price: expected finite positive values or NaN");
-            }
-            if validate::any_bad(close, Domain::PositiveOrNan) {
-                return Err("close: expected finite positive values or NaN");
-            }
             if validate::any_nonbool(buy) {
                 return Err("can_buy: expected boolean values 0 or 1");
             }
@@ -436,26 +741,24 @@ fn prepare_market<'py>(
             if validate::any_bad(volume, Domain::NonnegativeOrNan) {
                 return Err("volume: expected finite nonnegative values or NaN");
             }
-            if validate::any_bad(split, Domain::Positive) {
-                return Err("split: expected finite positive values");
-            }
-            if validate::any_bad(dividend, Domain::Nonnegative) {
-                return Err("cash_div: expected finite nonnegative values");
-            }
-            if validate::any_nonbool(delist) {
-                return Err("delist: expected boolean values 0 or 1");
-            }
-            if validate::any_nonbool(can_short) {
-                return Err("can_short: expected boolean values 0 or 1");
-            }
         }
-        let first = validate::first_delist(delist, t, n);
-        let (indptr, cols) = validate::action_index(split, dividend, &first, t, n);
-        Ok((first, indptr, cols))
+        // Fused delist scan; defer reporting invalid delist bytes until after
+        // split/cash_div checks so per-field error precedence stays unchanged.
+        let (first, bad_delist) = validate::scan_delist(delist, t, n, validate);
+        let (indptr, cols) =
+            validate::action_index_checked(split, dividend, &first, t, n, validate)?;
+        if bad_delist {
+            return Err("delist: expected boolean values 0 or 1");
+        }
+        if validate && validate::any_nonbool(can_short) {
+            return Err("can_short: expected boolean values 0 or 1");
+        }
+        Ok((first, first_close, indptr, cols))
     });
-    let (first, indptr, cols) = result.map_err(PyValueError::new_err)?;
+    let (first, first_close, indptr, cols) = result.map_err(PyValueError::new_err)?;
     Ok((
         first.into_pyarray(py),
+        first_close.into_pyarray(py),
         indptr.into_pyarray(py),
         cols.into_pyarray(py),
     ))
@@ -464,12 +767,15 @@ fn prepare_market<'py>(
 /// Validate optional cryptocurrency inputs in the native boundary.
 #[pyfunction]
 fn validate_crypto(
+    py: Python<'_>,
     kind: PyReadonlyArray1<'_, u8>,
     margin: PyReadonlyArray2<'_, f64>,
     extras: Vec<PyReadonlyArray2<'_, f64>>,
     liquidation: Vec<PyReadonlyArray2<'_, f64>>,
     t: usize,
 ) -> PyResult<()> {
+    let kind = kind.as_slice()?;
+    let margin = margin.as_slice()?;
     let mut a: Vec<&[f64]> = extras
         .iter()
         .map(|x| x.as_slice())
@@ -484,8 +790,66 @@ fn validate_crypto(
             a.push(x.as_slice()?);
         }
     }
-    panelbt_core::crypto::validate(kind.as_slice()?, margin.as_slice()?, &a, t)
+    py.detach(|| panelbt_core::crypto::validate(kind, margin, &a, t))
         .map_err(PyValueError::new_err)
+}
+
+/// Parallel single-pass validation of optional OHLC bar panels.
+#[pyfunction]
+fn validate_ohlc(
+    py: Python<'_>,
+    open: PyReadonlyArray2<'_, f64>,
+    high: PyReadonlyArray2<'_, f64>,
+    low: PyReadonlyArray2<'_, f64>,
+) -> PyResult<()> {
+    let (o, h, l) = (open.as_slice()?, high.as_slice()?, low.as_slice()?);
+    if !o.is_empty() && !h.is_empty() && !l.is_empty() && (o.len() != h.len() || o.len() != l.len())
+    {
+        return Err(PyValueError::new_err("invalid OHLC panel lengths"));
+    }
+    py.detach(|| validate::validate_ohlc(o, h, l))
+        .map_err(PyValueError::new_err)
+}
+
+type DensePlanOut<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    bool,
+    f64,
+);
+
+/// Parallel extraction of sparse CSR targets from a dense T×N panel.
+#[pyfunction]
+fn from_dense<'py>(
+    py: Python<'py>,
+    weights: PyReadonlyArray2<'py, f64>,
+    limits: PyReadonlyArray2<'py, f64>,
+    validate: bool,
+) -> PyResult<DensePlanOut<'py>> {
+    let shape = weights.shape();
+    let (t, n) = (shape[0], shape[1]);
+    let w = weights.as_slice()?;
+    let lim = limits.as_slice()?;
+    if !lim.is_empty() && lim.len() != w.len() {
+        return Err(PyValueError::new_err(
+            "limits: expected the shape of weights",
+        ));
+    }
+    let plan = py
+        .detach(|| validate::from_dense(w, lim, t, n, validate))
+        .map_err(PyValueError::new_err)?;
+    Ok((
+        plan.days.into_pyarray(py),
+        plan.indptr.into_pyarray(py),
+        plan.cols.into_pyarray(py),
+        plan.weights.into_pyarray(py),
+        plan.limits.into_pyarray(py),
+        plan.has_negative,
+        plan.max_row_sum,
+    ))
 }
 
 /// Futures content checks in the original order; shapes are checked in Python.
@@ -607,12 +971,13 @@ struct Arrays {
 /// the GIL, so different simulators can advance in different threads.
 #[pyclass(module = "panelbt._core")]
 struct Simulator {
-    floats: Vec<Py<PyArray2<f64>>>,
-    masks: Vec<Py<PyArray2<u8>>>,
-    vectors: Vec<Vec<f64>>,
+    floats: [Py<PyArray2<f64>>; 8],
+    masks: [Py<PyArray2<u8>>; 4],
+    vectors: [Vec<f64>; 16],
     scalars: Vec<f64>,
     flags: Vec<bool>,
     first: Vec<i64>,
+    first_close: Vec<i64>,
     indptr: Vec<i64>,
     cols: Vec<i64>,
     kind: Vec<u8>,
@@ -641,8 +1006,9 @@ type FutureSpec<'py> = (
     Vec<Bound<'py, PyArray2<f64>>>,
 );
 
-/// Borrow every market panel of `sim` read-only and call `f` with the market,
-/// settings and the remaining mutable parts.
+/// Borrow every market panel of `sim` read-only on the stack (zero heap Vec
+/// allocations on spot markets) and call `f` with the market, settings and
+/// the remaining mutable parts.
 macro_rules! with_market {
     ($py:expr, $sim:expr, |$m:ident, $s:ident, $stepper:ident, $arrays:ident| $body:expr) => {{
         let Simulator {
@@ -652,6 +1018,7 @@ macro_rules! with_market {
             scalars,
             flags,
             first,
+            first_close,
             indptr,
             cols,
             kind,
@@ -667,31 +1034,103 @@ macro_rules! with_market {
             arrays: $arrays,
             ..
         } = $sim;
-        let fr: Vec<PyReadonlyArray2<'_, f64>> = floats
-            .iter()
-            .map(|a| a.bind($py).try_readonly())
-            .collect::<Result<_, _>>()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let mr: Vec<PyReadonlyArray2<'_, u8>> = masks
-            .iter()
-            .map(|a| a.bind($py).try_readonly())
-            .collect::<Result<_, _>>()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let pr: Vec<PyReadonlyArray2<'_, f64>> = panels
-            .iter()
-            .map(|a| a.bind($py).try_readonly())
-            .collect::<Result<_, _>>()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let fs: Vec<&[f64]> = fr.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?;
-        let ms: Vec<&[u8]> = mr.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?;
-        let ps: Vec<&[f64]> = pr.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?;
-        let vs: Vec<&[f64]> = vectors.iter().map(|v| v.as_slice()).collect();
-        let rr: Vec<PyReadonlyArray1<'_, f64>> = rule_arrays
-            .iter()
-            .map(|a| a.bind($py).try_readonly())
-            .collect::<Result<_, _>>()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let rs: Vec<&[f64]> = rr.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?;
+        let fr = [
+            floats[0]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[1]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[2]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[3]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[4]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[5]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[6]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            floats[7]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        ];
+        let mr = [
+            masks[0]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            masks[1]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            masks[2]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            masks[3]
+                .bind($py)
+                .try_readonly()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        ];
+        let pr: Vec<PyReadonlyArray2<'_, f64>> = if panels.is_empty() {
+            Vec::new()
+        } else {
+            panels
+                .iter()
+                .map(|a| a.bind($py).try_readonly())
+                .collect::<Result<_, _>>()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+        };
+        let fs = [
+            fr[0].as_slice()?,
+            fr[1].as_slice()?,
+            fr[2].as_slice()?,
+            fr[3].as_slice()?,
+            fr[4].as_slice()?,
+            fr[5].as_slice()?,
+            fr[6].as_slice()?,
+            fr[7].as_slice()?,
+        ];
+        let ms = [
+            mr[0].as_slice()?,
+            mr[1].as_slice()?,
+            mr[2].as_slice()?,
+            mr[3].as_slice()?,
+        ];
+        let ps: Vec<&[f64]> = if pr.is_empty() {
+            Vec::new()
+        } else {
+            pr.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?
+        };
+        let vs: [&[f64]; 16] = std::array::from_fn(|k| vectors[k].as_slice());
+        let rr: Vec<PyReadonlyArray1<'_, f64>> = if rule_arrays.is_empty() {
+            Vec::new()
+        } else {
+            rule_arrays
+                .iter()
+                .map(|a| a.bind($py).try_readonly())
+                .collect::<Result<_, _>>()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+        };
+        let rs: Vec<&[f64]> = if rr.is_empty() {
+            Vec::new()
+        } else {
+            rr.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?
+        };
         #[allow(unused_mut)]
         let ($m, mut $s) = assemble(
             *t,
@@ -702,6 +1141,7 @@ macro_rules! with_market {
             scalars,
             flags,
             first,
+            first_close,
             indptr,
             cols,
             kind,
@@ -763,7 +1203,7 @@ macro_rules! with_vectors {
 
 impl Simulator {
     /// Fingerprint of the inputs a snapshot must be restored against.
-    fn header(&self, py: Python<'_>) -> PyResult<Vec<u64>> {
+    fn header(&self, py: Python<'_>, market_digest: &[u8]) -> PyResult<Vec<u64>> {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |x: u64| {
             for b in x.to_le_bytes() {
@@ -782,8 +1222,8 @@ impl Simulator {
         for &f in &self.flags {
             mix(u64::from(f));
         }
-        mix(self.market_digest.len() as u64);
-        for &b in &self.market_digest {
+        mix(market_digest.len() as u64);
+        for &b in market_digest {
             mix(u64::from(b));
         }
         if let Some(r) = self.rule_terms {
@@ -838,7 +1278,11 @@ impl Simulator {
         scalars: Vec<f64>,
         flags: Vec<bool>,
         first_delist: PyReadonlyArray1<'py, i64>,
-        actions: (PyReadonlyArray1<'py, i64>, PyReadonlyArray1<'py, i64>),
+        actions: (
+            PyReadonlyArray1<'py, i64>,
+            PyReadonlyArray1<'py, i64>,
+            PyReadonlyArray1<'py, i64>,
+        ),
         future: FutureSpec<'py>,
         shares: bool,
         context: (bool, bool),
@@ -846,22 +1290,38 @@ impl Simulator {
         rule_spec: Option<(Vec<Bound<'py, PyArray1<f64>>>, RuleTerms)>,
         market_digest: Vec<u8>,
     ) -> PyResult<Self> {
-        if floats.is_empty() {
+        if floats.len() != 8 || masks.len() != 4 || vectors.len() != 16 {
             return Err(PyValueError::new_err("invalid internal argument lengths"));
         }
         let shape = floats[0].shape();
         let (t, n) = (shape[0], shape[1]);
         let kind = future.0.as_slice()?.to_vec();
+        let floats_arr: [Py<PyArray2<f64>>; 8] = floats
+            .into_iter()
+            .map(|a| a.unbind())
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| PyValueError::new_err("invalid internal argument lengths"))?;
+        let masks_arr: [Py<PyArray2<u8>>; 4] = masks
+            .into_iter()
+            .map(|a| a.unbind())
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| PyValueError::new_err("invalid internal argument lengths"))?;
+        let vectors_arr: [Vec<f64>; 16] = vectors
+            .iter()
+            .map(|v| Ok(v.as_slice()?.to_vec()))
+            .collect::<PyResult<Vec<_>>>()?
+            .try_into()
+            .map_err(|_| PyValueError::new_err("invalid internal argument lengths"))?;
         let mut sim = Simulator {
-            floats: floats.iter().map(|a| a.clone().unbind()).collect(),
-            masks: masks.iter().map(|a| a.clone().unbind()).collect(),
-            vectors: vectors
-                .iter()
-                .map(|v| Ok(v.as_slice()?.to_vec()))
-                .collect::<PyResult<_>>()?,
+            floats: floats_arr,
+            masks: masks_arr,
+            vectors: vectors_arr,
             scalars,
             flags,
             first: first_delist.as_slice()?.to_vec(),
+            first_close: actions.2.as_slice()?.to_vec(),
             indptr: actions.0.as_slice()?.to_vec(),
             cols: actions.1.as_slice()?.to_vec(),
             future_mask: kind.iter().map(|&x| x != 0).collect(),
@@ -902,14 +1362,14 @@ impl Simulator {
     /// Trade and close the current row with an optional target row, then
     /// open the next row. Returns that day's daily metric values.
     #[pyo3(signature = (cols=None, weights=None, limits=None, flow=None))]
-    fn step(
+    fn step<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         cols: Option<PyReadonlyArray1<'_, i64>>,
         weights: Option<PyReadonlyArray1<'_, f64>>,
         limits: Option<PyReadonlyArray1<'_, f64>>,
         flow: Option<f64>,
-    ) -> PyResult<Vec<f64>> {
+    ) -> PyResult<Bound<'py, PyTuple>> {
         if let Some(error) = &self.stepper.core.out.error {
             return Err(PyValueError::new_err(error.clone()));
         }
@@ -994,6 +1454,7 @@ impl Simulator {
         });
         let shares = self.shares_kind;
         let t = self.t;
+        let has_crypto = self.panels.len() == 16;
         with_market!(py, self, |m, s, stepper, arrays| {
             with_vectors!(py, arrays, |v| {
                 if let Some(flow) = flow {
@@ -1007,11 +1468,33 @@ impl Simulator {
                 return Err(PyValueError::new_err(error.clone()));
             }
             let d = &stepper.core.out.daily;
-            let mut values: Vec<f64> = (0..d.len() / t).map(|k| d[k * t + day]).collect();
-            if let Some(w) = &stepper.core.out.wallet {
-                values.extend([w.balances[day], w.unrealized_rows[day]]);
-            }
-            Ok(values)
+            let n_daily = if has_crypto {
+                d.len() / t
+            } else {
+                30.min(d.len() / t)
+            };
+            let w_pair = stepper
+                .core
+                .out
+                .wallet
+                .as_ref()
+                .map(|w| [w.balances[day], w.unrealized_rows[day]]);
+            let total = 1 + n_daily + usize::from(w_pair.is_some()) * 2;
+            PyTuple::new(
+                py,
+                (0..total).map(|idx| {
+                    if idx == 0 {
+                        day.into_pyobject(py).unwrap().into_any()
+                    } else if idx <= n_daily {
+                        d[(idx - 1) * t + day].into_pyobject(py).unwrap().into_any()
+                    } else {
+                        w_pair.unwrap()[idx - 1 - n_daily]
+                            .into_pyobject(py)
+                            .unwrap()
+                            .into_any()
+                    }
+                }),
+            )
         })
     }
 
@@ -1138,6 +1621,116 @@ impl Simulator {
         })
     }
 
+    /// Combined state query (scalars + pending + wallet) in one PyO3 boundary
+    /// crossing; skips market panel borrowing entirely for spot-only accounts.
+    #[allow(clippy::type_complexity)]
+    fn state_info<'py>(
+        &mut self,
+        py: Python<'py>,
+        legacy_wallet: bool,
+    ) -> PyResult<(
+        (usize, f64, f64, bool, bool),
+        (
+            Option<Bound<'py, PyArray1<i64>>>,
+            Option<Bound<'py, PyArray1<f64>>>,
+        ),
+        (
+            Option<f64>,
+            Option<f64>,
+            f64,
+            Option<Bound<'py, PyArray1<f64>>>,
+            f64,
+            f64,
+        ),
+    )> {
+        let day = self.stepper.day;
+        let cash = self.stepper.cash;
+        let equity = self.stepper.core.equity();
+        let call = self.stepper.core.margin_call();
+        let bankrupt = self.stepper.core.bankrupt();
+        let p = self.stepper.core.pending();
+        let pending = if p.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(
+                    p.iter()
+                        .map(|x| x.0 as i64)
+                        .collect::<Vec<_>>()
+                        .into_pyarray(py),
+                ),
+                Some(p.iter().map(|x| x.1).collect::<Vec<_>>().into_pyarray(py)),
+            )
+        };
+        let scalars = (day, cash, equity, call, bankrupt);
+        if legacy_wallet {
+            return Ok((scalars, pending, (None, None, 0.0, None, 0.0, 0.0)));
+        }
+        if self.kind.is_empty() {
+            // Spot-only fast path: transferable never reads market panels.
+            let fm_before = self.stepper.core.fm_before();
+            let transferable = if !self.flags[2] || self.flags[4] {
+                (cash - fm_before).max(0.0)
+            } else {
+                let shares = self.arrays.shares.bind(py).readonly();
+                let last = self.arrays.last.bind(py).readonly();
+                let q = shares.as_slice()?;
+                let lp = last.as_slice()?;
+                let restricted: f64 = self
+                    .stepper
+                    .held
+                    .iter()
+                    .map(|&i| (-q[i]).max(0.0) * lp[i])
+                    .sum();
+                (cash - restricted - fm_before).max(0.0)
+            };
+            return Ok((scalars, pending, (None, None, transferable, None, 0.0, 0.0)));
+        }
+        let wallet_info = with_market!(py, self, |m, s, stepper, arrays| {
+            if m.futures
+                .as_ref()
+                .is_some_and(|f| f.crypto.as_ref().is_some_and(|c| c.liquidation()))
+                && stepper.core.out.wallet.is_none()
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "wallet ledger unavailable after legacy snapshot restore",
+                ));
+            }
+            let shares = arrays.shares.bind(py).readonly();
+            let last = arrays.last.bind(py).readonly();
+            let q = shares.as_slice()?;
+            let mut nominal = 0.0;
+            let mut initial = 0.0;
+            if let Some(f) = &m.futures {
+                let mark_row = stepper.day.saturating_sub(1).min(m.t - 1);
+                let rule_row = stepper.day.min(m.t - 1);
+                for &i in &stepper.book_held {
+                    let value = q[i].abs() * f.multiplier[i] * f.settlement[mark_row * m.n + i];
+                    nominal += value;
+                    let r = if f.margin_rate.len() == 1 {
+                        f.margin_rate[0]
+                    } else if f.margin_rate.len() == m.n {
+                        f.margin_rate[i]
+                    } else {
+                        f.margin_rate[rule_row * m.n + i]
+                    };
+                    initial += value * r;
+                }
+            }
+            let transferable = stepper.transferable(q, last.as_slice()?, &m, &s);
+            let w = stepper.core.out.wallet.as_ref();
+            Ok::<_, PyErr>((
+                w.map(|w| w.balance),
+                w.map(|w| w.unrealized),
+                transferable,
+                w.map(|w| w.entry.clone().into_pyarray(py)),
+                nominal,
+                initial,
+            ))
+        })?;
+        Ok((scalars, pending, wallet_info))
+    }
+
     /// Carried blocked orders as (columns, targets) arrays.
     fn pending<'py>(
         &self,
@@ -1204,18 +1797,24 @@ impl Simulator {
         output_dict(py, out, self.t, self.n)
     }
 
-    fn snapshot<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    #[pyo3(signature = (digest=None))]
+    fn snapshot<'py>(
+        &mut self,
+        py: Python<'py>,
+        digest: Option<&[u8]>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
         if let Some(error) = &self.stepper.core.out.error {
             return Err(PyValueError::new_err(error.clone()));
         }
-        let header = self.header(py)?;
+        let header = self.header(py, digest.unwrap_or(&self.market_digest))?;
         let stepper = &self.stepper;
         let blob = with_vectors!(py, self.arrays, |v| stepper.encode(&header, &v));
         Ok(PyBytes::new(py, &blob))
     }
 
-    fn load(&mut self, py: Python<'_>, blob: &[u8]) -> PyResult<()> {
-        let header = self.header(py)?;
+    #[pyo3(signature = (blob, digest=None))]
+    fn load(&mut self, py: Python<'_>, blob: &[u8], digest: Option<&[u8]>) -> PyResult<()> {
+        let header = self.header(py, digest.unwrap_or(&self.market_digest))?;
         let mut fresh = self.stepper.clone();
         with_vectors!(py, self.arrays, |v| fresh.decode(blob, &header, v))
             .map_err(PyValueError::new_err)?;
@@ -1244,7 +1843,10 @@ fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<group_weights::ExposureCache>()?;
     m.add_function(wrap_pyfunction!(weights::run_weights_batch, m)?)?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
+    m.add_function(wrap_pyfunction!(run_batch, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_market, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_ohlc, m)?)?;
+    m.add_function(wrap_pyfunction!(from_dense, m)?)?;
     m.add_function(wrap_pyfunction!(validate_futures, m)?)?;
     m.add_function(wrap_pyfunction!(validate_crypto, m)?)?;
     m.add_function(wrap_pyfunction!(check_plan, m)?)?;

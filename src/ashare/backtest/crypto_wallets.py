@@ -517,10 +517,26 @@ class TwoWallet:
         if self._busy or self._day >= len(self.times):
             raise RuntimeError("不能重复推进；模拟已完成或正在推进")
         t = self._day
-        s, u = self.state
         scheduled = self.trade_hour is None or self.times[t] % DAY == hour(
             self.trade_hour
         )
+        # 仅在需要把状态传给外部回调（自定义 targets 或非内置 MarginBand transfer）时冻结深拷贝。
+        need_frozen = (scheduled and target is None and callable(self.targets)) or (
+            self.transfer is not None and type(self.transfer) is not MarginBand
+        )
+        if need_frozen:
+            s, u = self.state
+            s_shares_before = s.shares
+            s_last_before = s.last
+        else:
+            s, u = self._s.state, self._u.state
+            s_shares_before = (
+                s.shares.copy()
+                if (self.hedge == "follow_spot" and self.trade_hour is None)
+                or self._has_exits
+                else None
+            )
+            s_last_before = None
         if not scheduled:
             target = None
         elif target is None and self.targets is not None:
@@ -528,6 +544,10 @@ class TwoWallet:
                 self.targets(t, s, u) if callable(self.targets) else self.targets[t]
             )
         ref = self._reference(t)
+        if not need_frozen and not np.all(np.isfinite(ref)):
+            if s_shares_before is None:
+                s_shares_before = s.shares.copy()
+            s_last_before = s.last.copy()
         decision = self._target(target, ref, s.equity + u.wallet_balance + u.unrealized)
         ratio = self._ratio.copy()
         if decision is not None and self.hedge == "follow_spot":
@@ -584,7 +604,7 @@ class TwoWallet:
                 or exit_override.any()
                 or (
                     self.trade_hour is None
-                    and not np.array_equal(self._spot_shares, s.shares)
+                    and not np.array_equal(self._spot_shares, s_shares_before)
                 )
             ):
                 actual = np.zeros(len(self.coins))
@@ -621,8 +641,8 @@ class TwoWallet:
                 # 下架残仓仍按上一已知持仓估值计暴露；禁止将此回退用于新目标。
                 valuation = ref.copy()
                 for j, coin in enumerate(self._indices[0]):
-                    if not np.isfinite(valuation[coin]) and s.shares[j] != 0:
-                        valuation[coin] = s.last[j] / self._units[0][t, j]
+                    if not np.isfinite(valuation[coin]) and s_shares_before[j] != 0:
+                        valuation[coin] = s_last_before[j] / self._units[0][t, j]
             value = np.where(residual == 0, 0.0, residual * valuation)
             if self.hedge == "follow_spot":
                 desired_coins = np.zeros(len(self.coins))

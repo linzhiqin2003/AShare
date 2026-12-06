@@ -151,8 +151,9 @@ def main():
             ),
             args.repeat,
         )
+        batch_fn = getattr(_core, "run_batch", _core.run)
         kernel, kernel_samples, raw_batch = timed(
-            lambda: _core.run(*prepared, 0), args.repeat
+            lambda: batch_fn(*prepared, 0), args.repeat
         )
         post, post_samples, _ = timed(
             lambda: _batch_result(raw_batch, *market.shape, False), args.repeat
