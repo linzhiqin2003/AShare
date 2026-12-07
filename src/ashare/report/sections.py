@@ -347,6 +347,42 @@ def summary_blocks(ctx: Context) -> list:
                 f"最大回撤 {s['max_drawdown_peak']} 见顶，{s['max_drawdown_trough']} 见底，"
                 + (f"{rec} 修复" if rec else "尚未修复")
             )
+    if ctx.data.get("cashflow") is not None:
+        cfs = ctx.data["cashflow"]["summary"]
+        ccy = ctx.data["cashflow"].get("currency", "")
+        blocks.append(
+            kv(
+                ctx,
+                [
+                    (
+                        "累计投入",
+                        "total_invested",
+                        f"{num(cfs['total_invested'], 0)} {ccy}".strip(),
+                    ),
+                    (
+                        "期末市值",
+                        "final_equity",
+                        f"{num(cfs['final_equity'], 0)} {ccy}".strip(),
+                    ),
+                    (
+                        "净收益",
+                        "net_profit",
+                        f"{num(cfs['net_profit'], 0)} {ccy}".strip(),
+                    ),
+                    (
+                        "收益倍数",
+                        "return_multiple",
+                        f"{num(cfs['return_multiple'], 2)}x",
+                    ),
+                    ("XIRR", "xirr", pct(cfs["xirr"], 1)),
+                    (
+                        "权益最大回撤",
+                        "equity_max_drawdown",
+                        pct(cfs["equity_max_drawdown"], 1),
+                    ),
+                ],
+            )
+        )
     if ctx.bench is not None and (w["excess_annual_return"] is not None):
         ann = w["annualized"]
         ex = w["excess_annual_return"] if ann else w["excess_cumulative_return"]
@@ -1195,8 +1231,50 @@ def warnings_json(ctx: Context):
     return checks.warnings(ctx.data, ctx.a, ctx.b)
 
 
+def cashflow_blocks(ctx: Context) -> list:
+    cf = ctx.data.get("cashflow")
+    if cf is None:
+        return [ctx.L("本次回测无外部资金进出", "no cash flows")]
+    s = cf["summary"]
+    ccy = cf.get("currency", "")
+    t = Table([(ctx.L("项目", "metric"), "l"), (ctx.L("数值", "value"), "r")])
+    rows = [
+        ("累计投入", "total_invested", f"{num(s['total_invested'], 2)} {ccy}".strip()),
+        ("净投入", "net_invested", f"{num(s['net_invested'], 2)} {ccy}".strip()),
+        ("期末市值", "final_equity", f"{num(s['final_equity'], 2)} {ccy}".strip()),
+        ("净收益", "net_profit", f"{num(s['net_profit'], 2)} {ccy}".strip()),
+        ("收益倍数", "return_multiple", f"{num(s['return_multiple'], 2)}x"),
+        ("资金加权年化 (XIRR)", "xirr", pct(s["xirr"], 2)),
+        ("实盘权益最大回撤", "equity_max_drawdown", pct(s["equity_max_drawdown"], 2)),
+        (
+            "最大账面浮亏",
+            "worst_paper_loss",
+            f"{num(s['worst_paper_loss'], 2)} {ccy}".strip(),
+        ),
+        (
+            "税后分红合计",
+            "total_dividend_net",
+            f"{num(s['total_dividend_net'], 2)} {ccy}".strip(),
+        ),
+        (
+            "佣金合计",
+            "total_commission",
+            f"{num(s['total_commission'], 2)} {ccy}".strip(),
+        ),
+    ]
+    for zh, en, val in rows:
+        t.rows.append([ctx.L(zh, en), val])
+    return [t]
+
+
+def cashflow_json(ctx: Context):
+    cf = ctx.data.get("cashflow")
+    return None if cf is None else cf["summary"]
+
+
 SECTIONS: dict[str, Section] = {
     "summary": Section("摘要", summary_blocks, summary_json),
+    "cashflow": Section("资金流与收益", cashflow_blocks, cashflow_json),
     "yearly": Section("分年", yearly_blocks, yearly_json),
     "monthly": Section("月度收益", monthly_blocks, monthly_json),
     "drawdowns": Section("回撤", drawdowns_blocks, _drawdowns_in),

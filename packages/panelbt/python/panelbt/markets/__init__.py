@@ -10,6 +10,7 @@ import numpy as np
 from ..models import Config, Costs, Futures, MarginModel, Market
 from .ashare import Board, infer_board, lot_rules, stamp_tax_sell
 from .ashare import tradability as ashare_tradability
+from .cashflow import convert_home_flows, home_currency_ledger
 
 
 @dataclass(frozen=True)
@@ -335,6 +336,8 @@ def ashare_margin(
 
 
 __all__ = [
+    "convert_home_flows",
+    "home_currency_ledger",
     "ASHARE",
     "Board",
     "FeeSchedule",

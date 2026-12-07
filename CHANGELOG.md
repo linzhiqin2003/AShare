@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-07（现金流回测引擎原语、美股 ETF 数据源与通用回测可视化）
+- 设计先更新 `docs/DESIGN.md`（4.20 节与 6.14 节）及 `packages/panelbt/SPEC.md`：
+  - **`panelbt` 内核与指标层（Rust + 纯 Python 参考实现对拍）**：
+    - 支持零初始本金启动（`Config.initial_cash >= 0.0`，为 0 时 `nav = unit_nav`、`equity` 记录真实货币市值、空仓不误判破产）。
+    - 新增增量下单目标模式 `Targets(kind="delta_cash" | "delta_shares")`：未列持仓保持不动、负值在现金账户合法并截断至清仓、支持声明式退出规则与 `Simulator` 步进及快照指纹校验；支持 `delta_cash` 多空平仓与反手。
+    - 新增分红自动再投 `Config(reinvest_dividends=True)`：在交易阶段起点免佣折算碎股再投（防 `Simulator.state` 前视泄漏，不改快照格式，资金守恒精确成立），退市/停牌/不可买自动退回现金。
+    - 新增纯 NumPy 资金流与跨币种分析：`panelbt.metrics.xirr`、`cumulative_invested`、`cashflow_summary`，以及 `panelbt.markets.convert_home_flows`、`home_currency_ledger`。
+  - **`ashare` 美股 ETF 数据层与现金流策略构造器**：
+    - 新增 `ashare.data.us_etf`（`USEtfStore` / `build_us_market`，在 `ashare.paths` 登记 `us_etf`）：本地 Parquet 缓存 Yahoo Finance 日线、真实拆股与分红，还原未复权历史价与拆股前分红并对照 `adjclose` 核验，使 `panelbt` 按真实历史股数执行拆股与 IBKR 按股佣金。
+    - 新增 `ashare.backtest.cashflow`：`DrawdownTier`、`drawdown_ladder_plan`、`periodic_dca_plan`、`salary_reserve_check` 与 `run_cashflow_strategy`。
+  - **通用回测报告与一键出图（`ashare.report`）**：
+    - 解除 `build_tearsheet` 对 `cash_flow != 0` 与 `initial_cash == 0` 的报错限制（使用 `unit_nav` 计时间加权指标并新增 `cashflow` 资金流区块；无资金流的既有 A 股报告与 `tearsheet.html` 逐字节不变）。
+    - 新增 `ashare.report.plot.plot_tearsheet`、`Tearsheet.save_png(path)` 及 `python -m ashare.report png`，支持任意回测（现金流多联图或标准净值双联图）一键导出高清 PNG。
+- 修复 `ashare.factor.mining.search._obj_digest` 对 `Config.reinvest_dividends=False` 默认值规范化省略，守住 `mining_cpu_digest.json` 与既有台账缓存逐位不变。
+- 验证：新增 21 项引擎/数据/报告/回归测试（含随机 Rust vs Python 参考对拍、零前视 DRIP 与快照恢复）；`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测、306 项前端单测、6,935 项 pytest 全绿（0 失败）。
+
 ## 2026-12-06（第三轮全系统算法级优化 P-033..P-037 + BTC 5 分钟涨跌预测研究框架）
 - 全系统算法级优化（相对冻结基线 `6656598` 做 3 轮交替 AB/BA 配对，29/29 场景全部提速、0 回退；详见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-033..P-037`）：
   - **P-033（`panelops-core` 截面稳定 LSD 基数排序）**：按 IEEE-754 保序双射实现 11-bit 6 趟 / 8-bit 8 趟稳定基数排序并跳过全同位段，接入 `cs_rank`、`group_returns`、`factor_autocorr`、`group_turnover`、`rank_ic` 及 `numpy_exact::RowOps::groups`（`turnover` 1.77×、`group_returns` 1.42×、`autocorr_rank` 1.34×、`rank_ic` 1.15×、`cs_rank` 1.11×，100% 逐位一致）。

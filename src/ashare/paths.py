@@ -44,6 +44,7 @@ DATASETS = MappingProxyType(
         "ml": Dataset(True, "ASHARE_ML_DIR"),
         "hk": Dataset(True),
         "us": Dataset(True),
+        "us_etf": Dataset(True),
         "foreign": Dataset(True),
         "fixtures": Dataset(True),
     }

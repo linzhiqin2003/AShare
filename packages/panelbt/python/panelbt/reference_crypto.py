@@ -39,6 +39,10 @@ class CryptoEngine:
         self.l = self.f.liquidation
         self.plan = targets
         self.cfg, self.costs = config or Config(), costs or Costs()
+        if targets.kind in ("delta_cash", "delta_shares"):
+            raise ValueError("delta targets are incompatible with exchange liquidation")
+        if not math.isfinite(self.cfg.initial_cash) or self.cfg.initial_cash < 0:
+            raise ValueError("initial_cash: expected a nonnegative finite amount")
         self.t, self.n = market.shape
         self.q = [0.0] * self.n
         self.b = [0.0] * self.n
@@ -594,7 +598,12 @@ class CryptoEngine:
             for name, value in [
                 ("cash", self.cash),
                 ("equity", self.cash),
-                ("nav", self.cash / self.cfg.initial_cash),
+                (
+                    "nav",
+                    self.cash / self.cfg.initial_cash
+                    if self.cfg.initial_cash
+                    else self.unit,
+                ),
                 ("cash_interest", interest),
                 ("financing_interest", financing),
                 ("returns", ret),
@@ -612,6 +621,7 @@ class CryptoEngine:
                 self.positions[d] = self.q
         return Result(
             **self.data,
+            initial_cash=self.cfg.initial_cash,
             positions=self.positions,
             trades=self.trades,
             delist_events=[],

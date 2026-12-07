@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -88,10 +89,16 @@ def _check_result(result, market, T, N):
             "回测含空头持仓；报告的持仓、行业权重和换手口径只适用于纯多头组合"
         )
     cf = _arr(result, "cash_flow")
-    if cf is not None and np.any(cf != 0):
-        raise ReportError(
-            "回测有资金进出；报告按「权益 ÷ 初始资金」作净值，资金进出会让它失真，暂不支持"
-        )
+    init_attr = getattr(result, "initial_cash", None)
+    has_cf = bool((cf is not None and np.any(cf != 0)) or init_attr == 0.0)
+    if has_cf:
+        unit_nav = _arr(result, "unit_nav")
+        nav_series = unit_nav if unit_nav is not None else nav
+        if not np.all(np.isfinite(nav_series)) or np.any(nav_series <= 0):
+            raise ReportError(
+                "单位净值出现非正数或非有限值（账户爆仓或输入有误），无法出报告"
+            )
+        return nav_series, pos, True
     if not np.all(np.isfinite(nav)) or np.any(nav <= 0):
         raise ReportError("净值出现非正数或非有限值（账户爆仓或输入有误），无法出报告")
     if abs(nav[0] - 1) > 1e-12:
@@ -99,7 +106,7 @@ def _check_result(result, market, T, N):
             f"第一行净值是 {nav[0]:.6f}，说明第一行已有成交或费用；报告把第一行当作"
             "基准日（净值 1、尚未持仓），请把回测区间往前多留一个交易日"
         )
-    return nav, pos
+    return nav, pos, False
 
 
 def _benchmark(bench: Benchmark | None, T: int):
@@ -220,6 +227,15 @@ def build_tearsheet(
     calendar: Sequence | None = None,
     benchmarks: Sequence[Benchmark] | None = None,
     extras: bool = True,
+    currency: str = "CNY",
+    fx: Sequence[float] | np.ndarray | None = None,
+    home_currency: str | None = None,
+    home_flows: Sequence[float] | np.ndarray | None = None,
+    fx_spread: float = 0.0,
+    ref_series: Mapping[str, Any] | None = None,
+    events: Sequence[Any] | None = None,
+    comparisons: Sequence[Mapping[str, Any]] | None = None,
+    reserve_check: Mapping[str, Any] | None = None,
 ) -> dict:
     """把一次回测整理成报告数据。
 
@@ -246,13 +262,14 @@ def build_tearsheet(
         raise ReportError("至少需要基准日加一个交易日")
     if any(a >= b for a, b in zip(ddates, ddates[1:], strict=False)):
         raise ReportError("日期必须严格递增")
-    nav_raw, pos = _check_result(result, market, T, N)
+    nav_raw, pos, has_cf = _check_result(result, market, T, N)
     if tuple(market.shape) != (T, N):
         raise ReportError(f"行情形状 {market.shape} 与日期 × 证券 ({T}, {N}) 不一致")
-    if getattr(targets, "kind", "weights") not in ("weights", "shares"):
+    tkind = getattr(targets, "kind", "weights")
+    if tkind not in ("weights", "shares", "delta_cash", "delta_shares"):
         raise ReportError("targets 类型无法识别")
     tw = np.asarray(targets.weights, dtype=float)
-    if (tw < 0).any():
+    if tkind in ("weights", "shares") and (tw < 0).any():
         raise ReportError("目标里有负权重（做空）；报告只适用于纯多头组合")
     symbols = [str(s) for s in symbols]
     names = dict(names or {})
@@ -260,9 +277,15 @@ def build_tearsheet(
     nav = nav_raw / nav_raw[0]
     equity = _arr(result, "equity")
     if initial_capital is None:
-        initial_capital = float(equity[0] / nav_raw[0]) if equity is not None else None
+        init_attr = getattr(result, "initial_cash", None)
+        if init_attr is not None:
+            initial_capital = float(init_attr)
+        elif config is not None and getattr(config, "initial_cash", None) is not None:
+            initial_capital = float(config.initial_cash)
+        elif equity is not None and nav_raw[0] > 0:
+            initial_capital = float(equity[0] / nav_raw[0])
     if equity is None:
-        equity = nav_raw * initial_capital
+        equity = nav_raw * (initial_capital or 0.0)
     r = _arr(result, "returns")
     if r is None:
         r = np.r_[0.0, nav[1:] / nav[:-1] - 1]
@@ -281,7 +304,7 @@ def build_tearsheet(
     draw = m.drawdown(nav)
     n_hold = (pos > 0).sum(axis=1)
     cash = _arr(result, "cash")
-    cash_w = cash / equity
+    cash_w = np.divide(cash, equity, out=np.ones_like(cash), where=equity > 0)
     turnover = 2 * np.asarray(result.turnover, dtype=float)  # 引擎是单边，这里用双边
 
     # ------------------------------------------------------------ 日度
@@ -412,9 +435,13 @@ def build_tearsheet(
         "annual_turnover": rnd(turnover[1:].sum() / years_span, 4),
         "annual_turnover_one_sided": rnd(turnover[1:].sum() / 2 / years_span, 4),
         "total_fees": rnd(fees_total, 2),
-        "total_fees_to_initial": rnd(fees_total / initial_capital),
+        "total_fees_to_initial": rnd(fees_total / initial_capital)
+        if initial_capital
+        else None,
         "total_slippage": rnd(slip.sum(), 2),
-        "total_slippage_to_initial": rnd(slip.sum() / initial_capital),
+        "total_slippage_to_initial": rnd(slip.sum() / initial_capital)
+        if initial_capital
+        else None,
         "total_commission": rnd(commission.sum(), 2),
         "total_stamp_tax": rnd(tax.sum(), 2),
         "total_dividend_gross": rnd(div_g.sum(), 2),
@@ -574,8 +601,8 @@ def build_tearsheet(
     # ------------------------------------------------------------ 行业权重
     def weights_at(d):
         held = np.flatnonzero(pos[d] > 0)
-        if len(held) == 0:
-            return held, np.zeros(0)
+        if len(held) == 0 or not equity[d] > 0:
+            return held, np.zeros(len(held))
         val = pos[d, held] * mark[d, held]
         val = np.where(np.isfinite(val), val, 0.0)
         total = val.sum()
@@ -626,24 +653,51 @@ def build_tearsheet(
 
     # ------------------------------------------------------------ 年度归因
     div_net = div_g - div_t
+    cf_arr = _arr(result, "cash_flow")
     dE = np.r_[0.0, np.diff(equity)]
+    if has_cf and cf_arr is not None:
+        dE = dE - cf_arr
     price_pnl = dE - div_net + fees_day + slip
     attribution = []
     for y in year_list:
         idxs = np.flatnonzero(ykeys == y)
         idxs = idxs[idxs >= 1]
         e0 = equity[idxs[0] - 1]
-        attribution.append(
-            {
-                "year": int(y),
-                "total": rnd((equity[idxs[-1]] - e0) / e0),
-                "price": rnd(price_pnl[idxs].sum() / e0),
-                "dividend_net": rnd(div_net[idxs].sum() / e0),
-                "dividend_tax": rnd(-div_t[idxs].sum() / e0),
-                "fees": rnd(-fees_day[idxs].sum() / e0),
-                "slippage": rnd(-slip[idxs].sum() / e0),
-            }
-        )
+        if e0 > 0:
+            attribution.append(
+                {
+                    "year": int(y),
+                    "total": rnd(
+                        (
+                            equity[idxs[-1]]
+                            - e0
+                            - (
+                                cf_arr[idxs].sum()
+                                if has_cf and cf_arr is not None
+                                else 0.0
+                            )
+                        )
+                        / e0
+                    ),
+                    "price": rnd(price_pnl[idxs].sum() / e0),
+                    "dividend_net": rnd(div_net[idxs].sum() / e0),
+                    "dividend_tax": rnd(-div_t[idxs].sum() / e0),
+                    "fees": rnd(-fees_day[idxs].sum() / e0),
+                    "slippage": rnd(-slip[idxs].sum() / e0),
+                }
+            )
+        else:
+            attribution.append(
+                {
+                    "year": int(y),
+                    "total": None,
+                    "price": None,
+                    "dividend_net": None,
+                    "dividend_tax": None,
+                    "fees": None,
+                    "slippage": None,
+                }
+            )
 
     meta = {
         "title": title,
@@ -686,6 +740,144 @@ def build_tearsheet(
         "industry_weights": industry_weights,
         "attribution": attribution,
     }
+    if (
+        has_cf
+        or fx is not None
+        or events is not None
+        or comparisons is not None
+        or ref_series is not None
+    ):
+        from panelbt import markets as bt_markets
+        from panelbt import metrics as bt_metrics
+
+        init_val = float(initial_capital or 0.0)
+        sec_sum = bt_metrics.cashflow_summary(
+            result, ddates, initial_cash=init_val, periods_per_year=P
+        )
+        if fx is not None:
+            fx_arr = np.asarray(fx, dtype=float)
+            ledger = bt_markets.home_currency_ledger(
+                result,
+                fx_arr,
+                dates=ddates,
+                home_flows=home_flows,
+                initial_cash=init_val,
+                fx_spread=fx_spread,
+            )
+            disp_sum = ledger["summary"]
+            disp_eq = ledger["equity_home"]
+            disp_cost = ledger["cumulative_invested_home"]
+            disp_dd = -ledger["equity_drawdown_home"]
+            disp_ccy = home_currency or "CNY"
+        else:
+            disp_sum = sec_sum
+            disp_eq = equity
+            disp_cost = bt_metrics.cumulative_invested(result, initial_cash=init_val)
+            peaks = np.maximum.accumulate(np.maximum(disp_eq, init_val))
+            disp_dd = -np.divide(
+                peaks - disp_eq, peaks, out=np.zeros_like(disp_eq), where=peaks > 0
+            )
+            disp_ccy = currency
+
+        pk_i = int(disp_sum["equity_peak_idx"])
+        tr_i = int(disp_sum["equity_trough_idx"])
+        wl_i = int(disp_sum["worst_paper_loss_idx"])
+        cf_block: dict[str, Any] = {
+            "currency": disp_ccy,
+            "asset_currency": currency,
+            "has_fx": fx is not None,
+            "summary": {
+                "initial_cash": rnd(disp_sum["initial_cash"], 2),
+                "total_deposits": rnd(disp_sum["total_deposits"], 2),
+                "total_withdrawals": rnd(disp_sum["total_withdrawals"], 2),
+                "total_invested": rnd(disp_sum["total_invested"], 2),
+                "net_invested": rnd(disp_sum["net_invested"], 2),
+                "final_equity": rnd(disp_sum["final_equity"], 2),
+                "net_profit": rnd(disp_sum["net_profit"], 2),
+                "total_return": rnd(disp_sum["total_return"], 6),
+                "return_multiple": rnd(disp_sum["return_multiple"], 4),
+                "xirr": rnd(disp_sum["xirr"], 6),
+                "asset_xirr": rnd(sec_sum["xirr"], 6) if fx is not None else None,
+                "equity_max_drawdown": rnd(-disp_sum["equity_max_drawdown"], 6),
+                "equity_peak_date": ddates[pk_i] if 0 <= pk_i < T else ddates[0],
+                "equity_trough_date": ddates[tr_i] if 0 <= tr_i < T else ddates[0],
+                "worst_paper_loss": rnd(-disp_sum["worst_paper_loss"], 2),
+                "worst_paper_loss_pct": rnd(-disp_sum["worst_paper_loss_pct"], 6)
+                if disp_sum["worst_paper_loss_pct"] is not None
+                and np.isfinite(disp_sum["worst_paper_loss_pct"])
+                else None,
+                "worst_paper_loss_date": ddates[wl_i] if 0 <= wl_i < T else ddates[0],
+                "total_dividend_gross": rnd(disp_sum["total_dividend_gross"], 2),
+                "total_dividend_net": rnd(disp_sum["total_dividend_net"], 2),
+                "total_commission": rnd(disp_sum["total_commission"], 2),
+                "total_costs": rnd(disp_sum["total_costs"], 2),
+            },
+            "daily": {
+                "equity": [rnd(x, 2) for x in disp_eq],
+                "cumulative_cost": [rnd(x, 2) for x in disp_cost],
+                "equity_drawdown": [rnd(x, 6) for x in disp_dd],
+            },
+            "ref_series": None,
+            "events": [],
+            "comparisons": [],
+            "reserve_check": dict(reserve_check) if reserve_check is not None else None,
+        }
+        if ref_series is not None:
+            rv = np.asarray(ref_series["values"], dtype=float)
+            if rv.shape != (T,):
+                raise ReportError(f"ref_series 长度 {rv.shape} 与日期 {T} 不一致")
+            rpk = np.maximum.accumulate(rv)
+            rdd = np.divide(rv, rpk, out=np.ones_like(rv), where=rpk > 0) - 1.0
+            cf_block["ref_series"] = {
+                "name": str(ref_series.get("name") or "参照指数"),
+                "drawdown": [rnd(x, 6) for x in rdd],
+            }
+        if events is not None:
+            ev_list = []
+            for e in events:
+                if hasattr(e, "__dataclass_fields__"):
+                    ev_list.append(
+                        {
+                            "cycle": int(e.cycle),
+                            "ath_date": str(e.ath_date),
+                            "signal_date": str(e.signal_date),
+                            "exec_date": str(e.exec_date),
+                            "exec_idx": int(e.exec_idx),
+                            "tier_label": str(e.tier_label),
+                            "tier_drawdown": rnd(e.tier_drawdown, 4),
+                            "actual_drawdown": rnd(e.actual_drawdown, 6),
+                            "home_amount": rnd(e.home_amount, 2),
+                            "security_amount": rnd(e.security_amount, 2),
+                            "fx": rnd(e.fx, 4),
+                        }
+                    )
+                else:
+                    ev_list.append(dict(e))
+            cf_block["events"] = ev_list
+        if comparisons is not None:
+            comp_list = []
+            for c in comparisons:
+                ceq = np.asarray(c["equity"], dtype=float)
+                if ceq.shape != (T,):
+                    raise ReportError(
+                        f"comparison {c.get('name')} 长度与日期 {T} 不一致"
+                    )
+                cpk = np.maximum.accumulate(np.maximum(ceq, 0.0))
+                cdd = -np.divide(cpk - ceq, cpk, out=np.zeros_like(ceq), where=cpk > 0)
+                comp_list.append(
+                    {
+                        "name": str(c["name"]),
+                        "equity": [rnd(x, 2) for x in ceq],
+                        "drawdown": [rnd(x, 6) for x in cdd],
+                        "xirr": rnd(c.get("xirr"), 6)
+                        if c.get("xirr") is not None
+                        else None,
+                        "final_equity": rnd(float(ceq[-1]), 2),
+                        "max_drawdown": rnd(float(cdd.min()), 6),
+                    }
+                )
+            cf_block["comparisons"] = comp_list
+        out["cashflow"] = cf_block
     if not extras:
         if benchmarks:
             raise ReportError("对比指数 benchmarks 需要 extras=True")

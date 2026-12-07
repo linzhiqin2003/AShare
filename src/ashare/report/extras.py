@@ -264,7 +264,7 @@ def contributions(
             return {
                 "symbol": symbols[i],
                 "name": names.get(symbols[i]),
-                "contribution": rnd(p["contribution"][i] / e0),
+                "contribution": rnd(p["contribution"][i] / e0) if e0 > 0 else None,
                 "pnl": rnd(p["contribution"][i], 2),
                 "price": rnd(p["price"][i], 2),
                 "dividend": rnd(p["dividend"][i], 2),
@@ -422,6 +422,8 @@ def concentration(pos, mark, long_value, equity, dates, ind_ids, n_labels) -> di
         total = val.sum()
         lv = long_value[d] if long_value is not None else total
         scale = lv / total if total > 0 else 0.0
+        if not equity[d] > 0:
+            continue
         w = val * scale / equity[d]
         s = w.sum()
         if not s > 0:

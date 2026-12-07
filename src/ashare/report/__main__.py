@@ -45,11 +45,19 @@ def main(argv=None) -> int:
     ht = sub.add_parser("html", help="写成 HTML 页面")
     ht.add_argument("path")
     ht.add_argument("-o", "--output", required=True)
+    pg = sub.add_parser("png", help="导出高清 PNG 图表")
+    pg.add_argument("path")
+    pg.add_argument("-o", "--output", required=True)
+    pg.add_argument("--dpi", type=int, default=240)
     a = p.parse_args(argv)
     try:
         ts = Tearsheet.load(a.path)
         if a.cmd == "html":
             out = ts.save(a.output)
+            print(out)
+            return 0
+        if a.cmd == "png":
+            out = ts.save_png(a.output, dpi=a.dpi)
             print(out)
             return 0
         secs = None

@@ -9,6 +9,7 @@ import numpy as np
 
 from . import _core
 from .models import (
+    _TARGET_KINDS,
     COUNTERS,
     CRYPTO_COUNTERS,
     CRYPTO_METRICS,
@@ -219,8 +220,8 @@ def _prepare(
             valid = False
         if not valid:
             raise ValueError(f"{name}: expected finite nonnegative scalar")
-    if config.initial_cash <= 0 or costs.impact_exponent <= 0:
-        raise ValueError("initial_cash/impact_exponent: expected > 0")
+    if costs.impact_exponent <= 0:
+        raise ValueError("impact_exponent: expected > 0")
     for name in ("max_participation", "delist_recovery", "cash_buffer"):
         if getattr(config, name) > 1:
             raise ValueError(f"{name}: expected [0, 1]")
@@ -286,7 +287,7 @@ def _prepare(
             x.indptr,
             x.cols,
             x.weights,
-            x.kind == "shares",
+            _TARGET_KINDS[x.kind],
             _EMPTY if x.limits is None else x.limits,
         )
         for x in targets
@@ -309,7 +310,11 @@ def _prepare(
         margin.margin_call == "liquidate",
         classic,
     ]
-    if market.crypto_spot:
+    if not isinstance(config.reinvest_dividends, bool):
+        raise ValueError("reinvest_dividends: expected bool")
+    if config.reinvest_dividends:
+        flags.extend((market.crypto_spot, True))
+    elif market.crypto_spot:
         flags.append(True)
     if market.futures is None:
         futures = (
@@ -411,7 +416,7 @@ def _diagnostics(raw: dict[str, Any]) -> dict:
 
 
 def _result(
-    raw: dict[str, Any], validated: bool = True, crypto: bool = False
+    raw: dict[str, Any], validated: bool = True, crypto: bool = False, initial_cash=None
 ) -> Result:
     metrics = METRICS + (CRYPTO_METRICS if crypto else ())
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
@@ -443,6 +448,7 @@ def _result(
         bankruptcy_events=raw["bankruptcies"],
         expiry_events=[ExpiryEvent(*x) for x in raw["expiries"]],
         inputs_validated=validated,
+        initial_cash=initial_cash,
     )
 
 
@@ -465,6 +471,7 @@ def run(
         raw,
         _validated(market, [targets]),
         bool(market.futures and market.futures.has_crypto),
+        config.initial_cash,
     )
 
 
@@ -498,6 +505,7 @@ def run_batch(
         _validated(market, targets),
         bool(market.futures and market.futures.has_crypto),
         bool(market.futures and market.futures.liquidation),
+        config.initial_cash,
     )
 
 
@@ -564,7 +572,9 @@ def _batch_trades(trades_list, reasons_list):
     return out
 
 
-def _batch_result(raw, t, n, record, validated=True, crypto=False, wallet=False):
+def _batch_result(
+    raw, t, n, record, validated=True, crypto=False, wallet=False, initial_cash=None
+):
     metrics = METRICS + (CRYPTO_METRICS if crypto else ())
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
     if isinstance(raw, dict) and raw.get("packed"):
@@ -610,6 +620,7 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False, wallet=False)
             expiry_events=[[ExpiryEvent(*e) for e in row] for row in raw["expiries"]],
             contribution=raw["contribution"],
             inputs_validated=validated,
+            initial_cash=initial_cash,
         )
     if not record:
         # Assemble one contiguous daily tensor without K intermediate Results.
@@ -665,6 +676,7 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False, wallet=False)
             if raw
             else np.empty((0, n)),
             inputs_validated=validated,
+            initial_cash=initial_cash,
         )
     results = [_result(x, validated, crypto) for x in raw]
     metrics += tuple(
@@ -707,4 +719,5 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False, wallet=False)
         bankruptcy_events=[x.bankruptcy_events for x in results],
         expiry_events=[x.expiry_events for x in results],
         inputs_validated=validated,
+        initial_cash=initial_cash,
     )

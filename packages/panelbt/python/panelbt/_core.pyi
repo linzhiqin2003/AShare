@@ -34,7 +34,7 @@ def run_group_weights(
 def run(
     floats: list[NDArray],
     masks: list[NDArray],
-    plans: list[tuple[NDArray, NDArray, NDArray, NDArray, bool]],
+    plans: list[tuple[NDArray, NDArray, NDArray, NDArray, int, NDArray]],
     vectors: list[NDArray],
     scalars: list[float],
     flags: list[bool],
@@ -49,7 +49,7 @@ def run(
 def run_batch(
     floats: list[NDArray],
     masks: list[NDArray],
-    plans: list[tuple[NDArray, NDArray, NDArray, NDArray, bool, NDArray]],
+    plans: list[tuple[NDArray, NDArray, NDArray, NDArray, int, NDArray]],
     vectors: list[NDArray],
     scalars: list[float],
     flags: list[bool],
@@ -75,7 +75,7 @@ def prepare_market(
 ) -> tuple[NDArray, NDArray, NDArray, NDArray]: ...
 def validate_ohlc(open: NDArray, high: NDArray, low: NDArray) -> None: ...
 def from_dense(
-    weights: NDArray, limits: NDArray, validate: bool
+    weights: NDArray, limits: NDArray, validate: bool, kind: int = 0
 ) -> tuple[NDArray, NDArray, NDArray, NDArray, NDArray, bool, float]: ...
 def validate_crypto(
     kind: NDArray,
@@ -95,5 +95,10 @@ def validate_futures(
     rates: list[tuple[str, NDArray]],
 ) -> None: ...
 def check_plan(
-    days: NDArray, indptr: NDArray, cols: NDArray, weights: NDArray, validate: bool
+    days: NDArray,
+    indptr: NDArray,
+    cols: NDArray,
+    weights: NDArray,
+    validate: bool,
+    kind: int = 0,
 ) -> tuple[bool, bool, float]: ...

@@ -12,7 +12,7 @@ use numpy::{
     ndarray::{Array2, Array3},
 };
 use panelbt_core::{
-    BatchOutput, Futures, Market, Output, Row, Settings, Stepper, Targets, Vectors,
+    BatchOutput, Futures, Market, Output, Row, Settings, Stepper, TargetKind, Targets, Vectors,
     rules::Rules,
     validate::{self, Context, Domain},
 };
@@ -27,7 +27,7 @@ type Plan<'a> = (
     PyReadonlyArray1<'a, i64>,
     PyReadonlyArray1<'a, i64>,
     PyReadonlyArray1<'a, f64>,
-    bool,
+    u8,
     PyReadonlyArray1<'a, f64>,
 );
 /// Rule terms: (max_hold, timing, both_target, cooldown, dividend_adjusts,
@@ -84,7 +84,7 @@ fn assemble<'a>(
     panels: &[&'a [f64]],
     validate_actions: bool,
 ) -> PyResult<(Market<'a>, Settings<'a>)> {
-    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=8).contains(&flags.len()) {
+    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=9).contains(&flags.len()) {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
     }
     for (i, a) in fs.iter().enumerate() {
@@ -325,6 +325,26 @@ fn output_dict<'py>(
     d.set_item("rule_counts", o.rule_counts)?;
     Ok(d)
 }
+fn target_kind(code: u8) -> PyResult<TargetKind> {
+    TargetKind::try_from(code).map_err(PyValueError::new_err)
+}
+
+fn check_target_market(kind: TargetKind, m: &Market<'_>, s: &Settings<'_>) -> Result<(), String> {
+    if kind.incremental() {
+        if s.flags.get(7) == Some(&true) {
+            return Err("delta targets are incompatible with crypto_spot".into());
+        }
+        if m.futures
+            .as_ref()
+            .and_then(|f| f.crypto.as_ref())
+            .is_some_and(|c| c.liquidation())
+        {
+            return Err("delta targets are incompatible with exchange liquidation".into());
+        }
+    }
+    Ok(())
+}
+
 fn check_plans(
     py: Python<'_>,
     m: &Market<'_>,
@@ -350,6 +370,10 @@ fn check_plans(
     // Structural checks run BEFORE context indexing so malformed CSR pointers
     // never panic out-of-bounds, and without a redundant GIL-held rescan.
     let check_one = |(p, &v): (&Targets<'_>, &bool)| -> Result<(), String> {
+        check_target_market(p.kind, m, s)?;
+        if p.kind.incremental() && !p.limits.is_empty() {
+            return Err("limits are incompatible with delta targets".into());
+        }
         if p.indptr.len() != p.days.len() + 1
             || p.indptr.first() != Some(&0)
             || p.indptr.last().copied() != Some(p.cols.len() as i64)
@@ -365,7 +389,7 @@ fn check_plans(
                 "limits: limit targets are not supported in markets with futures columns".into(),
             );
         }
-        validate::check_context(p.days, p.indptr, p.cols, p.weights, p.shares, v, &ctx)
+        validate::check_context(p.days, p.indptr, p.cols, p.weights, p.kind, v, &ctx)
     };
     let checked: Vec<Result<(), String>> = py.detach(|| {
         if targets.len() <= 1 {
@@ -569,7 +593,7 @@ fn run<'py>(
                 cols: p.2.as_slice()?,
                 weights: p.3.as_slice()?,
                 limits: p.5.as_slice()?,
-                shares: p.4,
+                kind: target_kind(p.4)?,
             })
         })
         .collect::<PyResult<_>>()?;
@@ -671,7 +695,7 @@ fn run_batch<'py>(
                 cols: p.2.as_slice()?,
                 weights: p.3.as_slice()?,
                 limits: p.5.as_slice()?,
-                shares: p.4,
+                kind: target_kind(p.4)?,
             })
         })
         .collect::<PyResult<_>>()?;
@@ -771,7 +795,7 @@ fn run_batch_summary<'py>(
                 cols: p.2.as_slice()?,
                 weights: p.3.as_slice()?,
                 limits: p.5.as_slice()?,
-                shares: p.4,
+                kind: target_kind(p.4)?,
             })
         })
         .collect::<PyResult<_>>()?;
@@ -960,12 +984,19 @@ type DensePlanOut<'py> = (
 
 /// Parallel extraction of sparse CSR targets from a dense T×N panel.
 #[pyfunction]
+#[pyo3(signature = (weights, limits, validate, kind=0))]
 fn from_dense<'py>(
     py: Python<'py>,
     weights: PyReadonlyArray2<'py, f64>,
     limits: PyReadonlyArray2<'py, f64>,
     validate: bool,
+    kind: u8,
 ) -> PyResult<DensePlanOut<'py>> {
+    if target_kind(kind)?.incremental() && !limits.is_empty() {
+        return Err(PyValueError::new_err(
+            "limits are incompatible with delta targets",
+        ));
+    }
     let shape = weights.shape();
     let (t, n) = (shape[0], shape[1]);
     let w = weights.as_slice()?;
@@ -1071,6 +1102,7 @@ fn validate_futures(
 
 /// Sparse-plan checks; returns (sorted, has_negative, max_row_sum).
 #[pyfunction]
+#[pyo3(signature = (days, indptr, cols, weights, validate, kind=0))]
 fn check_plan(
     py: Python<'_>,
     days: PyReadonlyArray1<'_, i64>,
@@ -1078,7 +1110,9 @@ fn check_plan(
     cols: PyReadonlyArray1<'_, i64>,
     weights: PyReadonlyArray1<'_, f64>,
     validate: bool,
+    kind: u8,
 ) -> PyResult<(bool, bool, f64)> {
+    target_kind(kind)?;
     let (days, indptr, cols, weights) = (
         days.as_slice()?,
         indptr.as_slice()?,
@@ -1123,7 +1157,7 @@ struct Simulator {
     panels: Vec<Py<PyArray2<f64>>>,
     t: usize,
     n: usize,
-    shares_kind: bool,
+    target_kind: TargetKind,
     validate: bool,
     context: (bool, bool),
     future_mask: Vec<bool>,
@@ -1404,7 +1438,7 @@ impl Simulator {
             self.t as u64,
             self.n as u64,
             u64::from(!self.kind.is_empty()),
-            u64::from(self.shares_kind),
+            self.target_kind as u64,
             h,
         ])
     }
@@ -1428,7 +1462,7 @@ impl Simulator {
             PyReadonlyArray1<'py, i64>,
         ),
         future: FutureSpec<'py>,
-        shares: bool,
+        target_kind_code: u8,
         context: (bool, bool),
         validate: bool,
         rule_spec: Option<(Vec<Bound<'py, PyArray1<f64>>>, RuleTerms)>,
@@ -1475,7 +1509,7 @@ impl Simulator {
             panels: future.3.iter().map(|a| a.clone().unbind()).collect(),
             t,
             n,
-            shares_kind: shares,
+            target_kind: target_kind(target_kind_code)?,
             validate,
             context,
             rule_arrays: rule_spec
@@ -1495,7 +1529,9 @@ impl Simulator {
                 entry: PyArray1::from_vec(py, vec![-1i64; n]).unbind(),
             },
         };
+        let kind = sim.target_kind;
         with_market!(py, &mut sim, |m, s, stepper, arrays| {
+            check_target_market(kind, &m, &s).map_err(PyValueError::new_err)?;
             *stepper = Stepper::new(&m, &s);
             with_vectors!(py, arrays, |v| stepper.begin(v, &m, &s));
         });
@@ -1564,11 +1600,16 @@ impl Simulator {
                 &[0, c.len() as i64],
                 c,
                 w,
-                self.shares_kind,
+                self.target_kind,
                 self.validate,
                 &ctx,
             )
             .map_err(PyValueError::new_err)?;
+        }
+        if limits.is_some() && self.target_kind.incremental() {
+            return Err(PyValueError::new_err(
+                "limits are incompatible with delta targets",
+            ));
         }
         let lim: &[f64] = match &limits {
             Some(x) => x.as_slice()?,
@@ -1596,7 +1637,7 @@ impl Simulator {
             weights,
             limits: lim,
         });
-        let shares = self.shares_kind;
+        let shares = self.target_kind;
         let t = self.t;
         let has_crypto = self.panels.len() == 16;
         with_market!(py, self, |m, s, stepper, arrays| {

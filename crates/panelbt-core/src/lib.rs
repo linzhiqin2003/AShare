@@ -38,6 +38,39 @@ pub struct Market<'a> {
     pub action_cols: &'a [i64],
     pub futures: Option<Futures<'a>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TargetKind {
+    Weights = 0,
+    Shares = 1,
+    DeltaCash = 2,
+    DeltaShares = 3,
+}
+
+impl TryFrom<u8> for TargetKind {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Weights),
+            1 => Ok(Self::Shares),
+            2 => Ok(Self::DeltaCash),
+            3 => Ok(Self::DeltaShares),
+            _ => Err("kind: unknown target kind"),
+        }
+    }
+}
+
+impl TargetKind {
+    pub fn incremental(self) -> bool {
+        matches!(self, Self::DeltaCash | Self::DeltaShares)
+    }
+
+    pub fn share_lots(self) -> bool {
+        matches!(self, Self::Shares | Self::DeltaShares)
+    }
+}
+
 pub struct Targets<'a> {
     pub days: &'a [i64],
     pub indptr: &'a [i64],
@@ -45,7 +78,7 @@ pub struct Targets<'a> {
     pub weights: &'a [f64],
     /// Limit price per entry (NaN: ordinary target); empty when none.
     pub limits: &'a [f64],
-    pub shares: bool,
+    pub kind: TargetKind,
 }
 pub struct Settings<'a> {
     pub vectors: [&'a [f64]; 16],
@@ -630,6 +663,37 @@ pub fn run(m: &Market<'_>, targets: &Targets<'_>, s: &Settings<'_>) -> Output {
 #[inline]
 fn is_future<const FUT: bool>(m: &Market<'_>, i: usize) -> bool {
     FUT && m.futures.as_ref().is_some_and(|f| f.kind[i] != 0)
+}
+#[inline]
+fn valuation_mark<const FUT: bool>(
+    day: usize,
+    i: usize,
+    m: &Market<'_>,
+    st: &mut State<'_>,
+    book: &futures::Book<'_>,
+    past_day: &mut Vec<i64>,
+    past_val: &mut Vec<f64>,
+) -> f64 {
+    let base = day * m.n;
+    let p = m.price[base + i];
+    if p.is_finite() {
+        p
+    } else if is_future::<FUT>(m, i) {
+        // Held: the last settlement basis. Unheld: the previous row's
+        // published settlement, as unheld spot uses the previous close.
+        if st.shares[i] != 0.0 {
+            book.basis[i]
+        } else if day > 0 {
+            m.futures.as_ref().unwrap().settlement[base - m.n + i]
+        } else {
+            0.0
+        }
+    } else {
+        if st.shares[i] == 0.0 {
+            st.last[i] = past_close_cached(past_day, past_val, m, day, i);
+        }
+        st.last[i]
+    }
 }
 /// (minimum, step) for a column: futures trade whole contracts.
 #[inline]
@@ -1218,14 +1282,53 @@ impl Core {
         &mut self,
         day: usize,
         row: Option<Row<'_>>,
-        shares: bool,
+        kind: TargetKind,
         m: &Market<'_>,
         s: &Settings<'_>,
         st: &mut State<'_>,
         book: &mut futures::Book<'_>,
         trk: &mut Track<'_>,
     ) {
+        let shares = kind.share_lots();
         let crypto_spot = shares && s.flags.get(7).copied().unwrap_or(false);
+        // Reinvest same-day net dividends at the start of trade(day) so
+        // Simulator.state before step(day) never reads day's price or mask.
+        if s.flags.get(8) == Some(&true) && !m.dividend.is_empty() {
+            let base = day * m.n;
+            let action_start = m.action_indptr[day] as usize;
+            let action_end = m.action_indptr[day + 1] as usize;
+            for &col in &m.action_cols[action_start..action_end] {
+                let i = col as usize;
+                let before = st.shares[i];
+                if before <= 0.0
+                    || is_future::<FUT>(m, i)
+                    || m.first_delist[i] <= day as i64
+                    || m.dividend[base + i] <= 0.0
+                {
+                    continue;
+                }
+                let p = m.price[base + i];
+                if !p.is_finite() || p <= 0.0 || m.buy[base + i] == 0 {
+                    continue;
+                }
+                let pre_split = if !m.split.is_empty() && m.split[base + i] != 1.0 {
+                    before / m.split[base + i]
+                } else {
+                    before
+                };
+                let d = pre_split * m.dividend[base + i];
+                let tax = d * s.v(8, day);
+                let net = (d - tax).min(st.cash.max(0.0));
+                if net > 0.0 {
+                    st.cash -= net;
+                    self.out.contribution[i] -= net;
+                    st.shares[i] = before + net / p;
+                    if T {
+                        trk.cost[i] = (before * trk.cost[i] + net) / st.shares[i];
+                    }
+                }
+            }
+        }
         let lot = |q, min, step| spot_quantity(q, min, step, crypto_spot);
         let round_close = |q: f64, position: f64, min, step| {
             if crypto_spot {
@@ -1290,7 +1393,54 @@ impl Core {
         if rebalance {
             pending.clear();
             let row = row.unwrap();
-            merge_commands::<FUT>(commands, &st.held, &book.held, row.cols, row.weights);
+            if kind.incremental() {
+                for (&col, &value) in row.cols.iter().zip(row.weights) {
+                    let i = col as usize;
+                    let current = st.shares[i];
+                    let future = is_future::<FUT>(m, i);
+                    let target = if kind == TargetKind::DeltaShares {
+                        current + value
+                    } else {
+                        let mark = valuation_mark::<FUT>(day, i, m, st, book, past_day, past_val);
+                        if !mark.is_finite() || mark <= 0.0 {
+                            continue;
+                        }
+                        if future {
+                            current
+                                + (value / (mark * m.futures.as_ref().unwrap().multiplier[i]))
+                                    .trunc()
+                        } else {
+                            let (min, step) = lot_terms::<FUT, C>(m, s, false, i, day);
+                            let qty = value.abs() / mark;
+                            if value == 0.0 {
+                                current
+                            } else if value > 0.0 {
+                                if current < 0.0 && qty >= -current {
+                                    lot(qty + current, min, step)
+                                } else if current < 0.0 {
+                                    current + round_close(qty, -current, min, step)
+                                } else {
+                                    current + lot(qty, min, step)
+                                }
+                            } else if current > 0.0 && qty >= current {
+                                -lot(qty - current, min, step)
+                            } else if current > 0.0 {
+                                current - round_close(qty, current, min, step)
+                            } else {
+                                current - lot(qty, min, step)
+                            }
+                        }
+                    };
+                    let target = if future || s.flags[2] {
+                        target
+                    } else {
+                        target.max(0.0)
+                    };
+                    commands.push((i, target));
+                }
+            } else {
+                merge_commands::<FUT>(commands, &st.held, &book.held, row.cols, row.weights);
+            }
         } else if s.flags[0] {
             std::mem::swap(commands, pending);
             pending.clear();
@@ -1382,7 +1532,7 @@ impl Core {
                     } else {
                         st.last[i]
                     };
-                    let desired = if shares {
+                    let desired = if kind != TargetKind::Weights {
                         w
                     } else if mark > 0.0 {
                         let raw = w * value.max(0.0) * (1.0 - s.scalars[8]);
@@ -1435,29 +1585,12 @@ impl Core {
                 continue;
             }
             let p = m.price[base + i];
-            let mark = if p.is_finite() {
-                p
-            } else if future {
-                // Held: the last settlement basis. Unheld: the previous row's
-                // published settlement, as unheld spot uses the previous close.
-                if st.shares[i] != 0.0 {
-                    book.basis[i]
-                } else if day > 0 {
-                    m.futures.as_ref().unwrap().settlement[base - m.n + i]
-                } else {
-                    0.0
-                }
-            } else {
-                if st.shares[i] == 0.0 {
-                    st.last[i] = past_close_cached(past_day, past_val, m, day, i);
-                }
-                st.last[i]
-            };
+            let mark = valuation_mark::<FUT>(day, i, m, st, book, past_day, past_val);
             let (minimum, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
             let mut rounded_to_zero = false;
             let mut target = if forced {
                 w
-            } else if shares {
+            } else if kind != TargetKind::Weights {
                 out.counts[9] += 1;
                 w
             } else if mark > 0.0 {
@@ -1489,7 +1622,7 @@ impl Core {
                 st.shares[i] * mark
             };
             if !forced
-                && !shares
+                && kind == TargetKind::Weights
                 && w != 0.0
                 && st.shares[i] != 0.0
                 && value > 0.0
@@ -1820,7 +1953,10 @@ impl Core {
                 };
                 for &(i, desired, x0) in orders.iter() {
                     let (min, step) = lot_terms::<FUT, C>(m, s, shares, i, day);
-                    let (mut q, mut qx) = if scale < 1.0 {
+                    // A single cash budget can use the full affordability search.
+                    // Proportional prescaling could underspend with nonlinear impact.
+                    let single_budget = kind == TargetKind::DeltaCash && orders.len() == 1;
+                    let (mut q, mut qx) = if scale < 1.0 && !single_budget {
                         let q = lot(desired * scale, min, step);
                         let qx = (q > 0.0).then(|| quote(q, i, day, m, s));
                         (q, qx)
@@ -1996,7 +2132,14 @@ impl Core {
             }
         }
         for (k, v) in [
-            (0, equity / s.scalars[5]),
+            (
+                0,
+                if s.scalars[5] == 0.0 {
+                    *unit
+                } else {
+                    equity / s.scalars[5]
+                },
+            ),
             (1, st.cash),
             (14, interest),
             (15, ret),
@@ -2234,7 +2377,7 @@ fn run_loop_scratch<const CLASSIC: bool, const FUT: bool, const T: bool, const C
         sc.core.trade::<CLASSIC, FUT, T, C>(
             day,
             row,
-            targets.shares,
+            targets.kind,
             m,
             s,
             &mut st,
@@ -3061,21 +3204,21 @@ impl Stepper {
         &mut self,
         v: Vectors<'_>,
         row: Option<Row<'_>>,
-        shares: bool,
+        kind: TargetKind,
         m: &Market<'_>,
         s: &Settings<'_>,
     ) {
         if m.futures.as_ref().is_some_and(|f| f.crypto.is_some()) {
-            self.step_selected::<true>(v, row, shares, m, s);
+            self.step_selected::<true>(v, row, kind, m, s);
         } else {
-            self.step_selected::<false>(v, row, shares, m, s);
+            self.step_selected::<false>(v, row, kind, m, s);
         }
     }
     fn step_selected<const C: bool>(
         &mut self,
         v: Vectors<'_>,
         row: Option<Row<'_>>,
-        shares: bool,
+        kind: TargetKind,
         m: &Market<'_>,
         s: &Settings<'_>,
     ) {
@@ -3083,16 +3226,16 @@ impl Stepper {
         assert!(day < m.t, "simulation already finished");
         match (s.flags[6], m.futures.is_some()) {
             (true, false) => self.with(v, |c, st, b, k| {
-                step_day::<true, false, C>(c, day, row, shares, m, s, st, b, k)
+                step_day::<true, false, C>(c, day, row, kind, m, s, st, b, k)
             }),
             (false, false) => self.with(v, |c, st, b, k| {
-                step_day::<false, false, C>(c, day, row, shares, m, s, st, b, k)
+                step_day::<false, false, C>(c, day, row, kind, m, s, st, b, k)
             }),
             (true, true) => self.with(v, |c, st, b, k| {
-                step_day::<true, true, C>(c, day, row, shares, m, s, st, b, k)
+                step_day::<true, true, C>(c, day, row, kind, m, s, st, b, k)
             }),
             (false, true) => self.with(v, |c, st, b, k| {
-                step_day::<false, true, C>(c, day, row, shares, m, s, st, b, k)
+                step_day::<false, true, C>(c, day, row, kind, m, s, st, b, k)
             }),
         }
         self.day += 1;
@@ -3397,14 +3540,14 @@ fn step_day<const CLASSIC: bool, const FUT: bool, const C: bool>(
     c: &mut Core,
     day: usize,
     row: Option<Row<'_>>,
-    shares: bool,
+    kind: TargetKind,
     m: &Market<'_>,
     s: &Settings<'_>,
     st: &mut State<'_>,
     book: &mut futures::Book<'_>,
     trk: &mut Track<'_>,
 ) {
-    c.trade::<CLASSIC, FUT, true, C>(day, row, shares, m, s, st, book, trk);
+    c.trade::<CLASSIC, FUT, true, C>(day, row, kind, m, s, st, book, trk);
     if day + 1 < m.t {
         c.open::<CLASSIC, FUT, true>(day + 1, m, s, st, book, trk);
     }

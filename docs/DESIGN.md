@@ -704,6 +704,25 @@ NumPy ufunc 批量计算，保留所用数学库的逐位结果，其余逐日�
 - **确认期**：最终名单（不超过 5 个）的文件哈希必须与设定一致；整份名单只跑一次：Holm 校正（名额固定），加上事先写死的组合策略。组合策略为各因子按挖掘期参数标准化后等权打分，仓位截到 [−1, 1]，杠杆 1，`panelbt` 加密货币永续、费率按档案。组合与永续持有和 `bench/crypto_examples.py` 的第一批趋势策略比较。第二次运行拒绝。
 - 这些限制只能通过修改私有设定来绕过，而设定的哈希每一行都留在台账里，改动有据可查。
 
+### 4.20 资金流与增量下单原语（2026-12-07）
+
+面向定期定投（DCA）、回撤阶梯加仓、跨币种工资入金和分红自动再投等非满仓/变本金策略，在 `panelbt` 内核与指标层补齐四项正交原语（默认行为全部与旧版逐位一致，不给现有现货/期货热路径引入额外开销）：
+
+1. **零初始本金（`Config.initial_cash >= 0.0`）**：允许 `initial_cash = 0.0` 启动（由外部 `cash_flow` 首次入金建仓）。当 `initial_cash > 0.0` 时 `nav = equity / initial_cash` 逐位不变；当 `initial_cash == 0.0` 时 `nav = unit_nav`（避免除零，从 1.0 起步），实际货币市值始终看 `equity`。零本金空仓不触发破产。
+2. **增量下单目标（`Targets.kind` 新增 `"delta_cash"`、`"delta_shares"`）**：
+   - 未列出的已持仓列**保持不动**（与 `"weights"` / `"shares"` 把未列列清零不同）；空目标行是无操作。
+   - 负值表示减仓/卖出，因此在只做多现金账户里合法；现金账户下若卖出量超过持仓，目标截断到 0（不意外开空）。
+   - `"delta_cash"` 按当日估值价 `mark` 换算增量股数：买单对增量按申报单位取整（现金不足时由既有现金缩放与二分精确扣完费用买满），卖单按平仓口径取整；`"delta_shares"` 直接加减股数、跳过手数取整（与 `"shares"` 对称），但仍受可买卖掩码、成交量占比和资金/保证金约束。忽略 `trade_band`。
+   - 受限重试（`carry_blocked`）：增量行中受价格/掩码/成交量挡住的列，按当次计算出的目标股数顺延，后续普通行只重试这些列，不碰其他持仓；新目标行覆盖旧顺延。
+   - 支持声明式退出规则（`stop_loss` / `take_profit` / `trailing_stop` / `max_hold`）；暂拒绝与 `limits` 混用，暂拒绝 `crypto_spot` 与交易所强平路径。
+3. **现金分红自动再投（`Config.reinvest_dividends: bool = False`）**：默认关闭。打开时，除息日对多头现货仓位计提税后净分红并先执行同日送转；若当日未退市、执行价有限且为正且 `can_buy` 为真，则免佣按执行价将净分红折算成碎股直接并入持仓（同步加权更新追踪成本 `cost`），不入现金、`contribution` 不重复记账，资金守恒精确成立；无法买入或退市日自动退回入现金。空头付息永远扣现金。
+4. **现金流绩效与跨币种账本（`panelbt.metrics` / `panelbt.markets`）**：
+   - `metrics.xirr(cash_flows, dates, *, day_count=365.25)`：纯 NumPy 实现（带括号保底的 Newton + Brent/二分），不依赖 SciPy。
+   - `metrics.cashflow_summary(result, dates=None, ...)` 与 `metrics.cumulative_invested(result)`：统一输出资金加权指标（累计投入、净投入、期末权益、净收益、收益倍数、XIRR、实盘权益最大回撤、账面最大浮亏与浮亏率）及时间加权指标（`twr`）。
+   - `markets.convert_home_flows(home_flows, fx, *, fx_spread=0.0)` 与 `markets.home_currency_ledger(result, fx, ...)`：处理「本币分批换汇（含点差）→ 外币交易 → 本币估值」全流程账本与本币 XIRR。
+
+完整英文执行规格见 `packages/panelbt/SPEC.md`；Rust 内核、纯 Python 参考实现、随机对拍、性质测试与变异检查同步齐备。
+
 ## 5. panelops：因子算子
 
 
@@ -1122,6 +1141,20 @@ REFERENCES = {"my_range": my_range}
 **全局安装**：`make install-cli` 在 `~/.local/bin/ashare` 写一个小脚本，用仓库 venv 的 Python 执行 `ashare.cli`，数据根固定到仓库的 `data/`（不随当前目录变），任何目录都能用；脚本里不写密钥。`make uninstall-cli` 删除。
 
 **验证**：每条命令在合成数据目录上的契约测试（`--json` 结构快照、退出码、错误不含堆栈和本机路径）；`help --json` 覆盖全部命令（测试守住新增命令必须登记）；真实数据上跑一遍 `alpha run` 与网页结果逐项一致；变异检查。
+
+### 6.14 美股 ETF/指数数据源、资金流回测与通用回测可视化（2026-12-07）
+
+将美股 ETF 数据与资金流策略能力纳入 `ashare` 数据层、回测层与通用报告层（不针对单一策略做专用 Web 看板）：
+
+1. **美股 ETF/指数/汇率本地缓存（`ashare.data.us_etf`）**：
+   - 走 Yahoo Finance v8 chart API（`httpx`）拉取日线 OHLCV、真实拆并股与现金分红，按 `adjclose` 核对分红口径并落盘到 `data/us_etf/`（Parquet + JSON 元数据，离线优先，不入库）。
+   - **还原未复权历史价格与拆股前每股分红**：利用拆股乘数序列将复权 OHLC 与分红还原为真实历史成交价与 `split` 面板，使 `panelbt` 在真实除权日执行拆股、按真实历史股数计算整股与 IBKR 按股佣金（`$0.005/股`）。
+   - `build_us_market(...)` 一步产出对齐好的 `panelbt.Market`、参照指数收盘价与前值填充的汇率序列（如 `CNY=X`）。
+2. **现金流策略构造器（`ashare.backtest.cashflow`）**：
+   - `drawdown_ladder_plan`（按参照指数相对历史高点的回撤档位阶梯加仓，仅创新高后重置、反弹不加仓，支持次日开盘严格因果或当日收盘执行）、`periodic_dca_plan`（等额按月/周定投）、`salary_reserve_check`（工资储备压力检查）与 `run_cashflow_strategy`（直接调用 `panelbt.run` + `US` 档案 + 本币账本）。
+3. **通用回测报告与一键出图（`ashare.report`）**：
+   - 解除 `build_tearsheet` 对 `cash_flow != 0` 和 `initial_cash == 0` 的报错限制：存在资金进出时，时间加权指标改用 `result.unit_nav`，同时写入 `cashflow` 区块（投入本金、期末权益、净收益、收益倍数、XIRR、实盘权益最大回撤、账面最大浮亏、逐日权益与累计本金序列，以及可选的本币换算、参照序列、事件标注与同口径对照曲线）。无资金流的现有 A 股报告逐位不变；`tearsheet.html` 仅在出现 `D.cashflow` 时追加展示资金流摘要与权益/本金图，不改动现有 A 股报告版式。
+   - 为任意 `Tearsheet` 增加一行出图 `ts.save_png(path)`（`ashare.report.plot`）：有资金流时自动画「市值 vs 累计本金 + 对照曲线 + 参照指数回撤/加仓落点 + 持仓水下回撤」三联图；无资金流时画「策略净值 vs 基准 + 水下回撤」双联图。每次回测完直接出图与离线 HTML 报告，不再手写绘图脚本。
 
 ## 7. 实施步骤
 

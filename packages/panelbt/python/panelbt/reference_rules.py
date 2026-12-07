@@ -106,25 +106,23 @@ class RulesEngine(Engine):
 
     # ---------------------------------------------------- corporate actions
     def corporate_actions(self, day):
-        market = self.market
-        held = [self.quantities[i] != 0 for i in range(self.n)]
         super().corporate_actions(day)
-        for i in range(self.n):
-            if not held[i]:
-                continue
-            if self.quantities[i] == 0:  # delisted
+        for i in self.spot:
+            if self.dead[i]:
                 self.cost[i], self.entry[i], self.peak[i] = 0.0, -1, 0.0
                 self.due[i] = None
-                continue
-            div = float(market.cash_div[day, i]) if market.cash_div is not None else 0.0
-            if self.rules.dividend_adjusts_cost and div != 0:
-                self.branches["dividend_adjusted"] += 1
-                self.cost[i] = max(self.cost[i] - div, 0.0)
-                self.peak[i] = max(self.peak[i] - div, 0.0)
-            factor = float(market.split[day, i]) if market.split is not None else 1.0
-            if factor != 1:
-                self.cost[i] /= factor
-                self.peak[i] /= factor
+
+    def adjust_tracking(self, i, dividend, split):
+        if self.rules.dividend_adjusts_cost and dividend != 0:
+            self.branches["dividend_adjusted"] += 1
+            self.cost[i] = max(self.cost[i] - dividend, 0.0)
+            self.peak[i] = max(self.peak[i] - dividend, 0.0)
+        self.cost[i] /= split
+        self.peak[i] /= split
+
+    def adjust_tracking_drip(self, i, before, reinvested):
+        if reinvested > 0:
+            self.cost[i] = (before * self.cost[i] + reinvested) / self.quantities[i]
 
     # ------------------------------------------------------------ re-entry
     def blocks(self, i, day):
@@ -186,7 +184,7 @@ class RulesEngine(Engine):
         w = d.commands[i]
         p = float(market.exec_price[day, i])
         mark = p if math.isfinite(p) else self.marks[i]
-        if forced or self.targets.kind == "shares":
+        if forced or self.targets.kind != "weights":
             target = w
             coverage["shares_target"] += int(not forced)
         else:

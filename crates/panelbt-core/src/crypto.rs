@@ -1023,7 +1023,14 @@ pub(super) fn trade(
     core.unit *= 1.0 + ret;
     core.call = false;
     for (k, v) in [
-        (0, st.cash / s.scalars[5]),
+        (
+            0,
+            if s.scalars[5] == 0.0 {
+                core.unit
+            } else {
+                st.cash / s.scalars[5]
+            },
+        ),
         (1, st.cash),
         (14, interest),
         (15, ret),

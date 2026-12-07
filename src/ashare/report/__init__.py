@@ -27,6 +27,7 @@ from pathlib import Path
 from .build import Benchmark, ReportError, build_tearsheet
 from .compare import Comparison, compare
 from .context import context_from_data, index_benchmark, industry_switch_date
+from .plot import plot_tearsheet
 from .render import render_html, to_html
 from .sections import SECTIONS
 from .shape import check_shape
@@ -43,6 +44,7 @@ __all__ = [
     "context_from_data",
     "index_benchmark",
     "industry_switch_date",
+    "plot_tearsheet",
     "render_html",
     "tearsheet",
     "to_html",
@@ -68,6 +70,14 @@ class Tearsheet:
 
     def save(self, path) -> Path:
         return render_html(self.data, path)
+
+    def save_png(
+        self, path, *, dpi: int = 240, figsize=None, return_pct: bool = False
+    ) -> Path:
+        """导出高清 PNG 图表（自动识别现金流多联图或标准净值/收益率双联图）。"""
+        return plot_tearsheet(
+            self.data, path, dpi=dpi, figsize=figsize, return_pct=return_pct
+        )
 
     def text(
         self,

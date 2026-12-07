@@ -1180,3 +1180,98 @@ funding provenance, missing settlement-price fallbacks, lifecycle quality,
 rule-version knowledge times and the daily signal shift. No binance market
 preset, listing inference, daily-target scheduler, spot delisting exit or
 cross-wallet transfer is added by this kernel extension.
+
+### Cash-flow & incremental order primitives
+
+Four orthogonal extensions support DCA, drawdown-ladder accumulation, dividend
+reinvestment, and multi-cashflow home-currency analysis while leaving all
+existing runs bitwise identical when unused.
+
+1. **Zero initial cash (`Config.initial_cash >= 0.0`).**
+   - `initial_cash == 0.0` is valid (`< 0` still raises `ValueError`).
+   - When `initial_cash > 0.0`, `nav[t] = equity[t] / initial_cash` is unchanged.
+   - When `initial_cash == 0.0`, `nav[t] = unit_nav[t]` (starting at `1.0`,
+     avoiding division by zero); `equity[t]` always records the exact account
+     value in security currency. Flow-adjusted `returns[t]` uses the existing
+     `denom = previous + flow` rule, evaluating to `0.0` before the first
+     funding event. A flat zero-equity account is never marked bankrupt.
+
+2. **Incremental target kinds (`Targets.kind` in `{"weights", "shares", "delta_cash", "delta_shares"}`).**
+   - In `"delta_cash"` and `"delta_shares"`, **omitted held columns are left
+     untouched** (never closed to zero). An empty scheduled row is a no-op.
+   - Signed deltas represent buys (`> 0`) and sells (`< 0`). Negative entries
+     are therefore permitted in long-only cash accounts; if a sell delta exceeds
+     the held long position when `allow_short=False` (for non-futures columns),
+     the target is clamped to `0.0` (full close without opening a short).
+   - For `"delta_shares"`, the target for each listed column `i` is
+     `current + value` (clamped `>= 0` for cash-only spot), bypassing opening
+     lot rounding like `"shares"` while obeying eligibility, participation,
+     cash, and margin constraints.
+   - For `"delta_cash"`, `value` is a signed currency amount converted using the
+     valuation mark `mark` (`exec_price` if finite, else prior mark; no-op when
+     `mark <= 0`). For spot buys (`value > 0`), `dq = lot(value / mark, min, step)`
+     and `target = current + dq`; when available cash equals or is below the
+     gross cost including fees, the existing cash/margin affordability scaler
+     reduces the fill to the exact affordable quantity. For spot sells
+     (`value < 0`), reducing a long by `|value| / mark >= current` yields a full
+     close (`target = 0.0` in cash accounts), else reduces by
+     `round_close(|value| / mark, current, min, step)`. Futures columns convert
+     by `trunc(value / (mark * multiplier))`.
+   - `trade_band` is ignored for delta kinds. When `carry_blocked=True`, blocked
+     listed columns carry their resolved absolute share target and are retried
+     on non-scheduled rows without affecting other holdings; a subsequent
+     scheduled row replaces pending orders as usual.
+   - `Targets.from_dense(..., kind="delta_cash" | "delta_shares")` treats
+     all-NaN rows as unscheduled and omits NaN or `0.0` cells inside scheduled
+     rows.
+   - Declarative exit rules (`stop_loss`, `take_profit`, `trailing_stop`,
+     `max_hold`) operate normally with delta targets. `limits` with delta kinds,
+     `crypto_spot=True` with delta kinds, and exchange-liquidation futures with
+     delta kinds are explicitly rejected with `ValueError`.
+
+3. **Dividend reinvestment (`Config.reinvest_dividends: bool = False`).**
+   - Default `False` preserves legacy behavior bit for bit.
+   - When `True`, during `open(day)` for each long spot holding
+     (`shares[i] > 0`) with `cash_div[day, i] > 0`:
+     - Gross dividend `d = shares[i] * cash_div`, withholding tax
+       `tax = d * dividend_tax_rate[day]`, and `net = d - tax` are computed on
+       pre-split shares, and `dividend_gross` / `dividend_tax` daily arrays and
+       prior-mark / rule-cost adjustments match the non-DRIP path.
+     - Any same-day `split[day, i]` is applied first (`shares *= split`,
+       `last /= split`, tracking `cost /= split`, `peak /= split`).
+     - At the start of the trade phase on `day` (so `Simulator.state` before
+       `step(day)` never peeks at `day`'s execution price or buy mask), if the
+       column is not delisting on `day`, `exec_price[day, i]` is finite and
+       positive, and `can_buy[day, i]` is true, up to `net` (bounded by
+       available nonnegative cash) is swept out of cash and reinvested
+       commission-free into `added = spend / exec_price[day, i]` fractional
+       shares (updating weighted tracking `cost` when active and reversing
+       `contribution[i] -= spend`, preserving exact conservation:
+       `sum(contribution) + sum(cash_interest) - sum(financing_interest) ==
+       final_equity - initial_cash - net_inflows`).
+     - Otherwise (delisting day, invalid/NaN execution price, or `!can_buy`),
+       `net` is credited to `cash` and `contribution[i]` as usual.
+     - Short positions always pay gross dividends from cash.
+   - Simulator snapshots include `reinvest_dividends` and target kind in their
+     configuration fingerprint and state validation.
+
+4. **Cash-flow analytics & multi-flow home-currency ledger (`panelbt.metrics`, `panelbt.markets`).**
+   - `metrics.xirr(cash_flows, dates, *, day_count=365.25)` computes exact
+     money-weighted annualized IRR using NumPy only (bracketed Newton-Raphson
+     with Brent/bisection fallback); returns `nan` when cash flows lack a sign
+     change or span zero days.
+   - `metrics.cumulative_invested(result, *, initial_cash=None)` returns
+     `initial_cash + cumsum(result.cash_flow)`.
+   - `metrics.cashflow_summary(result, dates=None, *, initial_cash=None, ...)`
+     returns money-weighted totals (`total_invested`, `net_invested`,
+     `final_equity`, `net_profit`, `total_return`, `return_multiple`, `xirr`,
+     `equity_max_drawdown`, `worst_paper_loss`, `worst_paper_loss_pct`, cost
+     and dividend totals) alongside the time-weighted `twr` summary.
+   - `markets.convert_home_flows(home_flows, fx, *, fx_spread=0.0)` converts
+     signed home-currency flows into security-currency flows with deposit/
+     withdrawal FX spread (`flow / (fx * (1 + fx_spread))` for deposits,
+     `flow / (fx * (1 - fx_spread))` for withdrawals).
+   - `markets.home_currency_ledger(result, fx, *, dates=None, home_flows=None,
+     initial_cash=None, initial_fx=None, fx_spread=0.0, day_count=365.25)`
+     computes home-currency daily equity, cash, cumulative invested capital,
+     equity drawdown, and money-weighted summary including home-currency XIRR.

@@ -243,15 +243,24 @@ liquidation. It is a simplified equity-based account, **not a regulatory broker
 ledger**. `markets.ashare_margin` requires caller-calibrated coefficients because
 exchange collateral/debt formulas are not identical to this model.
 
-`Config` also accepts `trade_band`, `dividend_tax_rate`, `cash_flow`, and
-`cash_rate` (rates are per period). `Costs` accepts directional daily taxes and
-fees, per-share commission, a commission floor/cap, panel slippage, and optional
-volume impact. All panels must be aligned and immutable while in use.
+`Config` also accepts `trade_band`, `dividend_tax_rate`, `cash_flow`,
+`cash_rate` (rates are per period), `initial_cash >= 0` (zero initial capital
+with external funding sets `nav = unit_nav`), and `reinvest_dividends=True`
+(commission-free fractional DRIP on long spot positions). `Targets` additionally
+supports incremental order modes `kind="delta_cash"` and `kind="delta_shares"`,
+which add or reduce listed columns without closing omitted holdings. `Costs`
+accepts directional daily taxes and fees, per-share commission, a commission
+floor/cap, panel slippage, and optional volume impact. All panels must be
+aligned and immutable while in use.
 
-`result.nav` remains equity / initial capital. Use `result.returns` and
-`result.unit_nav` for flow-adjusted performance. `result.contribution` attributes
-security P&L including trading and borrow fees; cash interest and financing
-interest remain separate. `panelbt.metrics.summarize(result)` provides analytics.
+`result.nav` remains equity / initial capital (or `unit_nav` when
+`initial_cash == 0`). Use `result.returns` and `result.unit_nav` for
+time-weighted flow-adjusted performance, and `panelbt.metrics.xirr`,
+`cumulative_invested`, `cashflow_summary`, plus `markets.convert_home_flows` /
+`markets.home_currency_ledger` for money-weighted and cross-currency analysis.
+`result.contribution` attributes security P&L including trading and borrow fees;
+cash interest and financing interest remain separate.
+`panelbt.metrics.summarize(result)` provides analytics.
 `result.to_npz(path)` and `Result.from_npz(path)` use a versioned pickle-free
 archive. `result.to_frame(index=dates)` imports optional pandas lazily.
 

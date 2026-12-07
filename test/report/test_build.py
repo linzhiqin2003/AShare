@@ -259,14 +259,16 @@ def test_rejects_futures(case):
         )
 
 
-def test_rejects_cash_flows(case):
+def test_supports_cash_flows(case):
     cf = np.zeros(len(case["dates"]))
     cf[5] = 1000.0
     res = dataclasses.replace(case["result"], cash_flow=cf)
-    with pytest.raises(ReportError, match="资金进出"):
-        build_tearsheet(
-            res, case["market"], case["targets"], case["dates"], case["symbols"]
-        )
+    ts = build_tearsheet(
+        res, case["market"], case["targets"], case["dates"], case["symbols"]
+    )
+    assert ts["cashflow"] is not None
+    assert ts["cashflow"]["summary"]["total_deposits"] == 1000.0
+    assert len(ts["cashflow"]["daily"]["equity"]) == len(case["dates"])
 
 
 def test_rejects_batch_and_misaligned(case):

@@ -389,9 +389,21 @@ class Market:
         return self.exec_price.shape  # type: ignore[union-attr]
 
 
+_TARGET_KINDS = {"weights": 0, "shares": 1, "delta_cash": 2, "delta_shares": 3}
+
+
+def _target_kind(kind, limits=None):
+    if kind not in _TARGET_KINDS:
+        raise ValueError("kind: expected weights, shares, delta_cash or delta_shares")
+    code = _TARGET_KINDS[kind]
+    if code >= 2 and limits is not None:
+        raise ValueError("limits are incompatible with delta targets")
+    return code
+
+
 @dataclass(frozen=True)
 class Targets:
-    """Sparse rebalance plan; an empty scheduled row closes all positions."""
+    """Sparse plan. Omitted columns keep their holdings for incremental orders."""
 
     days: ArrayLike
     indptr: ArrayLike
@@ -414,8 +426,7 @@ class Targets:
             if dtype == np.int64 and np.asarray(value).size == 0:
                 value = np.asarray(value, dtype=np.int64)
             object.__setattr__(self, name, array(value, name, dtype, 1))
-        if self.kind not in ("weights", "shares"):
-            raise ValueError("kind: expected weights or shares")
+        kind_code = _target_kind(self.kind, self.limits)
         if not isinstance(self.validate, bool):
             raise ValueError("validate: expected bool")
         if self.limits is not None:
@@ -428,7 +439,9 @@ class Targets:
         d, p, c, w = self.days, self.indptr, self.cols, self.weights
         # Pointer and index structure is always checked; day order, finite
         # weights and duplicate columns only with `validate`.
-        ordered, negative, row_max = _core.check_plan(d, p, c, w, self.validate)
+        ordered, negative, row_max = _core.check_plan(
+            d, p, c, w, self.validate, kind_code
+        )
         if not ordered:
             rows = np.repeat(np.arange(len(d)), np.diff(p))
             order = np.lexsort((c, rows))
@@ -441,7 +454,7 @@ class Targets:
                     self, "limits", array(self.limits[order], "limits", np.float64, 1)
                 )
             ordered, negative, row_max = _core.check_plan(
-                d, p, self.cols, self.weights, False
+                d, p, self.cols, self.weights, False, kind_code
             )
             if not ordered and self.validate:
                 raise ValueError(
@@ -484,12 +497,11 @@ class Targets:
             lim = array(limits, "limits", np.float64, 2)
             if lim.shape != w.shape:
                 raise ValueError("limits: expected the shape of weights")
-        if kind not in ("weights", "shares"):
-            raise ValueError("kind: expected weights or shares")
+        kind_code = _target_kind(kind, limits)
         if not isinstance(validate, bool):
             raise ValueError("validate: expected bool")
         days, indptr, cols, values, lim_out, has_neg, max_sum = _core.from_dense(
-            w, np.empty((0, 0)) if lim is None else lim, validate
+            w, np.empty((0, 0)) if lim is None else lim, validate, kind_code
         )
         for a in (days, indptr, cols, values):
             a.flags.writeable = False
@@ -600,6 +612,7 @@ class Config:
     cash_rate: ArrayLike = 0.0
     margin: MarginModel = field(default_factory=MarginModel)
     rules: Rules | None = None
+    reinvest_dividends: bool = False
 
 
 class TradeReason(IntEnum):
@@ -819,6 +832,7 @@ class Result:
     coverage: dict = field(default_factory=dict)
     # True when the market and every plan of this run passed content checks.
     inputs_validated: bool = True
+    initial_cash: float | None = None
 
     def to_npz(self, path) -> None:
         """Save arrays and JSON metadata without pickle or executable payloads."""

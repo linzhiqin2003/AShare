@@ -176,9 +176,9 @@ result = bt.run(us.market(prices, prices), targets, us.costs(dates), config)
 A 股监管担保物/负债公式与模型不同，`markets.ashare_margin` 要求调用方显式校准所有比率。
 
 `Costs` 支持比例和按股佣金、佣金下限与上限、方向分开的逐日税和其他费用、面板滑点及成交量冲击。
-`Config` 另有调仓带、分红税、资金进出和每期闲置现金利息。行情与目标必须对齐；使用期间不能通过别名修改借用的数组。
+`Config` 另有调仓带、分红税、资金进出、每期闲置现金利息、零初始本金（`initial_cash >= 0`，为 0 时 `nav = unit_nav`）及分红自动再投（`reinvest_dividends=True`，多头现货免佣碎股再投）。`Targets` 支持增量下单模式 `kind="delta_cash"` 与 `"delta_shares"`，只交易列出列、保持未列持仓不动。行情与目标必须对齐；使用期间不能通过别名修改借用的数组。
 
-`nav` 是权益除初始资金；资金进出后的绩效使用 `returns` 和 `unit_nav`。
+`nav` 是权益除初始资金（零初始本金时为 `unit_nav`）；资金进出后的时间加权绩效用 `returns` 和 `unit_nav`，资金加权与跨币种分析用 `panelbt.metrics.xirr`、`cumulative_invested`、`cashflow_summary` 及 `markets.convert_home_flows` / `home_currency_ledger`。
 `contribution` 计证券价格盈亏、税后分红、成交费用及融券费；现金利息和融资利息另列。
 `panelbt.metrics.summarize(result)` 用 NumPy 计算绩效，年交易期数可以指定。
 

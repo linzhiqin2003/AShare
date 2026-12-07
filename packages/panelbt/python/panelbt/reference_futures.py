@@ -95,9 +95,11 @@ class MixedEngine(Engine):
         fut = np.asarray(self.market.futures.is_future, dtype=bool)
         cols, w = self.targets.cols, self.targets.weights
         spot = ~fut[cols]
-        if not self.margin.allow_short and np.any(w[spot] < 0):
+        if not self.incremental and not self.margin.allow_short and np.any(w[spot] < 0):
             raise ValueError("negative spot targets require allow_short")
-        if self.targets.kind == "shares" and np.any(w[~spot] != np.trunc(w[~spot])):
+        if self.targets.kind in ("shares", "delta_shares") and np.any(
+            w[~spot] != np.trunc(w[~spot])
+        ):
             raise ValueError("futures shares: target contracts must be integers")
 
     # ------------------------------------------- per-instrument fill rules
@@ -314,7 +316,7 @@ class MixedEngine(Engine):
     def liquidation_target(self, i, w, value, day, current):
         if not self.is_future[i]:
             return super().liquidation_target(i, w, value, day, current)
-        if self.targets.kind == "shares":
+        if self.targets.kind != "weights":
             return w
         mark = self.execution_mark(i, day)
         # Unrounded contracts, exactly as spot uses unrounded shares.
@@ -356,7 +358,7 @@ class MixedEngine(Engine):
         mark = self.execution_mark(i, day)
         current = self.quantities[i]
         x = 0.0
-        if forced or self.targets.kind == "shares":
+        if forced or self.targets.kind != "weights":
             target = w
             coverage["shares_target"] += int(not forced)
         else:

@@ -23,6 +23,7 @@ from .models import (
     Result,
     _LegacyWalletResult,
     _MissingWallet,
+    _target_kind,
 )
 
 DayRecord = namedtuple("DayRecord", ("day", *METRICS))
@@ -223,8 +224,7 @@ class Simulator:
         kind: str = "weights",
         fingerprint: str = "sample",
     ) -> None:
-        if kind not in ("weights", "shares"):
-            raise ValueError("kind: expected weights or shares")
+        kind_code = _target_kind(kind)
         if fingerprint not in ("sample", "full"):
             raise ValueError("fingerprint: expected sample or full")
         config = config or Config()
@@ -247,7 +247,7 @@ class Simulator:
             first,
             actions,
             futures,
-            kind == "shares",
+            kind_code,
             (margin.allow_short, not margin.allow_financing and not margin.allow_short),
             market.validated,
             rules,
@@ -416,6 +416,7 @@ class Simulator:
             self._core.result(),
             self._market.validated,
             bool(self._market.futures and self._market.futures.has_crypto),
+            self._config.initial_cash,
         )
 
         if self._legacy_wallet:

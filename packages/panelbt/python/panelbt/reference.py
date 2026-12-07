@@ -30,7 +30,10 @@ from .models import (
 
 def run(market, targets, costs=None, config=None):
     if (config is not None and config.rules is not None) or targets.limits is not None:
-        from .reference_rules import run as run_rules
+        if market.futures is not None:
+            from .reference_rules_futures import run as run_rules
+        else:
+            from .reference_rules import run as run_rules
 
         return run_rules(market, targets, costs, config)
     if market.futures is not None:
@@ -67,6 +70,17 @@ class Engine:
             costs,
             config,
         )
+        if not math.isfinite(config.initial_cash) or config.initial_cash < 0:
+            raise ValueError("initial_cash: expected a nonnegative finite amount")
+        self.incremental = targets.kind in ("delta_cash", "delta_shares")
+        if self.incremental and market.crypto_spot:
+            raise ValueError("delta targets are incompatible with crypto_spot")
+        if (
+            self.incremental
+            and market.futures is not None
+            and market.futures.liquidation is not None
+        ):
+            raise ValueError("delta targets are incompatible with exchange liquidation")
         self.margin = margin = config.margin
         self.t, self.n = t, n = market.shape
         targets.validate_shape(t, n)
@@ -138,12 +152,20 @@ class Engine:
 
     # ----------------------------------------------------------- input checks
     def validate_signs(self):
-        if not self.margin.allow_short and np.any(self.targets.weights < 0):
+        if (
+            not self.incremental
+            and not self.margin.allow_short
+            and np.any(self.targets.weights < 0)
+        ):
             raise ValueError("negative targets require allow_short")
 
     # ------------------------------------------------------------ fill rules
     def step(self, i):
-        return 0.0 if self.targets.kind == "shares" else float(self.v[7][i])
+        return (
+            0.0
+            if self.targets.kind in ("shares", "delta_shares")
+            else float(self.v[7][i])
+        )
 
     def opening(self, q, i):
         v = self.v
@@ -358,8 +380,9 @@ class Engine:
                 )
                 gross = quantities[i] * div
                 tax = max(gross, 0) * v[8][day]
-                self.cash += gross - tax
-                self.contribution[i] += gross - tax
+                net = gross - tax
+                self.cash += net
+                self.contribution[i] += net
                 data["dividend_gross"][day] += gross
                 data["dividend_tax"][day] += tax
                 counts["dividend"] += int(div > 0)
@@ -369,6 +392,7 @@ class Engine:
                     float(market.split[day, i]) if market.split is not None else 1.0
                 )
                 quantities[i] *= factor
+                self.adjust_tracking(i, div, factor)
                 counts["split"] += int(factor != 1)
             if marks[i] > 0:
                 div_price = (
@@ -402,6 +426,72 @@ class Engine:
                     )
                     quantities[i] = 0.0
                     counts["delist"] += 1
+        if config.reinvest_dividends and market.cash_div is not None:
+            for i in self.spot:
+                before = quantities[i]
+                if before <= 0 or market.first_delist[i] <= day:
+                    continue
+                div = float(market.cash_div[day, i])
+                if div <= 0:
+                    continue
+                price = float(market.exec_price[day, i])
+                if not (math.isfinite(price) and price > 0 and market.can_buy[day, i]):
+                    continue
+                factor = (
+                    float(market.split[day, i]) if market.split is not None else 1.0
+                )
+                pre_split = before / factor if factor != 1.0 else before
+                gross = pre_split * div
+                tax = gross * v[8][day]
+                net = min(gross - tax, max(self.cash, 0.0))
+                if net > 0:
+                    self.cash -= net
+                    self.contribution[i] -= net
+                    quantities[i] = before + net / price
+                    self.adjust_tracking_drip(i, before, net)
+
+    def adjust_tracking(self, i, dividend, split):
+        """Rule engines adjust tracked cost and peak during a corporate action."""
+
+    def adjust_tracking_drip(self, i, before, reinvested):
+        """Rule engines adjust tracked cost when dividends are reinvested."""
+
+    def delta_target(self, day, i, value):
+        current = self.quantities[i]
+        futures = self.market.futures
+        future = futures is not None and futures.is_future[i]
+        if self.targets.kind == "delta_shares":
+            target = current + value
+        else:
+            mark = float(self.market.exec_price[day, i])
+            if not math.isfinite(mark):
+                if future:
+                    mark = self.execution_mark(i, day)
+                else:
+                    mark = self.marks[i] if current else self.closes[i]
+            if not math.isfinite(mark) or mark <= 0:
+                return None
+            if future:
+                target = current + math.trunc(value / (mark * futures.multiplier[i]))
+            elif value == 0:
+                target = current
+            elif value > 0:
+                quantity = value / mark
+                if current < 0 and quantity >= -current:
+                    target = self.opening(quantity + current, i)
+                elif current < 0:
+                    target = current + self.closing(quantity, -current, i)
+                else:
+                    target = current + self.opening(quantity, i)
+            else:
+                quantity = -value / mark
+                if current > 0 and quantity >= current:
+                    target = -self.opening(quantity - current, i)
+                elif current > 0:
+                    target = current - self.closing(quantity, current, i)
+                else:
+                    target = current - self.opening(quantity, i)
+        return target if future or self.margin.allow_short else max(target, 0.0)
 
     def begin(self, day):
         """Resolve the day's commands: scheduled row, carried orders or liquidation."""
@@ -412,11 +502,18 @@ class Engine:
         )
         if rebalance:
             self.pending = {}
-            commands = {i: 0.0 for i in range(self.n) if self.quantities[i] != 0}
+            commands = (
+                {}
+                if self.incremental
+                else {i: 0.0 for i in range(self.n) if self.quantities[i] != 0}
+            )
             for j in range(
                 targets.indptr[self.cursor], targets.indptr[self.cursor + 1]
             ):
-                commands[int(targets.cols[j])] = float(targets.weights[j])
+                i, value = int(targets.cols[j]), float(targets.weights[j])
+                target = self.delta_target(day, i, value) if self.incremental else value
+                if target is not None:
+                    commands[i] = target
             self.cursor += 1
         else:
             commands = dict(self.pending) if self.config.carry_blocked else {}
@@ -442,7 +539,7 @@ class Engine:
         mark = p if math.isfinite(p) else self.marks[i]
         return (
             w
-            if self.targets.kind == "shares"
+            if self.targets.kind != "weights"
             else w * max(value, 0) * (1 - self.config.cash_buffer) / mark
             if mark > 0
             else current
@@ -535,7 +632,7 @@ class Engine:
         w = d.commands[i]
         p = float(market.exec_price[day, i])
         mark = p if math.isfinite(p) else self.marks[i]
-        if forced or self.targets.kind == "shares":
+        if forced or self.targets.kind != "weights":
             target = w
             coverage["shares_target"] += int(not forced)
         else:
@@ -702,7 +799,12 @@ class Engine:
         self.counts["cash_scaled"] += int(total > cash)
         for i, desired in orders:
             cash = self.cash - reserved
-            q = opening(desired * scale, i) if scale < 1 else desired
+            single_budget = self.targets.kind == "delta_cash" and len(orders) == 1
+            q = (
+                opening(desired * scale, i)
+                if scale < 1 and not single_budget
+                else desired
+            )
             if q > 0 and -movement(q, i, day) > cash:
                 costs = self.costs
                 if (
@@ -900,7 +1002,7 @@ class Engine:
             coverage["bankruptcy"] += 1
             coverage["genuine_bankruptcy"] += int(short > 0 or own < -tolerance)
         for key, x in (
-            ("nav", equity / config.initial_cash),
+            ("nav", equity / config.initial_cash if config.initial_cash else self.unit),
             ("cash", cash),
             ("cash_interest", interest),
             ("returns", ret),
@@ -939,6 +1041,7 @@ class Engine:
         self.contribution += self.final_marks()
         return Result(
             **self.data,
+            initial_cash=self.config.initial_cash,
             positions=self.positions,
             trades=self.trades,
             delist_events=self.events,

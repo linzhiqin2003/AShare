@@ -876,7 +876,16 @@ def _obj_digest(obj):
         if is_dataclass(x):
             return [
                 type(x).__name__,
-                {f.name: enc(getattr(x, f.name)) for f in fields(x)},
+                {
+                    f.name: enc(getattr(x, f.name))
+                    for f in fields(x)
+                    # 新增可选开关处于旧默认 False 时省略，保持既有台账与冻结摘要不变。
+                    if not (
+                        type(x).__name__ == "Config"
+                        and f.name == "reinvest_dividends"
+                        and getattr(x, f.name) is False
+                    )
+                },
             ]
         if isinstance(x, np.ndarray):
             return ["array", str(x.dtype), list(x.shape), digest(x.tobytes().hex())]

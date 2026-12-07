@@ -669,7 +669,7 @@ pub fn check_context(
     indptr: &[i64],
     cols: &[i64],
     weights: &[f64],
-    shares: bool,
+    kind: super::TargetKind,
     validate: bool,
     c: &Context<'_>,
 ) -> Result<(), String> {
@@ -683,7 +683,8 @@ pub fn check_context(
         return Ok(());
     }
     let future = |x: i64| !c.future.is_empty() && c.future[x as usize];
-    if !c.allow_short
+    if !kind.incremental()
+        && !c.allow_short
         && cols
             .iter()
             .zip(weights)
@@ -691,7 +692,7 @@ pub fn check_context(
     {
         return Err("weights: negative targets require allow_short".into());
     }
-    if shares
+    if kind.share_lots()
         && cols
             .iter()
             .zip(weights)
@@ -699,7 +700,7 @@ pub fn check_context(
     {
         return Err("futures shares: target contracts must be integers".into());
     }
-    if !shares && c.cash_weights {
+    if kind == super::TargetKind::Weights && c.cash_weights {
         for w in indptr.windows(2) {
             let (a, b) = (w[0] as usize, w[1] as usize);
             let mut sum = 0.0;
