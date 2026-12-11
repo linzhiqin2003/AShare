@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
 from typing import Any
 
-from .api import Instrument, MarketConfig, QuoteArray, money
+from .api import MarketConfig, QuoteArray, native_config
 
 
 def fee_zero() -> dict[str, int]:
@@ -21,22 +20,7 @@ class ReferenceBroker:
         config: MarketConfig | None = None,
     ):
         config = config or MarketConfig()
-        c = asdict(config) | dict(
-            symbols=len(symbols), initial_cash=money(initial_cash)
-        )
-        c["instruments"] = [
-            asdict(
-                config.instruments.get(name)
-                or Instrument(
-                    tick=config.tick,
-                    t_plus_one=config.t_plus_one,
-                    costs=config.costs,
-                    lots=config.lots,
-                )
-            )
-            | {"name": name}
-            for name in symbols
-        ]
+        c = native_config(config, symbols, initial_cash)
         self.state = dict(
             version=3,
             config=c,
@@ -94,8 +78,13 @@ class ReferenceBroker:
         if not value:
             return fee_zero()
         commission = max(c["minimum"], -(-value * c["commission_ppm"] // 1_000_000))
-        tax = -(-value * c["sell_tax_ppm"] // 1_000_000) if side == "sell" else 0
-        return dict(commission=commission, tax=tax, other=0)
+        if c.get("commission_max_ppm") is not None:
+            commission = min(
+                commission, -(-value * c["commission_max_ppm"] // 1_000_000)
+            )
+        tax = -(-value * c.get(f"{side}_tax_ppm", 0) // 1_000_000)
+        other = -(-value * c.get(f"fee_rate_{side}_ppm", 0) // 1_000_000)
+        return dict(commission=commission, tax=tax, other=other)
 
     def reserve(self, order: dict[str, Any]) -> int:
         if order["side"] == "sell" or not order["remaining"]:
@@ -127,6 +116,11 @@ class ReferenceBroker:
                 fees=s["fees"],
                 day_fees=s["day_fees"],
                 flows=s["flows"],
+                **(
+                    {"dividend_tax": s.get("dividend_tax", 0)}
+                    if s["config"].get("dividend_tax_ppm")
+                    else {}
+                ),
                 day=s["day"],
                 phase=s["phase"],
             )
@@ -326,6 +320,11 @@ class ReferenceBroker:
                 p = s["positions"][a["symbol"]]
                 old = p["total"]
                 dividend = old * a["cash_per_share"]
+                tax_rate = s["config"].get("dividend_tax_ppm", 0)
+                tax = -(-dividend * tax_rate // 1_000_000)
+                if tax:
+                    s["dividend_tax"] = s.get("dividend_tax", 0) + tax
+                dividend -= tax
                 s["cash"] += dividend
                 p["total"] = old * a["split_num"] // a["split_den"]
                 p["sellable"] = p["sellable"] * a["split_num"] // a["split_den"]
@@ -345,6 +344,7 @@ class ReferenceBroker:
                     ex_day=action_day,
                     symbol=a["symbol"],
                     dividend=dividend,
+                    **({"dividend_tax": tax} if tax_rate else {}),
                     before=old,
                     after=p["total"],
                 )

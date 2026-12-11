@@ -151,6 +151,34 @@ def _run(ctx, names, until, dry_run, poll_seconds, client_factory, lock, calenda
             skipped[name] = "今天已结算"
         elif not plan.started and plan.target_path is None:
             skipped[name] = "等待首个目标"
+        elif (
+            not plan.started
+            and plan.strategy.allow_empty
+            and not plan.targets()["weights"]
+        ):
+            # 空仓策略首次出信号时尚无证券可建账。记录该目标已执行，继续持有开户现金。
+            skipped[name] = "空仓，等待首次建仓"
+            if not dry_run:
+                write_json(
+                    _marker(plan, today),
+                    dict(
+                        day=today,
+                        targets=plan.target_path.name,
+                        cash_only=True,
+                        settled=False,
+                        error=None,
+                    ),
+                )
+                path = directory / "ops" / "plan.json"
+                write_json(
+                    path,
+                    (read_json(path, {}) or {})
+                    | dict(
+                        last_execution_day=today,
+                        pending_execution_day=None,
+                        residual_day=None,
+                    ),
+                )
         else:
             plans.append(plan)
     if not plans:
@@ -204,8 +232,14 @@ def _open(plan: Plan, stack: ExitStack, dry_run: bool):
         manifest = json.loads(plan.manifest.read_bytes())
         symbols = list(dict.fromkeys(manifest["symbols"] + wanted))
         cash, config = from_native(manifest["config"])
+        # 旧账本继续沿用开户时的费率。新账户的全局股票规则含双向过户费。
+        settings = plan.strategy.settings if config.costs.fee_rate_buy_ppm else None
         config.instruments.update(
-            {s: instrument(s) for s in symbols if s not in config.instruments}
+            {
+                s: instrument(s, settings=settings)
+                for s in symbols
+                if s not in config.instruments
+            }
         )
         if dry_run:
             copy = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "journal"
@@ -215,7 +249,7 @@ def _open(plan: Plan, stack: ExitStack, dry_run: bool):
             journal = copy
     else:
         symbols = wanted
-        config = configuration(symbols)
+        config = configuration(symbols, settings=plan.strategy.settings)
     store = None if dry_run else ParquetStore(plan.directory / "quotes")
     broker = stack.enter_context(
         Broker(symbols, cash, config, journal=journal, quote_store=store)
@@ -249,7 +283,20 @@ def _drive(
         for plan in plans:
             try:
                 broker, store, targets = _open(plan, stack, dry_run)
-                source = LiveSource(client, list(broker.symbols), interval=poll_seconds)
+                wanted = (targets or {}).get("weights", {})
+                watchlist = [
+                    s
+                    for s, pos in zip(
+                        broker.symbols, broker.account()["positions"], strict=True
+                    )
+                    if pos["total"] > 0 or s in wanted
+                ]
+                source = LiveSource(
+                    client,
+                    list(broker.symbols),
+                    watchlist=watchlist or list(broker.symbols),
+                    interval=poll_seconds,
+                )
                 runners[plan.name] = (
                     plan,
                     broker,
@@ -328,9 +375,39 @@ def _marker(plan: Plan, today: str) -> Path:
     return plan.directory / "ops" / "runs" / f"{today}.json"
 
 
+def _residuals(broker, account, weights):
+    """只追踪仍缺仓、未清仓或偏差达到一个申报单位的证券。"""
+    residual, held = {}, {}
+    equity = account["equity"]
+    for pos in account["positions"]:
+        symbol, qty, mark = pos["symbol"], pos["total"], pos["mark"]
+        target = weights.get(symbol, 0.0)
+        if qty and equity > 0:
+            held[symbol] = pos["market_value"] / equity
+        profile = broker.config.instruments.get(symbol)
+        lots = profile.lots if profile else broker.config.lots
+        desired = broker.last_target_shares.get(symbol)
+        if desired is None and mark:
+            desired = target * equity / mark
+        # 按最后一次下单时的股数判断；收盘价格变化本身不产生补单。
+        if (
+            (target > 0 and not qty)
+            or (not target and qty)
+            or (
+                desired is not None
+                and abs(desired - qty) >= max(lots.minimum, lots.step)
+            )
+        ):
+            residual[symbol] = target
+    return dict(
+        residual_weights=residual, unfilled_symbols=sorted(residual), held_weights=held
+    )
+
+
 def _finish(ctx, entry, today, dry_run, report, error=None) -> str:
     plan, broker, runner = entry
     settled = runner.settled_day == today
+    residual = {}
     try:
         if broker.journal:
             broker.checkpoint()
@@ -339,6 +416,14 @@ def _finish(ctx, entry, today, dry_run, report, error=None) -> str:
             from paperbroker.journal import canonical, durable_write
 
             durable_write(plan.directory / "latest.json", canonical(result))
+            if (
+                runner.targets
+                and error is None
+                and str(result["account"]["day"]) == today
+            ):
+                residual = _residuals(
+                    broker, result["account"], runner.targets["weights"]
+                )
     except Exception:  # noqa: BLE001
         logging.getLogger("ashare.paper.ops").exception(
             "run_finish_failed account=%s", plan.name
@@ -352,15 +437,19 @@ def _finish(ctx, entry, today, dry_run, report, error=None) -> str:
                 finished_at=ctx.now().isoformat(timespec="seconds"),
                 settled=settled,
                 error=type(error).__name__ if error else None,
+                **residual,
             ),
         )
-        if plan.target_path is not None:
+        if plan.target_path is not None and error is None:
             path = plan.directory / "ops" / "plan.json"
-            write_json(
-                path,
-                (read_json(path, {}) or {})
-                | dict(last_execution_day=today, pending_execution_day=None),
+            progress = read_json(path, {}) or {}
+            if (progress.get("pending_execution_day") or today) <= today:
+                progress["pending_execution_day"] = None
+            progress.update(
+                last_execution_day=today,
+                residual_day=today if residual.get("residual_weights") else None,
             )
+            write_json(path, progress)
     event("run_account_finished", account=plan.name, day=today, settled=settled)
     return "已结算" if settled else "未结算（次日开盘前补结算）"
 

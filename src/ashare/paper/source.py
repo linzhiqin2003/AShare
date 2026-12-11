@@ -228,14 +228,16 @@ class LiveSource:
         symbols: list[str],
         *,
         full_market: bool = False,
+        watchlist: list[str] | None = None,
         interval: float | None = None,
     ):
         self.client, self.symbols = client, symbols
         self.full_market = full_market
+        self.watchlist = watchlist
         self.patterns = (
             ["6*.SH", "3*.SZ,0*.SZ", "9*.BJ,8*.BJ,4*.BJ"]
             if full_market
-            else [",".join(symbols)]
+            else [",".join(watchlist if watchlist is not None else symbols)]
         )
         self.interval = max(
             6 if full_market else 2, interval or (6 if full_market else 3)

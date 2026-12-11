@@ -64,9 +64,17 @@ shares for average cost. `cash` is available cash; `frozen` is separate reserved
 cash. Equity is `cash + frozen + market_value`. Position `sellable` excludes
 frozen sell orders and same-day buys under T+1.
 
-The provisional cost model uses cumulative order notional: commission is charged
-up to the order minimum on the first partial fill, with only incremental amounts
-on later fills. Tax is charged only on sells. Fees round up to one monetary unit.
+The broker applies the fixed-point `tradecore` fee schedule to cumulative order
+notional. Each partial fill pays the increase in cumulative fees. Rates use
+parts per million and each charge rounds up to a ledger unit (0.0001).
+`Costs.commission_max_ppm` caps commission after the minimum is applied.
+`buy_tax_ppm`, `fee_rate_buy_ppm` and `fee_rate_sell_ppm` default to zero.
+For example, a transfer fee of 0.001% uses 10 ppm on each side.
+`MarketConfig.dividend_tax_ppm` defaults to zero. With a positive rate,
+corporate events report net cash as `dividend` and withholding as
+`dividend_tax`. The account reports cumulative withholding separately from
+trading fees.
+
 The default lot rule is 100-share buy quantities. A sell may contain the entire residual lot plus any whole lots: with 250 available shares, selling 50, 100, 150, 200 or 250 is valid; 30 or 130 is not. Step-one profiles permit a below-minimum sell only when it exhausts the available balance. `Instrument` overrides tick, settlement lag, fees, minimum quantity and quantity step per security; a minimum of 200 with step 1 expresses STAR-style declarations, and minimum 100 / step 1 expresses BSE-style declarations. An ETF tick of 10 expresses 0.001 currency units. Executions may be smaller than an order lot. These are intentionally **not**
 a complete exchange fee or order-rule implementation.
 
@@ -122,7 +130,7 @@ post-action reference price can be supplied. Each symbol permits one action per
 ex-date; combine multiple entitlements upstream. Do not pass the same ex-date action
 at both preopen and settlement. Signed positions and a reserved `margin_model`
 configuration field permit later extensions, but only `"cash"` is accepted today.
-Rust `CostModel` and `LotRule` receive a symbol ID and its optional instrument profile. Profiles persist model IDs (`simple-v1`, `minimum-step-v1`) and parameters, so P3 can explicitly version any replacement. No complete exchange fee or margin schedule is implemented.
+Rust `CostModel` and `LotRule` receive a symbol ID and its optional instrument profile. Version-3 profiles retain model IDs (`simple-v1`, `minimum-step-v1`) and their parameters. No complete exchange fee or margin schedule is implemented.
 
 ## Durability and replay
 

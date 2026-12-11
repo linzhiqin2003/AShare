@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tradecore::{FixedFeeTerms, fixed_dividend_net, fixed_lot_valid, rate_ceil};
 
 pub const WIDTH: usize = 18;
 pub const SCALE: i64 = 10_000;
@@ -91,15 +92,44 @@ pub trait LotRule: Clone {
         available: i64,
     ) -> bool;
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn zero(value: &i64) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SimpleCosts {
     pub commission_ppm: i64,
     pub minimum: i64,
     pub sell_tax_ppm: i64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub buy_tax_ppm: i64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub fee_rate_buy_ppm: i64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub fee_rate_sell_ppm: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission_max_ppm: Option<i64>,
 }
-fn rate(value: i64, ppm: i64) -> i64 {
-    ((value as i128 * ppm as i128 + 999_999) / 1_000_000) as i64
+
+impl SimpleCosts {
+    fn valid(&self) -> bool {
+        [
+            self.commission_ppm,
+            self.buy_tax_ppm,
+            self.sell_tax_ppm,
+            self.fee_rate_buy_ppm,
+            self.fee_rate_sell_ppm,
+            self.commission_max_ppm.unwrap_or(0),
+        ]
+        .into_iter()
+        .all(|r| (0..=1_000_000).contains(&r))
+            && (0..=MAX_CASH / 4).contains(&self.minimum)
+    }
 }
+
+pub type TradeCoreCosts = SimpleCosts;
+pub type TradeCoreLots = SimpleLots;
+
 impl CostModel for SimpleCosts {
     fn cumulative(
         &self,
@@ -109,17 +139,20 @@ impl CostModel for SimpleCosts {
         value: i64,
     ) -> Fees {
         let model = profile.map_or(self, |p| &p.costs);
-        if value == 0 {
-            return Fees::default();
-        }
+        let terms = FixedFeeTerms {
+            commission_ppm: model.commission_ppm,
+            minimum: model.minimum,
+            buy_tax_ppm: model.buy_tax_ppm,
+            sell_tax_ppm: model.sell_tax_ppm,
+            commission_max_ppm: model.commission_max_ppm,
+            fee_rate_buy_ppm: model.fee_rate_buy_ppm,
+            fee_rate_sell_ppm: model.fee_rate_sell_ppm,
+        };
+        let fees = terms.charge(value, side == Side::Sell);
         Fees {
-            commission: rate(value, model.commission_ppm).max(model.minimum),
-            tax: if side == Side::Sell {
-                rate(value, model.sell_tax_ppm)
-            } else {
-                0
-            },
-            other: 0,
+            commission: fees.commission,
+            tax: fees.tax,
+            other: fees.other,
         }
     }
 }
@@ -139,15 +172,14 @@ impl LotRule for SimpleLots {
         available: i64,
     ) -> bool {
         let model = profile.map_or(self, |p| &p.lots);
-        qty > 0
-            && qty <= MAX_QTY
-            && ((qty >= model.minimum.max(model.step) && qty % model.step == 0)
-                || (side == Side::Sell
-                    && if model.step == 1 {
-                        qty == available
-                    } else {
-                        qty % model.step == available % model.step
-                    }))
+        qty <= MAX_QTY
+            && fixed_lot_valid(
+                qty,
+                side == Side::Sell,
+                available,
+                model.minimum,
+                model.step,
+            )
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,9 +202,7 @@ impl Instrument {
             && (1..=MAX_PRICE).contains(&self.tick)
             && (1..=MAX_QTY).contains(&self.lots.step)
             && (0..=MAX_QTY).contains(&self.lots.minimum)
-            && (0..=1_000_000).contains(&self.costs.commission_ppm)
-            && (0..=1_000_000).contains(&self.costs.sell_tax_ppm)
-            && (0..=MAX_CASH / 4).contains(&self.costs.minimum)
+            && self.costs.valid()
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +219,8 @@ pub struct Config {
     pub enforce_bands: bool,
     pub slippage_ticks: i64,
     pub slippage_ppm: i64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub dividend_tax_ppm: i64,
     pub costs: SimpleCosts,
     pub lots: SimpleLots,
     pub margin_model: String,
@@ -209,9 +241,8 @@ impl Config {
             || self.slippage_ticks > 10_000
             || !(0..=1_000_000).contains(&self.slippage_ppm)
             || !(1..=MAX_QTY).contains(&self.lots.step)
-            || !(0..=1_000_000).contains(&self.costs.commission_ppm)
-            || !(0..=1_000_000).contains(&self.costs.sell_tax_ppm)
-            || !(0..=MAX_CASH / 4).contains(&self.costs.minimum)
+            || !self.costs.valid()
+            || !(0..=1_000_000).contains(&self.dividend_tax_ppm)
             || self.margin_model != "cash"
         {
             return Err("invalid configuration or unsupported margin model".into());
@@ -324,6 +355,8 @@ pub struct State {
     pub orders: Vec<Order>,
     pub fees: Fees,
     pub day_fees: Fees,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub dividend_tax: i64,
     pub flows: i64,
     pub settled_day: i32,
     pub quote_received: Vec<i64>,
@@ -356,6 +389,7 @@ impl Engine<SimpleCosts, SimpleLots> {
             version: 3,
             cash: config.initial_cash,
             flows: config.initial_cash,
+            dividend_tax: 0,
             config: config.clone(),
             day: 0,
             time: 0,
@@ -436,7 +470,11 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             .zip(&self.state.marks)
             .map(|(p, price)| p.total as i128 * (*price) as i128)
             .sum();
-        json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":self.state.cash as i128+self.state.frozen as i128+market_value,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase})
+        let mut account = json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":self.state.cash as i128+self.state.frozen as i128+market_value,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase});
+        if self.state.config.dividend_tax_ppm != 0 {
+            account["dividend_tax"] = json!(self.state.dividend_tax);
+        }
+        account
     }
     fn emit(&mut self, event: Value) {
         self.state.event_sequence += 1;
@@ -650,7 +688,15 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             self.state.corporate_dates[a.symbol] = day;
             let p = &mut self.state.positions[a.symbol];
             let old = p.total;
-            let dividend = old * a.cash_per_share;
+            let gross = old
+                .checked_mul(a.cash_per_share)
+                .expect("accounting overflow");
+            let (dividend, tax) = fixed_dividend_net(gross, self.state.config.dividend_tax_ppm);
+            self.state.dividend_tax = self
+                .state
+                .dividend_tax
+                .checked_add(tax)
+                .expect("accounting overflow");
             self.state.cash = self
                 .state
                 .cash
@@ -666,7 +712,11 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 q[2] = self.state.marks[a.symbol];
             }
             let after = p.total;
-            self.emit(json!({"type":"corporate","time":self.state.time,"ex_day":day,"symbol":a.symbol,"dividend":dividend,"before":old,"after":after}));
+            let mut event = json!({"type":"corporate","time":self.state.time,"ex_day":day,"symbol":a.symbol,"dividend":dividend,"before":old,"after":after});
+            if self.state.config.dividend_tax_ppm != 0 {
+                event["dividend_tax"] = json!(tax);
+            }
+            self.emit(event);
             self.changed(Some(a.symbol));
         }
     }
@@ -873,7 +923,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 q[2]
             };
             let slip = self.state.config.slippage_ticks * self.tick(s)
-                + rate(base, self.state.config.slippage_ppm);
+                + rate_ceil(base, self.state.config.slippage_ppm);
             let raw = if buy { base + slip } else { base - slip };
             let tick = self.tick(s);
             let price = if buy {
@@ -982,11 +1032,38 @@ fn civil_day(ms: i64, offset: i64) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn directional_fees_and_capped_minimum_use_profile_terms() {
+        let model: SimpleCosts = serde_json::from_value(json!({
+            "commission_ppm":250,"minimum":50000,"sell_tax_ppm":500,
+            "buy_tax_ppm":20,"fee_rate_buy_ppm":10,"fee_rate_sell_ppm":10,
+            "commission_max_ppm":50
+        }))
+        .unwrap();
+        assert_eq!(
+            model.cumulative(0, None, Side::Buy, 9_999_999),
+            Fees {
+                commission: 500,
+                tax: 200,
+                other: 100
+            }
+        );
+        assert_eq!(
+            model.cumulative(0, None, Side::Sell, 9_999_999),
+            Fees {
+                commission: 500,
+                tax: 5000,
+                other: 100
+            }
+        );
+    }
+
+    #[test]
     fn fees_and_lots_are_replaceable() {
         let cost = SimpleCosts {
             commission_ppm: 250,
             minimum: 50_000,
             sell_tax_ppm: 500,
+            ..Default::default()
         };
         assert_eq!(
             cost.cumulative(0, None, Side::Buy, 1_000_000).total(),

@@ -36,6 +36,9 @@ def parser() -> argparse.ArgumentParser:
     p = stages.add_parser("nightly", help="after-close，成功后接着 signal")
     _common(p)
     p.add_argument("--accept-verify", action="store_true")
+    p.add_argument(
+        "--reconcile", action="store_true", help="信号成功后对账，结果独立记录"
+    )
     p = stages.add_parser("run", help="开盘前启动运行器，--until 后退出")
     _common(p)
     p.add_argument("--account", action="append")
@@ -44,15 +47,26 @@ def parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="在账本副本上演练，不写账户目录"
     )
     p.add_argument("--poll-seconds", type=float, default=6.0)
+    p = stages.add_parser("reconcile", help="以实际目标运行影子回测并对账")
+    _common(p)
+    p.add_argument("--account", action="append")
+    p.add_argument("--start")
+    p.add_argument("--end")
     p = stages.add_parser("status", help="各阶段最近一次的结果")
     _common(p)
 
     account = sub.add_parser("account", help="模拟账户与策略绑定")
     actions = account.add_subparsers(dest="action", required=True)
-    p = actions.add_parser("create", help="从表达式 + 设置，或从回测结果建账户")
+    p = actions.add_parser("create", help="绑定表达式、Python 策略函数或回测结果")
     _common(p)
     p.add_argument("name")
     source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--callable", help="自定义策略 module.path:func_name")
+    p.add_argument("--params", help="传给自定义策略的 JSON 对象")
+    p.add_argument("--fields", help="自定义策略读取的字段，用逗号分隔")
+    p.add_argument(
+        "--allow-empty", action="store_true", help="允许自定义策略返回空仓目标"
+    )
     source.add_argument("--expression")
     source.add_argument("--expression-file", type=Path)
     source.add_argument("--backtest", help="回测结果 id（读回测页结果库）")
@@ -135,6 +149,10 @@ def main(argv: list[str]) -> int:
 
 
 def _daily(ctx: Context, args) -> int:
+    if args.stage == "reconcile":
+        from .reconcile import reconcile
+
+        return _print(reconcile(ctx, args.account, args.start, args.end))
     if args.stage == "status":
         from .nightly import status
 
@@ -153,7 +171,12 @@ def _daily(ctx: Context, args) -> int:
     if args.stage == "nightly":
         from .nightly import nightly
 
-        codes = [_print(r) for r in nightly(ctx, accept_verify=args.accept_verify)]
+        codes = [
+            _print(r)
+            for r in nightly(
+                ctx, accept_verify=args.accept_verify, run_reconcile=args.reconcile
+            )
+        ]
         return codes[-1]
     from .run import parse_until, run
 
@@ -184,6 +207,15 @@ def _account(ctx: Context, args) -> int:
     try:
         if args.action == "create":
             settings = json.loads(args.settings)
+            params = json.loads(args.params) if args.params is not None else {}
+            if not isinstance(params, dict):
+                raise accounts.AccountError("--params 须为 JSON 对象")
+            if not args.callable and (
+                args.params is not None or args.fields is not None or args.allow_empty
+            ):
+                raise accounts.AccountError(
+                    "--params、--fields 和 --allow-empty 仅用于自定义策略"
+                )
             if args.backtest or args.backtest_file:
                 record = (
                     json.loads(args.backtest_file.read_text())
@@ -211,7 +243,13 @@ def _account(ctx: Context, args) -> int:
                 strategy = accounts.create(
                     ctx,
                     args.name,
-                    source=source,
+                    source=source or "",
+                    callable=args.callable,
+                    params=params,
+                    fields=[f.strip() for f in args.fields.split(",")]
+                    if args.fields
+                    else [],
+                    allow_empty=args.allow_empty,
                     settings=settings,
                     display_name=args.title,
                     capital=args.capital,

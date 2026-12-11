@@ -343,6 +343,7 @@ class LiveRunner:
             self.settled_day = day
             self._reports()
             return
+        watched = set(self.source.watchlist or self.broker.symbols)
         if self.phase == "close_auction" and not catch_up:
             batch = self.source.poll()
             close_time = timestamp(
@@ -360,7 +361,9 @@ class LiveRunner:
             active = {
                 i
                 for i, name in enumerate(self.broker.symbols)
-                if name in self.source.limits and name not in self.source.suspended
+                if name in watched
+                and name in self.source.limits
+                and name not in self.source.suspended
             }
             stale = {
                 i for i in active if i not in observed or observed[i][1] < close_time
@@ -398,12 +401,9 @@ class LiveRunner:
         self._session(day, "closed")
         records = self.source.client.call("daily", {"trade_date": day})
         stale_names = set(self.stale_close.get(day, []))
-        if (
-            not records
-            and set(self.broker.symbols) - stale_names - self.source.suspended
-        ):
+        if not records and watched - stale_names - self.source.suspended:
             raise SourceError("当日日线尚未发布，等待后重试结算")
-        missing = set(self.broker.symbols) - {r["ts_code"] for r in records}
+        missing = watched - {r["ts_code"] for r in records}
         active_missing = (
             missing & self.source.limits.keys() - self.source.suspended - stale_names
         )
