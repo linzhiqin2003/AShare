@@ -1062,8 +1062,6 @@ pub(super) fn trade(
         }
     }
     core.previous = st.cash;
-    if let Some(p) = core.out.positions.as_mut() {
-        p[base..base + m.n].copy_from_slice(st.shares);
-    }
+    core.out.record_holdings(base, st.shares);
     Ok(())
 }

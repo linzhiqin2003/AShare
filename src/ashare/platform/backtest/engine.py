@@ -199,7 +199,9 @@ def run_window(panel, alpha, settings, window, context):
     targets = build_targets(
         np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
     )
-    market = panelbt.Market(**market_inputs(view, settings["trade_at"]))
+    market = panelbt.Market(
+        **market_inputs(view, settings["trade_at"], sparse_actions=True)
+    )
     symbols = np.asarray(panel.symbols)
     window_dates = iso_dates(view.dates)
     costs = ASHARE.costs(

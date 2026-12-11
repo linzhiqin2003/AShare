@@ -22,6 +22,13 @@ use pyo3::{
     types::{PyBytes, PyDict, PyList, PyTuple},
 };
 use rayon::prelude::*;
+type PreparedActions<'py> = (
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray1<'py, f64>,
+    PyReadonlyArray1<'py, f64>,
+);
 type Plan<'a> = (
     PyReadonlyArray1<'a, i64>,
     PyReadonlyArray1<'a, i64>,
@@ -78,13 +85,15 @@ fn assemble<'a>(
     first_close: &'a [i64],
     action_indptr: &'a [i64],
     action_cols: &'a [i64],
+    action_split: &'a [f64],
+    action_div: &'a [f64],
     kind: &'a [u8],
     multiplier: &'a [f64],
     expiry: &'a [i64],
     panels: &[&'a [f64]],
     validate_actions: bool,
 ) -> PyResult<(Market<'a>, Settings<'a>)> {
-    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=9).contains(&flags.len()) {
+    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=10).contains(&flags.len()) {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
     }
     for (i, a) in fs.iter().enumerate() {
@@ -117,7 +126,9 @@ fn assemble<'a>(
     if first.len() != n || (!first_close.is_empty() && first_close.len() != n) {
         return Err(PyValueError::new_err("invalid delist length"));
     }
-    if action_indptr.len() != t + 1
+    if action_split.len() != action_cols.len()
+        || action_div.len() != action_cols.len()
+        || action_indptr.len() != t + 1
         || action_indptr.first() != Some(&0)
         || action_indptr.last().copied() != Some(action_cols.len() as i64)
         || (validate_actions
@@ -166,8 +177,6 @@ fn assemble<'a>(
         price: fs[0],
         close: fs[1],
         volume: fs[2],
-        split: fs[3],
-        dividend: fs[4],
         buy: ms[0],
         sell: ms[1],
         can_short: ms[3],
@@ -175,6 +184,8 @@ fn assemble<'a>(
         first_close,
         action_indptr,
         action_cols,
+        action_split,
+        action_div,
         futures,
     };
     let s = Settings {
@@ -188,84 +199,38 @@ fn assemble<'a>(
     };
     Ok((m, s))
 }
-struct TradeFactory<'py> {
-    new_fn: Bound<'py, PyAny>,
-    trade_cls: Bound<'py, PyAny>,
-    setters: [Bound<'py, PyAny>; 10],
-    reasons: [Bound<'py, PyAny>; 6],
-}
-
-impl<'py> TradeFactory<'py> {
-    fn load(py: Python<'py>) -> PyResult<Self> {
-        let new_fn = py
-            .import("builtins")?
-            .getattr("object")?
-            .getattr("__new__")?;
-        let models = py.import("panelbt.models")?;
-        let trade_cls = models.getattr("Trade")?;
-        let setters = [
-            trade_cls.getattr("day")?.getattr("__set__")?,
-            trade_cls.getattr("col")?.getattr("__set__")?,
-            trade_cls.getattr("qty")?.getattr("__set__")?,
-            trade_cls.getattr("price")?.getattr("__set__")?,
-            trade_cls.getattr("commission")?.getattr("__set__")?,
-            trade_cls.getattr("tax")?.getattr("__set__")?,
-            trade_cls.getattr("other_fee")?.getattr("__set__")?,
-            trade_cls.getattr("slippage_cost")?.getattr("__set__")?,
-            trade_cls.getattr("impact_cost")?.getattr("__set__")?,
-            trade_cls.getattr("reason")?.getattr("__set__")?,
-        ];
-        let reason_cls = models.getattr("TradeReason")?;
-        let reasons = [
-            reason_cls.call1((0u8,))?,
-            reason_cls.call1((1u8,))?,
-            reason_cls.call1((2u8,))?,
-            reason_cls.call1((3u8,))?,
-            reason_cls.call1((4u8,))?,
-            reason_cls.call1((5u8,))?,
-        ];
-        Ok(Self {
-            new_fn,
-            trade_cls,
-            setters,
-            reasons,
-        })
-    }
-
-    fn build(
-        &self,
-        py: Python<'py>,
-        trades: &[panelbt_core::Trade],
-        reasons: &[(usize, u8)],
-    ) -> PyResult<Bound<'py, PyList>> {
-        if trades.is_empty() {
-            return Ok(PyList::empty(py));
+/// Transpose native fill records once. NumPy takes ownership of each vector.
+fn trade_columns<'py>(
+    py: Python<'py>,
+    trades: &[panelbt_core::Trade],
+    reasons: &[(usize, u8)],
+) -> PyResult<Bound<'py, PyTuple>> {
+    let len = trades.len();
+    let (mut day, mut col) = (Vec::with_capacity(len), Vec::with_capacity(len));
+    let mut amounts: [Vec<f64>; 7] = std::array::from_fn(|_| Vec::with_capacity(len));
+    for &(d, c, q, p, commission, tax, fee, slip, impact) in trades {
+        day.push(d as i64);
+        col.push(c as i64);
+        for (dst, value) in amounts
+            .iter_mut()
+            .zip([q, p, commission, tax, fee, slip, impact])
+        {
+            dst.push(value);
         }
-        let mut rpos = 0usize;
-        let mut out = Vec::with_capacity(trades.len());
-        for (idx, t) in trades.iter().enumerate() {
-            let reason_code = if rpos < reasons.len() && reasons[rpos].0 == idx {
-                let code = reasons[rpos].1 as usize;
-                rpos += 1;
-                code.min(5)
-            } else {
-                0
-            };
-            let obj = self.new_fn.call1((&self.trade_cls,))?;
-            self.setters[0].call1((&obj, t.0))?;
-            self.setters[1].call1((&obj, t.1))?;
-            self.setters[2].call1((&obj, t.2))?;
-            self.setters[3].call1((&obj, t.3))?;
-            self.setters[4].call1((&obj, t.4))?;
-            self.setters[5].call1((&obj, t.5))?;
-            self.setters[6].call1((&obj, t.6))?;
-            self.setters[7].call1((&obj, t.7))?;
-            self.setters[8].call1((&obj, t.8))?;
-            self.setters[9].call1((&obj, &self.reasons[reason_code]))?;
-            out.push(obj);
-        }
-        PyList::new(py, out)
     }
+    let mut reason = vec![0u8; len];
+    for &(i, code) in reasons {
+        *reason
+            .get_mut(i)
+            .ok_or_else(|| PyValueError::new_err("invalid trade reason index"))? = code;
+    }
+    let mut columns = vec![
+        day.into_pyarray(py).into_any(),
+        col.into_pyarray(py).into_any(),
+    ];
+    columns.extend(amounts.map(|v| v.into_pyarray(py).into_any()));
+    columns.push(reason.into_pyarray(py).into_any());
+    PyTuple::new(py, columns)
 }
 
 fn output_dict<'py>(
@@ -305,13 +270,7 @@ fn output_dict<'py>(
         d.set_item("positions", py.None())?;
     }
     if let Some(trades) = &o.trades {
-        let list = if trades.is_empty() {
-            PyList::empty(py)
-        } else {
-            TradeFactory::load(py)?.build(py, trades, &o.reasons)?
-        };
-        d.set_item("trades", list)?;
-        d.set_item("trades_built", true)?;
+        d.set_item("trades", trade_columns(py, trades, &o.reasons)?)?;
     } else {
         d.set_item("trades", py.None())?;
     }
@@ -321,7 +280,6 @@ fn output_dict<'py>(
     d.set_item("liquidations", o.liquidations)?;
     d.set_item("bankruptcies", o.bankruptcies)?;
     d.set_item("expiries", o.expiries)?;
-    d.set_item("reasons", o.reasons)?;
     d.set_item("rule_counts", o.rule_counts)?;
     Ok(d)
 }
@@ -482,18 +440,12 @@ fn batch_dict<'py>(
         d.set_item("positions", py.None())?;
     }
     if let Some(trades_list) = &o.trades {
-        let any_nonempty = trades_list.iter().any(|x| !x.is_empty());
-        let factory = any_nonempty.then(|| TradeFactory::load(py)).transpose()?;
-        let mut lists = Vec::with_capacity(trades_list.len());
-        for (tr, rs) in trades_list.iter().zip(&o.reasons) {
-            if let Some(f) = &factory {
-                lists.push(f.build(py, tr, rs)?);
-            } else {
-                lists.push(PyList::empty(py));
-            }
-        }
-        d.set_item("trades", PyList::new(py, lists)?)?;
-        d.set_item("trades_built", true)?;
+        let tables = trades_list
+            .iter()
+            .zip(&o.reasons)
+            .map(|(tr, rs)| trade_columns(py, tr, rs))
+            .collect::<PyResult<Vec<_>>>()?;
+        d.set_item("trades", PyList::new(py, tables)?)?;
     } else {
         d.set_item("trades", py.None())?;
     }
@@ -501,7 +453,6 @@ fn batch_dict<'py>(
     d.set_item("liquidations", o.liquidations)?;
     d.set_item("bankruptcies", o.bankruptcies)?;
     d.set_item("expiries", o.expiries)?;
-    d.set_item("reasons", o.reasons)?;
     Ok(d)
 }
 
@@ -517,11 +468,7 @@ fn run<'py>(
     scalars: Vec<f64>,
     flags: Vec<bool>,
     first_delist: PyReadonlyArray1<'py, i64>,
-    actions: (
-        PyReadonlyArray1<'py, i64>,
-        PyReadonlyArray1<'py, i64>,
-        PyReadonlyArray1<'py, i64>,
-    ),
+    actions: PreparedActions<'py>,
     future: (
         PyReadonlyArray1<'py, u8>,
         PyReadonlyArray1<'py, f64>,
@@ -575,6 +522,8 @@ fn run<'py>(
         actions.2.as_slice()?,
         actions.0.as_slice()?,
         actions.1.as_slice()?,
+        actions.3.as_slice()?,
+        actions.4.as_slice()?,
         kind,
         future.1.as_slice()?,
         future.2.as_slice()?,
@@ -619,11 +568,7 @@ fn run_batch<'py>(
     scalars: Vec<f64>,
     flags: Vec<bool>,
     first_delist: PyReadonlyArray1<'py, i64>,
-    actions: (
-        PyReadonlyArray1<'py, i64>,
-        PyReadonlyArray1<'py, i64>,
-        PyReadonlyArray1<'py, i64>,
-    ),
+    actions: PreparedActions<'py>,
     future: (
         PyReadonlyArray1<'py, u8>,
         PyReadonlyArray1<'py, f64>,
@@ -677,6 +622,8 @@ fn run_batch<'py>(
         actions.2.as_slice()?,
         actions.0.as_slice()?,
         actions.1.as_slice()?,
+        actions.3.as_slice()?,
+        actions.4.as_slice()?,
         kind,
         future.1.as_slice()?,
         future.2.as_slice()?,
@@ -719,11 +666,7 @@ fn run_batch_summary<'py>(
     scalars: Vec<f64>,
     flags: Vec<bool>,
     first_delist: PyReadonlyArray1<'py, i64>,
-    actions: (
-        PyReadonlyArray1<'py, i64>,
-        PyReadonlyArray1<'py, i64>,
-        PyReadonlyArray1<'py, i64>,
-    ),
+    actions: PreparedActions<'py>,
     future: (
         PyReadonlyArray1<'py, u8>,
         PyReadonlyArray1<'py, f64>,
@@ -777,6 +720,8 @@ fn run_batch_summary<'py>(
         actions.2.as_slice()?,
         actions.0.as_slice()?,
         actions.1.as_slice()?,
+        actions.3.as_slice()?,
+        actions.4.as_slice()?,
         kind,
         future.1.as_slice()?,
         future.2.as_slice()?,
@@ -838,10 +783,69 @@ fn run_batch_summary<'py>(
     )?;
     Ok(d)
 }
+/// Read both dense inputs in their native row-major layout without copying.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn extract_actions<'py>(
+    py: Python<'py>,
+    split: PyReadonlyArray2<'py, f64>,
+    cash_div: PyReadonlyArray2<'py, f64>,
+    nan_as_none: bool,
+    validate: bool,
+) -> PyResult<(
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+)> {
+    if split.shape() != cash_div.shape() || !split.is_c_contiguous() || !cash_div.is_c_contiguous()
+    {
+        return Err(PyValueError::new_err(
+            "actions: expected matching C-contiguous matrices",
+        ));
+    }
+    let (t, n) = (split.shape()[0], split.shape()[1]);
+    let (s, d) = (split.as_slice()?, cash_div.as_slice()?);
+    let a = py
+        .detach(|| validate::extract_actions(s, d, t, n, nan_as_none, validate))
+        .map_err(PyValueError::new_err)?;
+    Ok((
+        a.days.into_pyarray(py),
+        a.cols.into_pyarray(py),
+        a.splits.into_pyarray(py),
+        a.dividends.into_pyarray(py),
+    ))
+}
+
+#[pyfunction]
+fn replace_nan<'py>(
+    py: Python<'py>,
+    arr: PyReadonlyArray2<'py, f64>,
+    fill: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err("arr: expected C-contiguous matrix"));
+    }
+    let shape = (arr.shape()[0], arr.shape()[1]);
+    let input = arr.as_slice()?;
+    let replace = |&x: &f64| if x.is_nan() { fill } else { x };
+    let out = py.detach(|| {
+        if input.len() < 32768 {
+            input.iter().map(replace).collect()
+        } else {
+            input.par_iter().map(replace).collect()
+        }
+    });
+    Ok(Array2::from_shape_vec(shape, out)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?
+        .into_pyarray(py))
+}
+
 /// Market content checks (when `validate`) and preparation: first delist row
 /// per column and the sparse corporate-action index.
 #[pyfunction]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyo3(signature = (price, close, buy, sell, volume, split, dividend, delist, can_short, validate, action_days=None, action_cols_in=None, action_split_in=None, action_div_in=None))]
 fn prepare_market<'py>(
     py: Python<'py>,
     price: PyReadonlyArray2<'py, f64>,
@@ -854,11 +858,17 @@ fn prepare_market<'py>(
     delist: PyReadonlyArray2<'py, u8>,
     can_short: PyReadonlyArray2<'py, u8>,
     validate: bool,
+    action_days: Option<PyReadonlyArray1<'py, i64>>,
+    action_cols_in: Option<PyReadonlyArray1<'py, i64>>,
+    action_split_in: Option<PyReadonlyArray1<'py, f64>>,
+    action_div_in: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<(
     Bound<'py, numpy::PyArray1<i64>>,
     Bound<'py, numpy::PyArray1<i64>>,
     Bound<'py, numpy::PyArray1<i64>>,
     Bound<'py, numpy::PyArray1<i64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
 )> {
     let shape = price.shape();
     let (t, n) = (shape[0], shape[1]);
@@ -887,6 +897,22 @@ fn prepare_market<'py>(
     }
     let [price, close, volume, split, dividend] = floats;
     let [buy, sell, delist, can_short] = bytes;
+    let sparse = match (
+        &action_days,
+        &action_cols_in,
+        &action_split_in,
+        &action_div_in,
+    ) {
+        (None, None, None, None) => None,
+        (Some(d), Some(c), Some(s), Some(v)) if split.is_empty() && dividend.is_empty() => {
+            Some((d.as_slice()?, c.as_slice()?, s.as_slice()?, v.as_slice()?))
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "actions: pass either dense or all four sparse columns",
+            ));
+        }
+    };
     let result = py.detach(|| -> Result<_, &'static str> {
         if validate && validate::any_bad(price, Domain::PositiveOrNan) {
             return Err("exec_price: expected finite positive values or NaN");
@@ -906,22 +932,35 @@ fn prepare_market<'py>(
         // Fused delist scan; defer reporting invalid delist bytes until after
         // split/cash_div checks so per-field error precedence stays unchanged.
         let (first, bad_delist) = validate::scan_delist(delist, t, n, validate);
-        let (indptr, cols) =
-            validate::action_index_checked(split, dividend, &first, t, n, validate)?;
+        let extracted;
+        let (d, c, s, v) = if let Some(rows) = sparse {
+            rows
+        } else {
+            extracted = validate::extract_actions(split, dividend, t, n, false, false)?;
+            (
+                extracted.days.as_slice(),
+                extracted.cols.as_slice(),
+                extracted.splits.as_slice(),
+                extracted.dividends.as_slice(),
+            )
+        };
+        let index = validate::action_index(d, c, s, v, &first, t, validate)?;
         if bad_delist {
             return Err("delist: expected boolean values 0 or 1");
         }
         if validate && validate::any_nonbool(can_short) {
             return Err("can_short: expected boolean values 0 or 1");
         }
-        Ok((first, first_close, indptr, cols))
+        Ok((first, first_close, index))
     });
-    let (first, first_close, indptr, cols) = result.map_err(PyValueError::new_err)?;
+    let (first, first_close, index) = result.map_err(PyValueError::new_err)?;
     Ok((
         first.into_pyarray(py),
         first_close.into_pyarray(py),
-        indptr.into_pyarray(py),
-        cols.into_pyarray(py),
+        index.indptr.into_pyarray(py),
+        index.cols.into_pyarray(py),
+        index.splits.into_pyarray(py),
+        index.dividends.into_pyarray(py),
     ))
 }
 
@@ -1029,8 +1068,9 @@ fn validate_futures(
     multiplier: PyReadonlyArray1<'_, f64>,
     expiry: PyReadonlyArray1<'_, i64>,
     settlement: PyReadonlyArray2<'_, f64>,
-    split: PyReadonlyArray2<'_, f64>,
-    dividend: PyReadonlyArray2<'_, f64>,
+    action_cols: PyReadonlyArray1<'_, i64>,
+    split: PyReadonlyArray1<'_, f64>,
+    dividend: PyReadonlyArray1<'_, f64>,
     delist: PyReadonlyArray2<'_, u8>,
     rates: Vec<(String, PyReadonlyArray2<'_, f64>)>,
 ) -> PyResult<()> {
@@ -1048,10 +1088,12 @@ fn validate_futures(
     if kind.len() != n || multiplier.len() != n || expiry.len() != n {
         return Err(PyValueError::new_err("invalid futures argument lengths"));
     }
-    for a in [split, dividend] {
-        if !a.is_empty() && a.len() != t * n {
-            return Err(PyValueError::new_err("invalid panel length"));
-        }
+    let action_cols = action_cols.as_slice()?;
+    if action_cols.len() != split.len()
+        || action_cols.len() != dividend.len()
+        || action_cols.iter().any(|&c| c < 0 || c as usize >= n)
+    {
+        return Err(PyValueError::new_err("invalid corporate-action columns"));
     }
     if !delist.is_empty() && delist.len() != t * n {
         return Err(PyValueError::new_err("invalid mask length"));
@@ -1076,11 +1118,17 @@ fn validate_futures(
         if validate::any_in_columns(settlement, n, &columns, |x: f64| !x.is_finite() || x <= 0.0) {
             return Some("settlement: futures columns require finite positive prices".into());
         }
-        if !split.is_empty() && validate::any_in_columns(split, n, &columns, |x: f64| x != 1.0) {
+        if action_cols
+            .iter()
+            .zip(split)
+            .any(|(&c, &s)| kind[c as usize] != 0 && s != 1.0)
+        {
             return Some("split: futures columns cannot have corporate actions".into());
         }
-        if !dividend.is_empty()
-            && validate::any_in_columns(dividend, n, &columns, |x: f64| x != 0.0)
+        if action_cols
+            .iter()
+            .zip(dividend)
+            .any(|(&c, &d)| kind[c as usize] != 0 && d != 0.0)
         {
             return Some("cash_div: futures columns cannot have corporate actions".into());
         }
@@ -1151,6 +1199,8 @@ struct Simulator {
     first_close: Vec<i64>,
     indptr: Vec<i64>,
     cols: Vec<i64>,
+    action_split: Vec<f64>,
+    action_div: Vec<f64>,
     kind: Vec<u8>,
     multiplier: Vec<f64>,
     expiry: Vec<i64>,
@@ -1192,6 +1242,8 @@ macro_rules! with_market {
             first_close,
             indptr,
             cols,
+            action_split,
+            action_div,
             kind,
             multiplier,
             expiry,
@@ -1315,6 +1367,8 @@ macro_rules! with_market {
             first_close,
             indptr,
             cols,
+            action_split,
+            action_div,
             kind,
             multiplier,
             expiry,
@@ -1456,11 +1510,7 @@ impl Simulator {
         scalars: Vec<f64>,
         flags: Vec<bool>,
         first_delist: PyReadonlyArray1<'py, i64>,
-        actions: (
-            PyReadonlyArray1<'py, i64>,
-            PyReadonlyArray1<'py, i64>,
-            PyReadonlyArray1<'py, i64>,
-        ),
+        actions: PreparedActions<'py>,
         future: FutureSpec<'py>,
         target_kind_code: u8,
         context: (bool, bool),
@@ -1502,6 +1552,8 @@ impl Simulator {
             first_close: actions.2.as_slice()?.to_vec(),
             indptr: actions.0.as_slice()?.to_vec(),
             cols: actions.1.as_slice()?.to_vec(),
+            action_split: actions.3.as_slice()?.to_vec(),
+            action_div: actions.4.as_slice()?.to_vec(),
             future_mask: kind.iter().map(|&x| x != 0).collect(),
             kind,
             multiplier: future.1.as_slice()?.to_vec(),
@@ -2031,6 +2083,8 @@ fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_batch, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch_summary, m)?)?;
     m.add_function(wrap_pyfunction!(prepare_market, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_actions, m)?)?;
+    m.add_function(wrap_pyfunction!(replace_nan, m)?)?;
     m.add_function(wrap_pyfunction!(validate_ohlc, m)?)?;
     m.add_function(wrap_pyfunction!(from_dense, m)?)?;
     m.add_function(wrap_pyfunction!(validate_futures, m)?)?;

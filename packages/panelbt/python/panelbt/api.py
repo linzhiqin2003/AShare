@@ -26,8 +26,7 @@ from .models import (
     Rules,
     SummaryBatchResult,
     Targets,
-    Trade,
-    TradeReason,
+    TradesTable,
     array,
     vector,
 )
@@ -264,8 +263,14 @@ def _prepare(
     ef, eb = np.empty((0, 0)), np.empty((0, 0), bool)
     floats = [
         getattr(market, k) if getattr(market, k) is not None else ef
-        for k in ("exec_price", "close", "volume", "split", "cash_div")
+        for k in ("exec_price", "close", "volume")
     ]
+    # Dense action inputs remain in these slots for legacy snapshot fingerprints.
+    floats += (
+        [ef, ef]
+        if market.actions is not None
+        else [ef if a is None else a for a in (market.split, market.cash_div)]
+    )
     slip = _panel(costs.slippage, t, n, "slippage")
     if (slip >= 1).any():
         raise ValueError("slippage: expected < 1")
@@ -312,7 +317,11 @@ def _prepare(
     ]
     if not isinstance(config.reinvest_dividends, bool):
         raise ValueError("reinvest_dividends: expected bool")
-    if config.reinvest_dividends:
+    if config.records_positions != config.record_trades:
+        flags.extend(
+            (market.crypto_spot, config.reinvest_dividends, config.records_positions)
+        )
+    elif config.reinvest_dividends:
         flags.extend((market.crypto_spot, True))
     elif market.crypto_spot:
         flags.append(True)
@@ -372,7 +381,13 @@ def _prepare(
         scalars,
         flags,
         market.first_delist,
-        (market.action_indptr, market.action_cols, market.first_close),
+        (
+            market.action_indptr,
+            market.action_cols,
+            market.first_close,
+            market.action_split,
+            market.action_div,
+        ),
         futures,
     )
 
@@ -392,20 +407,6 @@ def _rule_args(market: Market, targets: Sequence[Targets], config: Config):
 
 def _validated(market: Market, targets: Sequence[Targets]) -> bool:
     return market.validated and all(x.validated for x in targets)
-
-
-def _trades(raw: dict[str, Any]):
-    if raw["trades"] is None:
-        return None
-    if raw.get("trades_built"):
-        return raw["trades"]
-    if not raw["reasons"]:
-        return [Trade(*x) for x in raw["trades"]]
-    reasons = dict(raw["reasons"])
-    return [
-        Trade(*x, TradeReason(reasons[k])) if k in reasons else Trade(*x)
-        for k, x in enumerate(raw["trades"])
-    ]
 
 
 def _diagnostics(raw: dict[str, Any]) -> dict:
@@ -433,7 +434,7 @@ def _result(
         wallet_balance=raw.get("wallet_balance"),
         unrealized=raw.get("unrealized"),
         positions=raw["positions"],
-        trades=_trades(raw),
+        trades=TradesTable(*raw["trades"]) if raw["trades"] is not None else None,
         delist_events=[DelistEvent(*x) for x in raw["events"]],
         diagnostics=_diagnostics(raw),
         coverage=dict(
@@ -506,6 +507,7 @@ def run_batch(
         bool(market.futures and market.futures.has_crypto),
         bool(market.futures and market.futures.liquidation),
         config.initial_cash,
+        record_positions=config.records_positions,
     )
 
 
@@ -556,24 +558,17 @@ def run_batch_summary(
     )
 
 
-def _batch_trades(trades_list, reasons_list):
-    out = []
-    for raw_trades, raw_reasons in zip(trades_list, reasons_list, strict=True):
-        if not raw_reasons:
-            out.append([Trade(*x) for x in raw_trades])
-        else:
-            reasons = dict(raw_reasons)
-            out.append(
-                [
-                    Trade(*x, TradeReason(reasons[k])) if k in reasons else Trade(*x)
-                    for k, x in enumerate(raw_trades)
-                ]
-            )
-    return out
-
-
 def _batch_result(
-    raw, t, n, record, validated=True, crypto=False, wallet=False, initial_cash=None
+    raw,
+    t,
+    n,
+    record,
+    validated=True,
+    crypto=False,
+    wallet=False,
+    initial_cash=None,
+    *,
+    record_positions=None,
 ):
     metrics = METRICS + (CRYPTO_METRICS if crypto else ())
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
@@ -595,13 +590,9 @@ def _batch_result(
             unrealized=raw.get("unrealized")
             if "unrealized" in raw
             else (np.empty((0, t)) if wallet else None),
-            positions=raw["positions"] if record else None,
-            trades=(
-                raw["trades"]
-                if raw.get("trades_built")
-                else _batch_trades(raw["trades"], raw["reasons"])
-            )
-            if record
+            positions=raw["positions"],
+            trades=[TradesTable(*row) for row in raw["trades"]]
+            if raw["trades"] is not None
             else None,
             diagnostics={key: counts[:, i] for i, key in enumerate(COUNTERS)}
             | (
@@ -622,7 +613,9 @@ def _batch_result(
             inputs_validated=validated,
             initial_cash=initial_cash,
         )
-    if not record:
+    if record_positions is None:
+        record_positions = record
+    if not record and not record_positions:
         # Assemble one contiguous daily tensor without K intermediate Results.
         tensor = (
             np.stack([x["daily"] for x in raw])
@@ -700,7 +693,7 @@ def _batch_result(
         positions=(
             np.stack([x.positions for x in results]) if results else np.empty((0, t, n))
         )
-        if record
+        if record_positions
         else None,
         trades=[x.trades for x in results] if record else None,
         delist_events=[x.delist_events for x in results],

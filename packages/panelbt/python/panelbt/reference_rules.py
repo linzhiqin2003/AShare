@@ -84,10 +84,9 @@ class RulesEngine(Engine):
     def execute(self, i, q, day, rebalance, forced):
         before = self.quantities[i]
         raw = self.raw(i, day)
-        trades = None if self.trades is None else len(self.trades)
         super().execute(i, q, day, rebalance, forced)
         after = self.quantities[i]
-        if trades is not None and self.reason != "rebalance":
+        if self.trades is not None and self.reason != "rebalance":
             self.trades[-1] = replace(
                 self.trades[-1], reason=TradeReason[self.reason.upper()]
             )

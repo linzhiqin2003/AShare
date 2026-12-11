@@ -210,183 +210,176 @@ pub fn scan_close(
     }
 }
 
-/// Row-major CSR of cells with a split, a dividend or the first delist row.
-pub fn action_index(
-    split: &[f64],
-    dividend: &[f64],
-    first: &[i64],
-    t: usize,
-    n: usize,
-) -> (Vec<i64>, Vec<i64>) {
-    action_index_checked(split, dividend, first, t, n, false).unwrap()
+/// Sorted non-neutral corporate actions, before union with first delist dates.
+#[derive(Debug, Default)]
+pub struct ActionRows {
+    pub days: Vec<i64>,
+    pub cols: Vec<i64>,
+    pub splits: Vec<f64>,
+    pub dividends: Vec<f64>,
 }
 
-/// Single-pass parallel corporate-action CSR builder, optionally validating
-/// `split` (`Positive`) and `dividend` (`Nonnegative`) in the same pass.
-pub fn action_index_checked(
+fn check_action_values(splits: &[f64], dividends: &[f64]) -> Result<(), &'static str> {
+    if splits.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+        return Err("split: expected finite positive values");
+    }
+    if dividends.iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err("cash_div: expected finite nonnegative values");
+    }
+    Ok(())
+}
+
+/// Scan contiguous row blocks in parallel. Only event cells leave each worker.
+pub fn extract_actions(
     split: &[f64],
     dividend: &[f64],
-    first: &[i64],
     t: usize,
     n: usize,
+    nan_as_none: bool,
     validate: bool,
-) -> Result<(Vec<i64>, Vec<i64>), &'static str> {
-    let delisted = first.iter().any(|&d| (d as usize) < t);
-    if split.is_empty() && dividend.is_empty() {
-        if !delisted {
-            return Ok((vec![0; t + 1], Vec::new()));
-        }
-        // Delist-only fast path: O(N + T) instead of dense scans.
-        let mut counts = vec![0usize; t];
-        for &d in first {
-            if (d as usize) < t {
-                counts[d as usize] += 1;
-            }
-        }
-        let mut indptr = Vec::with_capacity(t + 1);
-        indptr.push(0i64);
-        let mut total = 0usize;
-        for &c in &counts {
-            total += c;
-            indptr.push(total as i64);
-        }
-        let mut cols = vec![0i64; total];
-        let mut cursor: Vec<usize> = indptr[..t].iter().map(|&p| p as usize).collect();
-        for (i, &d) in first.iter().enumerate() {
-            if (d as usize) < t {
-                let pos = cursor[d as usize];
-                cols[pos] = i as i64;
-                cursor[d as usize] = pos + 1;
-            }
-        }
-        return Ok((indptr, cols));
+) -> Result<ActionRows, &'static str> {
+    if n == 0 || (split.is_empty() && dividend.is_empty()) {
+        return Ok(ActionRows::default());
     }
-    let has_split = !split.is_empty();
-    let has_div = !dividend.is_empty();
-    let mut day_has_delist = vec![false; t];
-    if delisted {
-        for &d in first {
-            if (d as usize) < t {
-                day_has_delist[d as usize] = true;
-            }
-        }
-    }
-    let block_rows = (t / (rayon::current_num_threads() * 4).max(1)).max((CHUNK / n.max(1)).max(1));
-    let n_blocks = t.div_ceil(block_rows);
-    let scan_block = |b: usize| -> (bool, bool, Vec<usize>, Vec<i64>) {
-        let start_day = b * block_rows;
-        let end_day = (start_day + block_rows).min(t);
-        let mut counts = Vec::with_capacity(end_day - start_day);
-        let mut cols = Vec::new();
-        let mut bad_split = false;
-        let mut bad_div = false;
-        for (day, &has_del) in day_has_delist
-            .iter()
-            .enumerate()
-            .take(end_day)
-            .skip(start_day)
-        {
+    let block_rows = (CHUNK / n).max(1);
+    let scan = |rows: std::ops::Range<usize>| {
+        let mut out = ActionRows::default();
+        for day in rows {
             let base = day * n;
-            let day_i64 = day as i64;
-            let mut cnt = 0usize;
-            if has_split && has_div {
-                let s_row = &split[base..base + n];
-                let d_row = &dividend[base..base + n];
-                if !has_del {
-                    for i in 0..n {
-                        let sv = s_row[i];
-                        let dv = d_row[i];
-                        if sv != 1.0 || dv != 0.0 {
-                            if validate {
-                                if !sv.is_finite() || sv <= 0.0 {
-                                    bad_split = true;
-                                }
-                                if !dv.is_finite() || dv < 0.0 {
-                                    bad_div = true;
-                                }
-                            }
-                            cols.push(i as i64);
-                            cnt += 1;
-                        }
-                    }
+            for col in 0..n {
+                let s = if split.is_empty() {
+                    1.0
                 } else {
-                    for i in 0..n {
-                        let sv = s_row[i];
-                        let dv = d_row[i];
-                        let act = sv != 1.0 || dv != 0.0;
-                        if act || first[i] == day_i64 {
-                            if validate && act {
-                                if !sv.is_finite() || sv <= 0.0 {
-                                    bad_split = true;
-                                }
-                                if !dv.is_finite() || dv < 0.0 {
-                                    bad_div = true;
-                                }
-                            }
-                            cols.push(i as i64);
-                            cnt += 1;
-                        }
-                    }
-                }
-            } else if has_split {
-                let s_row = &split[base..base + n];
-                for (i, &sv) in s_row.iter().enumerate() {
-                    if sv != 1.0 {
-                        if validate && (!sv.is_finite() || sv <= 0.0) {
-                            bad_split = true;
-                        }
-                        cols.push(i as i64);
-                        cnt += 1;
-                    } else if has_del && first[i] == day_i64 {
-                        cols.push(i as i64);
-                        cnt += 1;
-                    }
-                }
-            } else {
-                let d_row = &dividend[base..base + n];
-                for (i, &dv) in d_row.iter().enumerate() {
-                    if dv != 0.0 {
-                        if validate && (!dv.is_finite() || dv < 0.0) {
-                            bad_div = true;
-                        }
-                        cols.push(i as i64);
-                        cnt += 1;
-                    } else if has_del && first[i] == day_i64 {
-                        cols.push(i as i64);
-                        cnt += 1;
-                    }
+                    split[base + col]
+                };
+                let d = if dividend.is_empty() {
+                    0.0
+                } else {
+                    dividend[base + col]
+                };
+                let s = if nan_as_none && s.is_nan() { 1.0 } else { s };
+                let d = if nan_as_none && d.is_nan() { 0.0 } else { d };
+                if s != 1.0 || d != 0.0 {
+                    out.days.push(day as i64);
+                    out.cols.push(col as i64);
+                    out.splits.push(s);
+                    out.dividends.push(d);
                 }
             }
-            counts.push(cnt);
         }
-        (bad_split, bad_div, counts, cols)
+        out
     };
-    let blocks: Vec<_> = if t * n <= SERIAL {
-        (0..n_blocks).map(scan_block).collect()
+    let out = if t * n <= SERIAL {
+        scan(0..t)
     } else {
-        (0..n_blocks).into_par_iter().map(scan_block).collect()
+        let blocks: Vec<_> = (0..t.div_ceil(block_rows))
+            .into_par_iter()
+            .map(|b| scan(b * block_rows..((b + 1) * block_rows).min(t)))
+            .collect();
+        let mut out = ActionRows::default();
+        for block in blocks {
+            out.append(block);
+        }
+        out
     };
     if validate {
-        if blocks.iter().any(|b| b.0) {
-            return Err("split: expected finite positive values");
+        check_action_values(&out.splits, &out.dividends)?;
+    }
+    Ok(out)
+}
+
+impl ActionRows {
+    fn append(&mut self, mut other: Self) {
+        self.days.append(&mut other.days);
+        self.cols.append(&mut other.cols);
+        self.splits.append(&mut other.splits);
+        self.dividends.append(&mut other.dividends);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ActionIndex {
+    pub indptr: Vec<i64>,
+    pub cols: Vec<i64>,
+    pub splits: Vec<f64>,
+    pub dividends: Vec<f64>,
+}
+
+/// Merge sorted events and per-day delists without scanning neutral price cells.
+pub fn action_index(
+    days: &[i64],
+    cols: &[i64],
+    splits: &[f64],
+    dividends: &[f64],
+    first: &[i64],
+    t: usize,
+    validate: bool,
+) -> Result<ActionIndex, &'static str> {
+    if [cols.len(), splits.len(), dividends.len()]
+        .iter()
+        .any(|&l| l != days.len())
+    {
+        return Err("actions: columns must have equal lengths");
+    }
+    let mut previous = None;
+    for (&day, &col) in days.iter().zip(cols) {
+        if day < 0
+            || day as usize >= t
+            || col < 0
+            || col as usize >= first.len()
+            || previous.is_some_and(|p| p >= (day, col))
+        {
+            return Err("actions: expected in-bounds, strictly ordered (day, col) indices");
         }
-        if blocks.iter().any(|b| b.1) {
-            return Err("cash_div: expected finite nonnegative values");
+        previous = Some((day, col));
+    }
+    if validate {
+        check_action_values(splits, dividends)?;
+    }
+    if days.is_empty() && first.iter().all(|&day| day as usize >= t) {
+        return Ok(ActionIndex {
+            indptr: vec![0; t + 1],
+            ..ActionIndex::default()
+        });
+    }
+    let mut delists = vec![Vec::new(); t];
+    for (col, &day) in first.iter().enumerate() {
+        if (day as usize) < t {
+            delists[day as usize].push(col as i64);
         }
     }
-    let total: usize = blocks.iter().map(|b| b.3.len()).sum();
-    let mut indptr = Vec::with_capacity(t + 1);
-    let mut cols = Vec::with_capacity(total);
-    indptr.push(0i64);
-    let mut acc = 0usize;
-    for (_, _, counts, bcols) in blocks {
-        for c in counts {
-            acc += c;
-            indptr.push(acc as i64);
+    let mut index = ActionIndex::default();
+    let mut event = 0;
+    index.indptr.push(0);
+    for (day, delist) in delists.iter().enumerate() {
+        let mut delist = delist.iter().copied().peekable();
+        while days.get(event) == Some(&(day as i64)) || delist.peek().is_some() {
+            let col = if days.get(event) == Some(&(day as i64)) {
+                if splits[event] == 1.0 && dividends[event] == 0.0 {
+                    event += 1;
+                    continue;
+                }
+                cols[event]
+            } else {
+                i64::MAX
+            };
+            let next = col.min(delist.peek().copied().unwrap_or(i64::MAX));
+            let (s, d) = if col == next {
+                event += 1;
+                (splits[event - 1], dividends[event - 1])
+            } else {
+                (1.0, 0.0)
+            };
+            if delist.peek() == Some(&next) {
+                delist.next();
+            }
+            index.cols.push(next);
+            index.splits.push(s);
+            index.dividends.push(d);
         }
-        cols.extend_from_slice(&bcols);
+        index.indptr.push(index.cols.len() as i64);
     }
-    Ok((indptr, cols))
+    Ok(index)
 }
 
 /// Parallel single-pass validation of optional OHLC bar panels (`open`, `high`, `low`).
@@ -749,7 +742,10 @@ mod tests {
         let first = first_delist(&[0, 0, 1, 0, 1, 1], t, n);
         assert_eq!(first, vec![1, 2]);
         let split = [1.0, 2.0, 1.0, 1.0, 1.0, 1.0];
-        let (p, c) = action_index(&split, &[], &first, t, n);
+        let a = extract_actions(&split, &[], t, n, false, true).unwrap();
+        let index =
+            action_index(&a.days, &a.cols, &a.splits, &a.dividends, &first, t, true).unwrap();
+        let (p, c) = (index.indptr, index.cols);
         assert_eq!(p, vec![0, 1, 2, 3]);
         assert_eq!(c, vec![1, 0, 1]);
     }
@@ -782,7 +778,8 @@ mod tests {
         assert_eq!(fd, vec![2, 1, 4]);
 
         // Delist-only fast path matches sorted CSR.
-        let (dp, dc) = action_index_checked(&[], &[], &[2, 0, 2], t, n, true).unwrap();
+        let index = action_index(&[], &[], &[], &[], &[2, 0, 2], t, true).unwrap();
+        let (dp, dc) = (index.indptr, index.cols);
         assert_eq!(dp, vec![0, 1, 1, 3, 3]);
         assert_eq!(dc, vec![1, 0, 2]);
 
@@ -790,7 +787,7 @@ mod tests {
         let bad_s = [0.0, 1.0];
         let bad_d = [-1.0, 0.0];
         assert_eq!(
-            action_index_checked(&bad_s, &bad_d, &[1, 1], 1, 2, true).unwrap_err(),
+            extract_actions(&bad_s, &bad_d, 1, 2, false, true).unwrap_err(),
             "split: expected finite positive values"
         );
 

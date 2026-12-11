@@ -6,6 +6,7 @@ import hashlib
 from collections import namedtuple
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import product
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ from .models import (
     IntArray,
     Market,
     Result,
+    _ActionColumn,
     _LegacyWalletResult,
     _MissingWallet,
     _target_kind,
@@ -55,6 +57,9 @@ def _market_digest(arrays, n: int, full: bool) -> bytes:
     h = hashlib.blake2b(digest_size=16)
     h.update(b"full" if full else b"sample")
     for a in arrays:
+        if isinstance(a, _ActionColumn):
+            _hash_dense_action(h, a, full)
+            continue
         flat = np.ascontiguousarray(a).reshape(-1)
         h.update(f"{np.shape(a)}{flat.dtype.str}".encode())
         if full:
@@ -64,6 +69,31 @@ def _market_digest(arrays, n: int, full: bool) -> bytes:
         h.update(memoryview(flat[-n:]).cast("B"))
         h.update(flat[:: max(1, flat.size // _SAMPLE)].tobytes())
     return h.digest()
+
+
+def _hash_dense_action(h, column, full):
+    """Reproduce an old dense-panel digest from sparse events in bounded space."""
+    a = column.actions
+    t, n = a.shape
+    size = t * n
+    cells = a.days * n + a.cols
+    values = getattr(a, column.name)
+    neutral = 1.0 if column.name == "split" else 0.0
+    h.update(f"{a.shape}{values.dtype.str}".encode())
+    ranges = (
+        ((0, size, 1),)
+        if full
+        else ((0, n, 1), (size - n, size, 1), (0, size, max(1, size // _SAMPLE)))
+    )
+    for start, stop, stride in ranges:
+        for left in range(start, stop, _SAMPLE * stride):
+            right = min(stop, left + _SAMPLE * stride)
+            chunk = np.full(len(range(left, right, stride)), neutral)
+            lo, hi = cells.searchsorted((left, right))
+            offsets = cells[lo:hi] - left
+            sampled = offsets % stride == 0
+            chunk[offsets[sampled] // stride] = values[lo:hi][sampled]
+            h.update(chunk)
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +266,19 @@ class Simulator:
         rules = _rules(market, config.rules, False)
         panels = [*floats, *masks, *futures[3]] + (list(rules[0][:3]) if rules else [])
         # Market panels are immutable read-only views, so digest lazily on snapshot/load.
+        # Fingerprint the effective events, independent of dense or sparse input.
+        self._legacy_panels = panels
+        panels = list(panels)
+        panels[3:5] = [np.empty((0, 0))] * 2
+        if market.action_cols.size:
+            panels.extend(
+                (
+                    market.action_indptr,
+                    market.action_cols,
+                    market.action_split,
+                    market.action_div,
+                )
+            )
         self._digest_spec = (panels, market.shape[1], fingerprint == "full")
         self._digest_cache: bytes | None = None
         self._args = (
@@ -448,7 +491,36 @@ class Simulator:
         snapshot was taken.
         """
         sim = cls(market, costs, config, kind=kind, fingerprint=fingerprint)
-        sim._core.load(bytes(snapshot), sim._get_digest())
+        try:
+            sim._core.load(bytes(snapshot), sim._get_digest())
+        except ValueError as exc:
+            if "market shape, account type or settings differ" not in str(exc):
+                raise
+            # Earlier PBTSTEP2/3/4 headers used the supplied dense panels.
+            original = sim._legacy_panels
+            split, div = [original[3]], [original[4]]
+            if market.actions is not None:
+                # Older markets could omit either neutral panel entirely.
+                split, div = [market.split], [market.cash_div]
+                if np.all(market.actions.split == 1.0):
+                    split.append(original[3])
+                if np.all(market.actions.cash_div == 0.0):
+                    div.append(original[4])
+            panels = list(original)
+            for panels[3], panels[4] in product(split, div):
+                digest = _market_digest(panels, market.shape[1], fingerprint == "full")
+                try:
+                    sim._core.load(bytes(snapshot), digest)
+                    # Retain the verified historical header when re-saving a legacy snapshot.
+                    sim._digest_cache = digest
+                    break
+                except ValueError as legacy_error:
+                    if "market shape, account type or settings differ" not in str(
+                        legacy_error
+                    ):
+                        raise
+            else:
+                raise
         sim._legacy_wallet = bool(
             market.futures
             and market.futures.liquidation is not None

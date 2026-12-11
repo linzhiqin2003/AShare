@@ -448,7 +448,7 @@ class WalletOracle:
             wallet_balance=self.money if f is not None else None,
             unrealized=equity - self.money if f is not None else None,
             entry=self.entry.copy(),
-            positions=self.position.copy(),
+            positions=self.position.copy() if self.config.records_positions else None,
             bankrupt=self.bankrupt,
         )
         self.records.append(self.current)
