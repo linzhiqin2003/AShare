@@ -132,6 +132,8 @@ result = bt.run(market, targets, costs, config)
 results = bt.run_batch(market, [targets_1, targets_2, ...], costs, config, threads=0)
 ```
 
+`run_batch_summary` 在逐日结算时更新最大回撤和收益合计，只返回各策略的摘要。样本标准差使用同一份日收益按原顺序做第二遍计算，以保持既有数值结果。
+
 目标权重用稀疏结构传入：调仓日下标、每个调仓日的（列号，权重）列表。原因是批量回测时，一千组稠密的 T×N 权重矩阵放不进内存。`Targets.from_dense` 约定：整行 NaN 表示当日不调仓，其余行里的 NaN 当作 0。支持 `kind="shares"` 直接给目标股数。负目标需要 `Config(margin=MarginModel(allow_short=True, ...))`；只做多现金账户仍拒绝负目标和权重和超过 1 的计划。
 
 `result` 包含逐日的净值、现金、换手、分项成本（佣金、税、其他费用、滑点、冲击）、受限未成交的笔数，以及可选的持仓和成交明细。
