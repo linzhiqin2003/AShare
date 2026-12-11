@@ -18,6 +18,7 @@ from .fundamental import (
     cross_sectional_bias,
     estimate_covariances,
     exposures_at,
+    exposures_batch,
 )
 from .kernels import exp_weights
 from .model import RiskModel
@@ -26,6 +27,7 @@ from .specific import SpecificMoments
 from .statistical import statistical_model
 from .window import ResidualWindow
 
+_DEFAULT_EXPOSURES_AT = exposures_at
 CACHE_SCHEMA = 3
 
 
@@ -46,10 +48,7 @@ MAX_THREADS = 256
 def default_threads():
     """ASHARE_RISK_THREADS，否则取性能核数（Apple 芯片的能效核不计）或 CPU 数，最多 8。
 
-    上限的理由：暴露计算里有一部分持 GIL，P-007 实测超过性能核数后反而变慢；
-    其中的 `np.linalg.lstsq` 走 BLAS/LAPACK，库自己可能再开线程（OpenBLAS、MKL 的
-    OMP/OPENBLAS_NUM_THREADS），总线程数约为两者之积。服务器上要开更多线程时，
-    同时把 BLAS 线程设成 1。环境变量为空串时按未设置处理。
+    批量暴露在 Rust 中按日并行。环境变量为空串时按未设置处理。
     """
     value = os.environ.get("ASHARE_RISK_THREADS")
     if value:
@@ -115,9 +114,11 @@ def _row_parts(source, external, day):
             value = np.ascontiguousarray(source[field][day])
         except KeyError:
             continue
-        yield field.encode() + value.dtype.str.encode() + value.tobytes()
+        yield field.encode()
+        yield value.dtype.str.encode()
+        yield memoryview(value)
     if external is not None:
-        yield np.ascontiguousarray(external[day]).tobytes()
+        yield memoryview(np.ascontiguousarray(external[day]))
 
 
 def _row_digests(source, external, days, threads):
@@ -313,6 +314,17 @@ def model_series(
 
     def exposure_batch(days):
         """滚动描述子按日顺序递推（有状态），其余各天独立，交给线程池。"""
+        if exposures_at is _DEFAULT_EXPOSURES_AT:
+            return exposures_batch(
+                source,
+                days,
+                c,
+                external,
+                external_names,
+                listing_ages,
+                rolling.batch(days, threads),
+                threads,
+            )
         descriptors = _Precomputed({day: rolling.at(day) for day in days})
         if threads == 1 or len(days) < 2:
             return [exposure_for(day, descriptors) for day in days]
@@ -331,6 +343,17 @@ def model_series(
     def cached_exposure(day):
         if kind == "statistical" and day >= c.min_descriptor_days:
             return statistical_for(day).B
+        if day < rolling.day:
+            # 已经备好一整批时补读历史 B，不能改写即将保存的批末检查点。
+            return exposures_at(
+                source,
+                returns,
+                day,
+                c,
+                external,
+                external_names,
+                listing_ages=listing_ages,
+            )[0]
         return exposure_for(day)[0]
 
     closing = failed = False

@@ -50,10 +50,6 @@ def ew_covariance(returns, half_life=252.0, lags=0):
 def factor_covariance(
     returns, vol_half_life=84.0, corr_half_life=504.0, vol_lags=5, corr_lags=2
 ):
-    from .kernels import psd
-
-    corr = ew_covariance(returns, corr_half_life, corr_lags)
-    sd = np.sqrt(np.maximum(np.diag(corr), 1e-30))
-    corr /= np.outer(sd, sd)
-    vol = np.sqrt(ew_variance(returns, vol_half_life, vol_lags))
-    return psd(corr * np.outer(vol, vol))
+    return portopt.factor_covariance(
+        returns, vol_half_life, corr_half_life, vol_lags, corr_lags
+    )

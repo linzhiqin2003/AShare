@@ -3,6 +3,8 @@
 import numpy as np
 
 from . import _core
+from ._core import SpecificMomentsEngine as SpecificMomentsEngine
+from ._rolling import rolling_descriptors_batch as rolling_descriptors_batch
 
 
 def available_threads():
@@ -193,3 +195,154 @@ def solve_many(p, qs, a, bs, cones, tolerance=1e-9, threads=0):
         raise ValueError("Expected nonempty finite batches")
     pp, _, aa, _, cc, tt = _problem(p, qs[0], a, bs[0], cones, tolerance)
     return _core.solve_many(pp, qs.tolist(), aa, bs.tolist(), cc, tt, _threads(threads))
+
+
+def factor_covariance(
+    returns, vol_half_life=84.0, corr_half_life=504.0, vol_lags=5, corr_lags=2
+):
+    """Combine EW Newey-West correlations and volatilities and project onto the PSD cone."""
+    x = _panel(returns)
+    return _core.factor_covariance(
+        x, vol_half_life, corr_half_life, vol_lags, corr_lags
+    ).reshape(x.shape[1], x.shape[1])
+
+
+def specific_variance(
+    base,
+    corr0,
+    corrnw,
+    count,
+    b,
+    cap,
+    estimation,
+    variance_floor,
+    cold_specific_variance,
+    structural_days,
+    shrinkage,
+):
+    """Fit structural specific volatility and shrink within stable cap deciles."""
+    base, corr0, corrnw, b, cap = (
+        np.ascontiguousarray(a, dtype=float) for a in (base, corr0, corrnw, b, cap)
+    )
+    d = _core.specific_variance(
+        base,
+        corr0,
+        corrnw,
+        np.ascontiguousarray(count, dtype=np.int64),
+        b,
+        cap,
+        np.ascontiguousarray(estimation, dtype=bool),
+        variance_floor,
+        cold_specific_variance,
+        structural_days,
+        shrinkage,
+    )
+    return d, base
+
+
+def exposures_batch(
+    total_mv,
+    is_listed,
+    is_suspended,
+    listing_ages,
+    industry,
+    industry_codes,
+    pb,
+    pe_ttm,
+    descriptors,
+    *,
+    min_listing_days=60,
+    min_descriptor_days=20,
+    winsor_mad=5.0,
+    external=None,
+    threads=0,
+):
+    """Return day-major exposures, estimation masks and positive capitalization.
+
+    Descriptors use the dictionary returned by rolling_descriptors_batch.
+    External columns follow the eight built-in styles.
+    """
+    cap = np.ascontiguousarray(total_mv, dtype=float)
+    t, n = cap.shape
+
+    def panel(value, dtype):
+        a = np.ascontiguousarray(value, dtype=dtype)
+        if a.shape != (t, n):
+            raise ValueError("Inconsistent exposure panel shape")
+        return a
+
+    codes = np.asarray(industry)
+    if codes.dtype.kind == "f":
+        codes = np.where(np.isfinite(codes) & (np.trunc(codes) == codes), codes, -1)
+    raw = np.empty((t, 8, n))
+    for j, name in enumerate(("beta", "hsigma", "dastd", "momentum", "cmra")):
+        raw[:, j] = panel(descriptors[name], float)
+    sums = descriptors["turnover_sum"]
+    counts = np.ascontiguousarray(descriptors["turnover_count"], dtype=np.int64)
+    if np.shape(sums) != (t, 3, n) or counts.shape != (t, 3, n):
+        raise ValueError("Invalid turnover descriptor shape")
+    raw[:, 5:] = sums
+    ex = (
+        np.empty((t, n, 0))
+        if external is None
+        else np.ascontiguousarray(external, dtype=float)
+    )
+    if ex.ndim != 3 or ex.shape[:2] != (t, n):
+        raise ValueError("Invalid external exposure shape")
+    b, est, cap = _core.exposures_batch(
+        cap,
+        panel(is_listed, bool),
+        panel(is_suspended, bool),
+        panel(listing_ages, np.int32),
+        panel(codes, np.int64),
+        industry_codes,
+        panel(pb, float),
+        panel(pe_ttm, float),
+        raw,
+        counts,
+        ex,
+        min_listing_days,
+        min_descriptor_days,
+        winsor_mad,
+        _threads(threads),
+    )
+    return (
+        b.reshape(t, n, 10 + len(industry_codes) + ex.shape[2]),
+        est.reshape(t, n),
+        cap.reshape(t, n),
+    )
+
+
+def exposures_at(
+    total_mv,
+    is_listed,
+    is_suspended,
+    listing_ages,
+    industry,
+    industry_codes,
+    pb,
+    pe_ttm,
+    descriptors,
+    *,
+    external=None,
+    **options,
+):
+    """Fit one cross-section using exposures_batch and return (B, estimation, cap)."""
+
+    def day(x):
+        return np.asarray(x)[None]
+
+    result = exposures_batch(
+        day(total_mv),
+        day(is_listed),
+        day(is_suspended),
+        day(listing_ages),
+        day(industry),
+        industry_codes,
+        day(pb),
+        day(pe_ttm),
+        {key: day(value) for key, value in descriptors.items()},
+        external=None if external is None else day(external),
+        **options,
+    )
+    return tuple(value[0] for value in result)

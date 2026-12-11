@@ -3,12 +3,10 @@
 from dataclasses import dataclass
 
 import numpy as np
+import portopt
 
 from .engine import ew_covariance, ew_variance, factor_covariance
-from .kernels import (
-    exp_weights,
-    psd,
-)
+from .kernels import psd
 from .window import WindowVariances
 
 STYLE_NAMES = (
@@ -286,6 +284,57 @@ def _log_excess(source, returns, start, end):
     return np.log1p(np.maximum(excess + rf, -0.999999999)) - np.log1p(rf)
 
 
+def exposures_batch(
+    source, days, c, external, external_names, listing_ages, descriptors, threads
+):
+    """同一批连续交易日共用滚动结果，每个截面的排序和浮点归约顺序固定。"""
+    rows = slice(days[0], days[-1] + 1)
+    names = ("country",) + industry_factor_names(c) + STYLE_NAMES
+    ex = None
+    if external is not None:
+        ex = np.asarray(external[rows], dtype=float)
+        if ex.shape != (len(days), listing_ages.shape[1], len(external_names)) or len(
+            set(external_names)
+        ) != len(external_names):
+            raise ValueError("external: 形状或名称错误")
+        names += tuple(external_names)
+    industry = np.asarray(source["industry"][rows])
+    if industry.dtype.kind not in "ibf" or not all(
+        isinstance(code, (int, np.integer)) and -(1 << 63) <= int(code) < 1 << 63
+        for code in c.industry_codes
+    ):
+        # 自定义数据源可用大整数或字符串行业编码，保留原始比较语义。
+        return [
+            _exposures_reference(
+                source,
+                day,
+                c,
+                external,
+                external_names,
+                listing_ages,
+                {name: value[j] for name, value in descriptors.items()},
+            )
+            for j, day in enumerate(days)
+        ]
+    b, est, cap = portopt.exposures_batch(
+        source["total_mv"][rows],
+        source["is_listed"][rows],
+        source["is_suspended"][rows],
+        listing_ages[rows],
+        industry,
+        c.industry_codes,
+        source["pb"][rows],
+        source["pe_ttm"][rows],
+        descriptors,
+        external=ex,
+        min_listing_days=c.min_listing_days,
+        min_descriptor_days=c.min_descriptor_days,
+        winsor_mad=c.winsor_mad,
+        threads=threads,
+    )
+    return [(b[j], names, est[j], cap[j]) for j in range(len(days))]
+
+
 def exposures_at(
     source,
     returns,
@@ -297,21 +346,31 @@ def exposures_at(
     listing_ages=None,
     rolling=None,
 ):
-    """day 收盘信息生成 B_day；外部暴露调用方须保证同样时点。"""
-    c = config
+    """day 收盘暴露；单日调用按与序列相同的顺序回放前缀。"""
+    from .rolling import RollingDescriptors
+
+    if listing_ages is None:
+        listing_ages = np.cumsum(
+            np.asarray(source["is_listed"][: day + 1], bool), axis=0, dtype=np.int32
+        )
+    if rolling is None:
+        rolling = RollingDescriptors(source, returns, config, listing_ages)
+    raw = {name: value[None] for name, value in rolling.at(day).items()}
+    return exposures_batch(
+        source, [day], config, external, external_names, listing_ages, raw, 1
+    )[0]
+
+
+def _exposures_reference(source, day, c, external, external_names, listing_ages, raw):
+    """以 NumPy 拟合一个截面，支持非整数行业标签。"""
     cap = np.asarray(source["total_mv"][day], dtype=float)
     raw_size = np.log(np.where(np.isfinite(cap) & (cap > 0), cap, np.nan))
     cap = np.where(np.isfinite(cap) & (cap > 0), cap, 1.0)
-    listed = np.asarray(source["is_listed"][: day + 1], dtype=bool)
-    ages = (
-        np.cumsum(listed, axis=0, dtype=np.int32)
-        if listing_ages is None
-        else listing_ages[: day + 1]
-    )
+    listed = np.asarray(source["is_listed"][day], bool)
     est = (
-        listed[-1]
-        & (ages[-1] >= c.min_listing_days)
-        & ~source["is_suspended"][day].astype(bool)
+        listed
+        & (listing_ages[day] >= c.min_listing_days)
+        & ~np.asarray(source["is_suspended"][day], bool)
     )
     est &= np.isfinite(source["total_mv"][day]) & (source["total_mv"][day] > 0)
     codes = np.asarray(source["industry"][day])
@@ -323,9 +382,7 @@ def exposures_at(
     inds[np.arange(len(cap)), group_ids] = True
     # 冷启动时只用于暴露标度，正式收益回归仍使用 est。
     scale_est = (
-        est
-        if est.any()
-        else (listed[-1] if listed[-1].any() else np.ones(len(cap), bool))
+        est if est.any() else (listed if listed.any() else np.ones(len(cap), bool))
     )
 
     def norm(v, size=None):
@@ -334,72 +391,9 @@ def exposures_at(
         )
 
     size = norm(raw_size)
-    start = max(1, day - c.beta_window + 1)
-    hist = returns[start : day + 1]
-    beta = np.full(len(cap), np.nan)
-    hsigma = beta.copy()
-    dastd = beta.copy()
-    cmra = beta.copy()
-    momentum = beta.copy()
-    if rolling is None and len(hist) >= 2:
-        prev_cap = np.asarray(source["total_mv"][start - 1 : day], dtype=float)
-        mvalid = np.isfinite(hist) & np.isfinite(prev_cap) & (prev_cap > 0)
-        prev_listed = source["is_listed"][start - 1 : day].astype(bool)
-        prev_suspended = source["is_suspended"][start - 1 : day].astype(bool)
-        mvalid &= (
-            prev_listed
-            & ~prev_suspended
-            & (ages[start - 1 : day] >= c.min_listing_days)
-        )
-        mw = np.where(mvalid, prev_cap, 0)
-        denom = mw.sum(axis=1)
-        market = np.divide(
-            (mw * np.nan_to_num(hist)).sum(axis=1),
-            denom,
-            out=np.zeros(len(hist)),
-            where=denom > 0,
-        )
-        valid = np.isfinite(hist) & (denom[:, None] > 0)
-        weights = exp_weights(len(hist), c.beta_half_life)[:, None] * valid
-        weights /= np.maximum(weights.sum(axis=0), 1e-30)
-        y = np.nan_to_num(hist)
-        mx = np.sum(weights * market[:, None], axis=0)
-        my = np.sum(weights * y, axis=0)
-        dx, dy = market[:, None] - mx, y - my
-        beta = np.sum(weights * dx * dy, axis=0) / np.maximum(
-            np.sum(weights * dx * dx, axis=0), 1e-30
-        )
-        hsigma = np.sqrt(np.sum(weights * (dy - dx * beta) ** 2, axis=0))
-        enough = valid.sum(axis=0) >= c.min_descriptor_days
-        for v in (beta, hsigma):
-            v[~enough] = np.nan
-    raw = None if rolling is None else rolling.at(day)
-    if raw is not None:
-        beta, hsigma, dastd, momentum, cmra = (
-            raw[name] for name in ("beta", "hsigma", "dastd", "momentum", "cmra")
-        )
-    vol_start = max(1, day - 251)
-    vol_hist = returns[vol_start : day + 1]
-    if len(vol_hist) >= 2:
-        if raw is None:
-            dastd = np.sqrt(ew_variance(vol_hist, 42))
-            dastd[np.isfinite(vol_hist).sum(axis=0) < c.min_descriptor_days] = np.nan
-        if raw is None and len(vol_hist) >= 252:
-            logs = _log_excess(source, returns, vol_start, day + 1)
-            cumulative = np.cumsum(logs[::-1], axis=0)[20::21]
-            # 累积 log 收益范围在大跌时也有定义；公开 A4 的二次 log 另见笔记。
-            cmra = np.max(cumulative, axis=0) - np.min(cumulative, axis=0)
-    end = day + 1 - c.momentum_skip
-    if raw is None and end > 1:
-        first = max(1, end - c.momentum_window)
-        mh = returns[first:end]
-        mw = exp_weights(len(mh), c.momentum_half_life)[:, None]
-        valid = np.isfinite(mh)
-        momentum = np.sum(
-            np.where(valid, _log_excess(source, returns, first, end), 0) * mw, axis=0
-        )
-        momentum /= np.maximum(np.sum(mw * valid, axis=0), 1e-30)
-        momentum[valid.sum(axis=0) < c.min_descriptor_days] = np.nan
+    beta, hsigma, dastd, momentum, cmra = (
+        raw[name] for name in ("beta", "hsigma", "dastd", "momentum", "cmra")
+    )
     beta, momentum = norm(beta, size), norm(momentum, size)
     residual = (
         0.74 * norm(dastd, size) + 0.16 * norm(cmra, size) + 0.10 * norm(hsigma, size)
@@ -408,24 +402,9 @@ def exposures_at(
         orthogonalize(residual, np.column_stack((size, beta)), cap, scale_est), size
     )
     nonlinear = norm(orthogonalize(size**3, size, cap, scale_est), size)
-    if raw is None:
-        turnover_start = max(0, day - 251)
-        turnover = np.asarray(
-            source["turnover_rate"][turnover_start : day + 1], dtype=float
-        )
-        turnover = np.where(
-            listed[turnover_start : day + 1] & np.isfinite(turnover) & (turnover >= 0),
-            turnover,
-            np.nan,
-        )
     liquidity = np.zeros(len(cap))
     for j, (window, weight) in enumerate(((21, 0.35), (63, 0.35), (252, 0.30))):
-        if raw is None:
-            h = turnover[-window:]
-            count = np.isfinite(h).sum(axis=0)
-            total_sum = np.nansum(h, axis=0)
-        else:
-            total_sum, count = raw["turnover_sum"][j], raw["turnover_count"][j]
+        total_sum, count = raw["turnover_sum"][j], raw["turnover_count"][j]
         # 完整历史等于公开公式的月/季/年分母；短史按可观测交易日折算。
         total = total_sum * 21 / np.maximum(count, 1)
         v = np.log(np.maximum(total, 1e-30))
@@ -493,48 +472,23 @@ def specific_variance(residuals, b, cap, config, estimation=None):
     if isinstance(residuals, WindowVariances):
         base, corr0, corrnw, count = residuals
     else:
-        base = ew_variance(residuals, c.specific_half_life)
-        corr0 = ew_variance(residuals, c.specific_corr_half_life)
-        corrnw = ew_variance(
-            residuals,
-            c.specific_corr_half_life,
-            min(c.specific_lags, len(residuals) - 1),
-        )
+        from .specific import direct_variances
+
+        base, corr0, corrnw = direct_variances(residuals, c)
         count = np.isfinite(residuals).sum(axis=0)
-    adjustment = np.divide(
-        corrnw, corr0, out=np.ones_like(corr0), where=corr0 > c.variance_floor
+    return portopt.specific_variance(
+        base,
+        corr0,
+        corrnw,
+        count,
+        b,
+        cap,
+        count > 0 if estimation is None else estimation,
+        c.variance_floor,
+        c.cold_specific_variance,
+        c.structural_days,
+        c.shrinkage,
     )
-    vol = np.sqrt(np.maximum(base * adjustment, c.variance_floor))
-    estimation = (
-        (count > 0) if estimation is None else np.asarray(estimation, dtype=bool)
-    )
-    estimation = estimation & np.isfinite(cap) & (cap > 0)
-    reliable = estimation & (count >= c.structural_days) & (base > c.variance_floor)
-    structural = np.full(len(cap), np.sqrt(c.cold_specific_variance))
-    if reliable.sum() >= 2:
-        # 对 log 特质波动做截面回归，以指数残差的均值校正反变换偏差。
-        rootw = np.sqrt(np.sqrt(cap[reliable]) / np.mean(np.sqrt(cap[reliable])))
-        coef = np.linalg.lstsq(
-            b[reliable] * rootw[:, None], np.log(vol[reliable]) * rootw, rcond=1e-12
-        )[0]
-        fit = b @ coef
-        correction = np.mean(np.exp(np.log(vol[reliable]) - fit[reliable]))
-        structural = correction * np.exp(np.clip(fit, -20, 5))
-    gamma = np.minimum(count / c.structural_days, 1.0)
-    gamma[base <= c.variance_floor] = 0.0
-    vol = gamma * vol + (1 - gamma) * structural
-    # USE4 5.6–5.9：市值分位组内收缩的是波动，不是方差。
-    eligible = np.flatnonzero(estimation)
-    ordered = eligible[np.argsort(cap[eligible], kind="stable")]
-    groups = np.array_split(ordered, min(10, len(ordered))) if len(ordered) else []
-    shrunk = vol.copy()
-    for ix in groups:
-        mean = np.average(vol[ix], weights=cap[ix])
-        spread = np.sqrt(np.mean((vol[ix] - mean) ** 2))
-        distance = c.shrinkage * np.abs(vol[ix] - mean)
-        weight = distance / np.maximum(spread + distance, 1e-30)
-        shrunk[ix] = weight * mean + (1 - weight) * vol[ix]
-    return np.maximum(shrunk**2, c.variance_floor), base
 
 
 def estimate_covariances(factor_returns, residuals, b, cap, config, estimation=None):

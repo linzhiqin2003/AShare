@@ -9,7 +9,7 @@ base（h=84、无滞后）、corr0（h=252、无滞后）和 corrnw（h=252、NW
 并把窗口切成按绝对日期对齐的 BLOCK 天一块：
 
     窗口矩 = 衰减·最老的残块（每天现算）+ 衰减·中间整块之和（每块只算一次）
-             + 当前未满的块（每天现算）
+             + 当前未满的块（每日递推一行）
 
 所有项都以正权重相加，没有「减掉出界项」，因此没有递推漂移；结果只与这一天的窗口和
 移位有关，与是全量重建还是追加无关，逐位相同。移位（锚点日窗口的等权均值）每
@@ -25,7 +25,7 @@ import numpy as np
 import portopt
 
 from . import kernels
-from .engine import _short_factor_panel
+from .engine import _short_factor_panel, ew_variance
 from .window import ResidualWindow, WindowVariances
 
 BLOCK = 32
@@ -35,8 +35,7 @@ THRESHOLD_GUARD = 1e-9
 
 
 def direct_variances(window, config):
-    """从头算的三个方差，与旧实现同一调用（N≤64 走 numpy 参考内核，否则 Rust）。"""
-    from .engine import ew_variance
+    """从头计算沿用原有的小面板 NumPy 和大面板 Rust 两条路径。"""
 
     c = config
     base = ew_variance(window, c.specific_half_life)
@@ -72,8 +71,9 @@ class SpecificMoments:
             raise ValueError("残差缓冲长度须等于 history")
         self.anchor = None
         self.shift = None
-        self.blocks = {}  # (块号, 半衰期) → 块末端的矩
-        self.sums = {}  # (首块, 末块, 半衰期) → 以末块末端为参照的整块之和
+        self.engine = portopt.SpecificMomentsEngine()
+        # 两种旧缓存都支持 clear()，现在一起重置整块与尾块。
+        self.blocks = self.sums = self.engine
         self.count = None
         self.count_day = None
         self.fallback_columns = 0  # 诊断：累计改用从头算的列数
@@ -103,11 +103,6 @@ class SpecificMoments:
 
     # 矩 -----------------------------------------------------------------
 
-    def _sets(self):
-        c = self.config
-        # 两组半衰期都按最大滞后建矩，base 和 corr0 只取滞后 0 部分。
-        return (c.specific_half_life, c.specific_corr_half_life)
-
     def _reanchor(self, day):
         # 移位按绝对日期每 period 天重取；period 不超过 history，这样移位所用的
         # 「锚点日之前 history−period+1 天」在这一段里任何一天的窗口内都还在。
@@ -121,58 +116,7 @@ class SpecificMoments:
         total = np.where(finite, window, 0.0).sum(axis=0)
         self.shift = np.divide(total, count, out=np.zeros(self.n), where=count > 0)
         self.anchor = anchor
-        self.blocks.clear()
-        self.sums.clear()
-
-    def _segment(self, window, first, last, floor, half_life):
-        return portopt.ew_moments_segment(
-            window,
-            first,
-            last,
-            self.shift,
-            half_life,
-            self.config.specific_lags,
-            floor,
-        )
-
-    def _moments(self, day, half_life):
-        """第 day 天窗口的矩，按「残块 + 整块之和 + 当前块」拼出。"""
-        lags = self.config.specific_lags
-        start = max(0, day - self.capacity + 1)
-        window = self.window(start, day)
-        current = day - day % BLOCK
-        # 最老的残块要延伸到覆盖 start+lags，后面整块的滞后对才都落在窗口内。
-        edge = (start + lags) - (start + lags) % BLOCK + BLOCK - 1
-        if edge + 1 >= current:
-            return self._segment(window, 0, day - start, 0, half_life)
-        decay = lambda age: np.exp2(-age / half_life)  # noqa: E731
-        head = self._segment(window, 0, edge - start, 0, half_life)
-        tail = self._segment(window, current - start, day - start, 0, half_life)
-        result = decay(day - edge) * head + tail
-        first, last = (edge + 1) // BLOCK, current // BLOCK - 1
-        if first <= last:
-            key = (first, last, half_life)
-            if key not in self.sums:
-                end = (last + 1) * BLOCK - 1
-                total = np.zeros_like(head)
-                for k in range(first, last + 1):
-                    block = self.blocks.get((k, half_life))
-                    if block is None:
-                        block = self._segment(
-                            window,
-                            k * BLOCK - start,
-                            (k + 1) * BLOCK - 1 - start,
-                            0,
-                            half_life,
-                        )
-                        self.blocks[(k, half_life)] = block
-                    total += decay(end - ((k + 1) * BLOCK - 1)) * block
-                self.sums = {k: v for k, v in self.sums.items() if k[0] >= first}
-                self.sums[key] = total
-                for k in [k for k in self.blocks if k[0] < first]:
-                    del self.blocks[k]
-            result += decay(day - ((last + 1) * BLOCK - 1)) * self.sums[key]
-        return result
+        self.engine.clear()
 
     def _count(self, day):
         if self.count_day != day:
@@ -187,56 +131,23 @@ class SpecificMoments:
         if day != self.latest:
             raise ValueError("只能求最新一天的窗口")
         self._reanchor(day)
-        length = day - max(0, day - self.capacity + 1) + 1
-        used = min(c.specific_lags, length - 1)
-        fast = self._moments(day, c.specific_half_life)
-        slow = fast if c.specific_half_life == c.specific_corr_half_life else None
-        if slow is None:
-            slow = self._moments(day, c.specific_corr_half_life)
-        values = []
-        for state, half_life, lag_used in (
-            (fast, c.specific_half_life, 0),
-            (slow, c.specific_corr_half_life, 0),
-            (slow, c.specific_corr_half_life, used),
-        ):
-            variance, magnitude = portopt.ew_moments_variance(
-                state, self.n, c.specific_lags, lag_used, half_life
+        window = self.window(max(0, day - self.capacity + 1), day)
+        # 小面板从头算先做权重归一化，回退列也要复现该顺序和 exp2 的舍入。
+        weights = None
+        if _short_factor_panel(window):
+            weights = (
+                kernels.exp_weights(len(window), c.specific_half_life),
+                kernels.exp_weights(len(window), c.specific_corr_half_life),
             )
-            moments = state.reshape(self.n, -1)
-            mean = self.shift + np.divide(
-                moments[:, 1],
-                moments[:, 0],
-                out=np.zeros(self.n),
-                where=moments[:, 0] > 0,
-            )
-            values.append((variance, magnitude, moments[:, 0] > 0, mean))
-        bad = np.zeros(self.n, bool)
-        for variance, magnitude, observed, mean in values:
-            bad |= observed & (
-                (variance <= 0)
-                | (variance * TAU < magnitude)
-                | (mean * mean > MEAN_RATIO**2 * variance)
-            )
-        base, corr0, corrnw = (np.maximum(v[0], 0.0) for v in values)
-        floor = c.variance_floor
-        for v in (base, corr0):
-            bad |= np.abs(v - floor) <= THRESHOLD_GUARD * floor
-        if bad.any():
-            columns = np.flatnonzero(bad)
-            self.fallback_columns += len(columns)
-            window = self.window(max(0, day - self.capacity + 1), day)
-            if _short_factor_panel(window):
-                # 从头算模式对整块窗口用 numpy 参考内核；同样整块算再取列。
-                exact = [v[columns] for v in direct_variances(window, c)]
-            else:
-                # 从头算模式走 Rust，逐列独立：只算这些列，结果与整块算逐位相同。
-                part = np.ascontiguousarray(window[:, columns])
-                lags = min(c.specific_lags, len(part) - 1)
-                exact = [
-                    portopt.ew_variance(part, c.specific_half_life, 0),
-                    portopt.ew_variance(part, c.specific_corr_half_life, 0),
-                    portopt.ew_variance(part, c.specific_corr_half_life, lags),
-                ]
-            for target, value in zip((base, corr0, corrnw), exact, strict=True):
-                target[columns] = value
-        return WindowVariances(base, corr0, corrnw, self._count(day).copy())
+        values, bad = self.engine.variances(
+            window,
+            day,
+            self.shift,
+            c.specific_half_life,
+            c.specific_corr_half_life,
+            min(c.specific_lags, self.capacity - 1),
+            c.variance_floor,
+            weights,
+        )
+        self.fallback_columns += bad
+        return WindowVariances(*values.reshape(3, self.n), self._count(day).copy())

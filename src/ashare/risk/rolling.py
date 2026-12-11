@@ -1,6 +1,7 @@
 """行情描述子的固定窗口递推；从同一前缀起点归约，追加与全量顺序一致。"""
 
 import numpy as np
+import portopt
 
 
 class RollingDescriptors:
@@ -72,7 +73,7 @@ class RollingDescriptors:
         sums -= decay**window * old[0]
         counts += new[1].astype(np.int64) - old[1].astype(np.int64)
 
-    def at(self, day):
+    def _at_reference(self, day):
         if day < self.day:
             # 历史按需查询可重新播放前缀；不使用未来的递推状态。
             self.__init__(self.source, self.returns, self.config, self.ages)
@@ -163,6 +164,67 @@ class RollingDescriptors:
             "turnover_count": self.turnover_count.copy(),
         }
 
+    def _native(self, end, output_first, threads=0):
+        c = self.config
+        try:
+            rf = self.source["risk_free"]
+        except KeyError:
+            rf = None
+        return portopt.rolling_descriptors_batch(
+            vars(self),
+            self.returns,
+            self.source["total_mv"],
+            self.source["is_listed"],
+            self.source["is_suspended"],
+            self.source["turnover_rate"],
+            self.ages,
+            end,
+            risk_free=rf,
+            beta_window=c.beta_window,
+            beta_half_life=c.beta_half_life,
+            momentum_skip=c.momentum_skip,
+            momentum_window=c.momentum_window,
+            momentum_half_life=c.momentum_half_life,
+            min_listing_days=c.min_listing_days,
+            min_descriptor_days=c.min_descriptor_days,
+            output_first=output_first,
+            threads=threads,
+        )
+
+    def _compatible(self):
+        # 其他数值类型保留 numpy 原始的中间运算精度。
+        return self.returns.dtype in (np.float32, np.float64) and all(
+            getattr(self.source[name], "dtype", None) in (np.float32, np.float64)
+            for name in ("total_mv", "turnover_rate")
+        )
+
+    def at(self, day):
+        if day == self.day or not self._compatible():
+            return self._at_reference(day)
+        if day < self.day:
+            self.__init__(self.source, self.returns, self.config, self.ages)
+        # 单日远期查询也按小批回放，避免一次分配整段对数收益。
+        while day - self.day > 64:
+            end = self.day + 64
+            self._native(end, end + 1)
+        values = self._native(day, day)
+        return {name: value[0] for name, value in values.items()}
+
+    def batch(self, days, threads=0):
+        """按给定日期返回描述子；连续日期在同一批中推进。"""
+        if not len(days):
+            return {}
+        first, last = days[0], days[-1]
+        if (
+            type(self).at is _DEFAULT_AT
+            and self._compatible()
+            and first > self.day
+            and list(days) == list(range(first, last + 1))
+        ):
+            return self._native(last, first, threads)
+        rows = [self.at(day) for day in days]
+        return {name: np.stack([row[name] for row in rows]) for name in rows[0]}
+
     def checkpoint(self):
         """仅保留递推量和市场收益序列，不复制行情面板。"""
         state = {
@@ -201,3 +263,6 @@ class RollingDescriptors:
                     raise ValueError("递推检查点证券维度不同")
                 setattr(self, name, value.copy())
         self.day = day
+
+
+_DEFAULT_AT = RollingDescriptors.at

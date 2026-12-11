@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 //! Independent numerical kernels. All array inputs use row-major layout.
 
+pub mod exposures;
+pub mod moments;
+pub mod risk;
+pub mod rolling;
+
 use clarabel::algebra::CscMatrix;
 pub type SparseMatrix = CscMatrix<f64>;
 use clarabel::solver::*;
@@ -64,39 +69,42 @@ pub fn ew_variance(
     Ok(pool(threads)?.install(|| {
         (0..n)
             .into_par_iter()
-            .map(|j| {
-                let mut sum = 0.;
-                let mut mean = 0.;
-                for i in 0..t {
-                    let v = x[i * n + j];
-                    if v.is_finite() {
-                        sum += weights[i];
-                        mean += weights[i] * v;
-                    }
-                }
-                if sum == 0. {
-                    return 0.;
-                }
-                mean /= sum;
-                let z: Vec<f64> = (0..t)
-                    .map(|i| {
-                        let v = x[i * n + j];
-                        if v.is_finite() {
-                            (v - mean) * (weights[i] / sum).sqrt()
-                        } else {
-                            0.
-                        }
-                    })
-                    .collect();
-                let mut variance = z.iter().map(|v| v * v).sum::<f64>();
-                for lag in 1..=lags {
-                    let cross = (lag..t).map(|i| z[i] * z[i - lag]).sum::<f64>();
-                    variance += 2. * (1. - lag as f64 / (lags + 1) as f64) * cross;
-                }
-                variance.max(0.)
-            })
+            .map(|j| column_variance(x, n, j, &weights, lags))
             .collect()
     }))
+}
+
+fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) -> f64 {
+    let t = weights.len();
+    let mut sum = 0.;
+    let mut mean = 0.;
+    for i in 0..t {
+        let v = x[i * n + j];
+        if v.is_finite() {
+            sum += weights[i];
+            mean += weights[i] * v;
+        }
+    }
+    if sum == 0. {
+        return 0.;
+    }
+    mean /= sum;
+    let z: Vec<f64> = (0..t)
+        .map(|i| {
+            let v = x[i * n + j];
+            if v.is_finite() {
+                (v - mean) * (weights[i] / sum).sqrt()
+            } else {
+                0.
+            }
+        })
+        .collect();
+    let mut variance = z.iter().map(|v| v * v).sum::<f64>();
+    for lag in 1..=lags {
+        let cross = (lag..t).map(|i| z[i] * z[i - lag]).sum::<f64>();
+        variance += 2. * (1. - lag as f64 / (lags + 1) as f64) * cross;
+    }
+    variance.max(0.)
 }
 
 pub fn rolling_bias(
@@ -556,39 +564,27 @@ pub fn ew_moments_segment(
         return Err("window, shift or segment bounds have the wrong shape".into());
     }
     let m = ew_moment_count(lags);
-    let decay = (-1. / half_life).exp2();
     let mut state = vec![0.; n * m];
     pool(threads)?.install(|| {
-        state.par_chunks_mut(m).enumerate().for_each(|(j, s)| {
-            let offset = shift[j];
-            for i in first..=last {
-                for value in s.iter_mut() {
-                    *value *= decay;
-                }
-                let newest = window[i * n + j];
-                if !newest.is_finite() {
-                    continue;
-                }
-                let x = newest - offset;
-                s[0] += 1.;
-                s[1] += x;
-                s[2] += x * x;
-                for lag in 1..=lags {
-                    if i < lag || i - lag < floor {
-                        break;
-                    }
-                    let earlier = window[(i - lag) * n + j];
-                    if earlier.is_finite() {
-                        let y = earlier - offset;
-                        let base = 3 + 4 * (lag - 1);
-                        s[base] += 1.;
-                        s[base + 1] += x;
-                        s[base + 2] += y;
-                        s[base + 3] += x * y;
+        state
+            .par_chunks_mut(m * moments::TILE)
+            .enumerate()
+            .for_each(|(tile, out)| {
+                let start = tile * moments::TILE;
+                let panel = moments::Tile {
+                    window,
+                    n,
+                    start,
+                    shift: &shift[start..start + out.len() / m],
+                };
+                let tile_state = panel.segment(first, last, floor, half_life, lags);
+                let width = panel.shift.len();
+                for (j, s) in out.chunks_exact_mut(m).enumerate() {
+                    for (k, v) in s.iter_mut().enumerate() {
+                        *v = tile_state[k * width + j];
                     }
                 }
-            }
-        })
+            });
     });
     Ok(state)
 }
