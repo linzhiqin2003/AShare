@@ -54,7 +54,7 @@ def _has(panel, name):
     return True
 
 
-def market_inputs(panel, exec="open"):
+def market_inputs(panel, exec="open", *, sparse_actions=False):
     """面板（`ashare.data.Panel` 或任何按字段名取 T×N 数组的对象）→ `panelbt.Market` 的关键字参数。"""
     price = _exec(exec)
     if exec == "open" and all(_has(panel, m) for m in MASKS):
@@ -69,16 +69,35 @@ def market_inputs(panel, exec="open"):
             p["lower_limit"],
             p["is_suspended"] | ~p["has_quote"],
         )
-    split = np.asarray(panel["split"])
-    cash_div = np.asarray(panel["cash_dividend"])
+    price_panel = np.asarray(panel[price])
+    if sparse_actions:
+        get_actions = getattr(panel, "corporate_actions", None)
+        saved = get_actions() if get_actions else None
+        actions = (
+            panelbt.CorporateActions(*saved, shape=price_panel.shape)
+            if saved is not None
+            else panelbt.CorporateActions.from_dense(
+                panel["split"], panel["cash_dividend"], nan_as_none=True, validate=False
+            )
+        )
+        action_fields = {"actions": actions}
+    else:
+        action_fields = {
+            name: panelbt._core.replace_nan(
+                np.ascontiguousarray(panel[field], dtype=np.float64), fill
+            )
+            for name, field, fill in (
+                ("split", "split", 1.0),
+                ("cash_div", "cash_dividend", 0.0),
+            )
+        }
     return {
-        "exec_price": np.asarray(panel[price]),
+        "exec_price": price_panel,
         "close": np.asarray(panel["close"]),
         "can_buy": can_buy,
         "can_sell": can_sell,
         "volume": np.asarray(panel["volume"]),
-        "split": np.where(np.isnan(split), 1.0, split),
-        "cash_div": np.where(np.isnan(cash_div), 0.0, cash_div),
+        **action_fields,
         "delist": np.asarray(panel["delist"]),
     }
 
@@ -182,7 +201,13 @@ def market_from_panel(
     if panel is None:
         extra = [fields] if isinstance(fields, str) else list(fields)
 
+        sidecar = (
+            hasattr(data, "has_corporate_actions") and data.has_corporate_actions()
+        )
+
         def load(base):
+            if sidecar:
+                base = [f for f in base if f not in ("split", "cash_dividend")]
             names = list(dict.fromkeys([*base, *extra]))
             return data.panel(names, start=start, end=end, symbols=symbols)
 
@@ -195,7 +220,7 @@ def market_from_panel(
             panel = load(required_fields(exec, masks=False))
     elif start is not None or end is not None or symbols is not None:
         raise ValueError("给了 panel 时 start/end/symbols 不起作用，请在读面板时指定")
-    inputs = market_inputs(panel, exec)
+    inputs = market_inputs(panel, exec, sparse_actions=True)
     market = panelbt.Market(**inputs, validate=validate)
     return BacktestMarket(
         market,

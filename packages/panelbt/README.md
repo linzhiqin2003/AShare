@@ -49,8 +49,8 @@ result = bt.run_weights(
 `GroupWeightTargets(labels, long_group, short_group=-1, long_budget=1,
 short_budget=0)` shares integer labels across plans without expanding a dense
 target panel per group. `keep_weights` can also be a per-plan list in batch mode.
-The GIL is released during computation; concurrent callers must keep inputs
-unchanged. Borrowed array views are temporarily marked read-only and their
+The weight engine releases the GIL and reacquires it for NumPy dot products.
+Concurrent callers must keep inputs unchanged. Borrowed array views are temporarily marked read-only and their
 original flags restored after the last overlapping call, including on errors.
 This does not lock pre-existing aliases of the same storage. The independent
 NumPy oracle lives in `panelbt.reference_weights`.
@@ -67,7 +67,7 @@ the cash/share accounting performed by `run` or `run_batch`.
 
 `run_group_weights_batch(..., variants=[{"rebalance": 1}, {"rebalance": 3,
 "weighted": True, "record_holdings": True}])` shares daily neutralization,
-rankings, targets and price history across independent ledgers in one GIL-free
+rankings, targets and price history across independent ledgers in one
 call. Other arguments match `run_group_weights`; supply ledger options only in
 `variants`. Results follow variant order and own independent output arrays.
 Equal schedules also share common books; optional weighted books and sparse
@@ -266,8 +266,17 @@ archive. `result.to_frame(index=dates)` imports optional pandas lazily.
 
 `run_batch(market, targets_list, costs, config, threads=0)` shares market panels;
 zero threads means all available CPUs. Thread counts do not change per-strategy
-floating-point execution order. Recording positions/trades explicitly allocates
-T×N (or K×T×N) output; leave `record_trades=False` for large batches.
+floating-point execution order. By default, `record_positions=None` follows
+`record_trades`. Set `record_trades=True, record_positions=False` for a fill
+ledger without the T×N holdings array (K×T×N for a batch). For holdings alone,
+set `record_positions=True` and leave trade recording off. A recorded ledger is
+a `TradesTable` with read-only NumPy columns such as `result.trades.qty`.
+Indexing returns a `Trade`, and slicing returns a view. A batch has one table
+per strategy. NPZ archives store these columns directly and can load older JSON ledgers.
+
+For sparse splits and dividends, pass `actions=CorporateActions(days, cols, split,
+cash_div, shape)` to `Market`. Coordinates must be sorted by day then column.
+`CorporateActions.from_dense(split, cash_div)` treats NaN as a neutral value by default.
 
 ## Futures hedge columns
 

@@ -12,6 +12,7 @@ from .group_weights import (
 )
 from .models import (
     Config,
+    CorporateActions,
     Costs,
     DelistEvent,
     ExpiryEvent,
@@ -25,6 +26,7 @@ from .models import (
     Targets,
     Trade,
     TradeReason,
+    TradesTable,
 )
 from .step import DayRecord, Simulator, State
 from .weights import GroupWeightTargets, WeightResult, run_weights, run_weights_batch
@@ -34,6 +36,7 @@ del _check_reduction_order
 
 __all__ = [
     "Config",
+    "CorporateActions",
     "Costs",
     "DayRecord",
     "DelistEvent",
@@ -56,6 +59,7 @@ __all__ = [
     "Targets",
     "Trade",
     "TradeReason",
+    "TradesTable",
     "markets",
     "run",
     "run_batch",

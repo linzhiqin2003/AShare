@@ -25,6 +25,7 @@ from .models import (
     LiquidationEvent,
     Result,
     Trade,
+    TradesTable,
 )
 
 
@@ -81,6 +82,11 @@ class Engine:
             and market.futures.liquidation is not None
         ):
             raise ValueError("delta targets are incompatible with exchange liquidation")
+        self.split, self.cash_div = (
+            market.actions.to_dense()
+            if market.actions is not None
+            else (market.split, market.cash_div)
+        )
         self.margin = margin = config.margin
         self.t, self.n = t, n = market.shape
         targets.validate_shape(t, n)
@@ -134,7 +140,7 @@ class Engine:
         self.counts = dict.fromkeys(COUNTERS, 0)
         self.coverage = dict.fromkeys(EXTRA_COUNTERS, 0)
         self.contribution = np.zeros(n)
-        self.positions = np.zeros((t, n)) if config.record_trades else None
+        self.positions = np.zeros((t, n)) if config.records_positions else None
         self.trades = [] if config.record_trades else None
         self.events, self.liquidations, self.bankruptcies = [], [], []
         self.expiries = []
@@ -373,11 +379,7 @@ class Engine:
         data, counts, coverage = self.data, self.counts, self.coverage
         for i in self.spot:
             if quantities[i] != 0:
-                div = (
-                    float(market.cash_div[day, i])
-                    if market.cash_div is not None
-                    else 0.0
-                )
+                div = float(self.cash_div[day, i]) if self.cash_div is not None else 0.0
                 gross = quantities[i] * div
                 tax = max(gross, 0) * v[8][day]
                 net = gross - tax
@@ -388,30 +390,24 @@ class Engine:
                 counts["dividend"] += int(div > 0)
                 coverage["dividend_tax"] += int(tax > 0)
                 coverage["short_dividend"] += int(gross < 0)
-                factor = (
-                    float(market.split[day, i]) if market.split is not None else 1.0
-                )
+                factor = float(self.split[day, i]) if self.split is not None else 1.0
                 quantities[i] *= factor
                 self.adjust_tracking(i, div, factor)
                 counts["split"] += int(factor != 1)
             if marks[i] > 0:
                 div_price = (
-                    float(market.cash_div[day, i])
-                    if market.cash_div is not None
-                    else 0.0
+                    float(self.cash_div[day, i]) if self.cash_div is not None else 0.0
                 )
                 factor_price = (
-                    float(market.split[day, i]) if market.split is not None else 1.0
+                    float(self.split[day, i]) if self.split is not None else 1.0
                 )
                 marks[i] = max(marks[i] - div_price, 0) / factor_price
             if self.closes[i] > 0:
                 div_price = (
-                    float(market.cash_div[day, i])
-                    if market.cash_div is not None
-                    else 0.0
+                    float(self.cash_div[day, i]) if self.cash_div is not None else 0.0
                 )
                 factor_price = (
-                    float(market.split[day, i]) if market.split is not None else 1.0
+                    float(self.split[day, i]) if self.split is not None else 1.0
                 )
                 self.closes[i] = max(self.closes[i] - div_price, 0) / factor_price
             if market.delist is not None and market.delist[day, i]:
@@ -426,20 +422,18 @@ class Engine:
                     )
                     quantities[i] = 0.0
                     counts["delist"] += 1
-        if config.reinvest_dividends and market.cash_div is not None:
+        if config.reinvest_dividends and self.cash_div is not None:
             for i in self.spot:
                 before = quantities[i]
                 if before <= 0 or market.first_delist[i] <= day:
                     continue
-                div = float(market.cash_div[day, i])
+                div = float(self.cash_div[day, i])
                 if div <= 0:
                     continue
                 price = float(market.exec_price[day, i])
                 if not (math.isfinite(price) and price > 0 and market.can_buy[day, i]):
                     continue
-                factor = (
-                    float(market.split[day, i]) if market.split is not None else 1.0
-                )
+                factor = float(self.split[day, i]) if self.split is not None else 1.0
                 pre_split = before / factor if factor != 1.0 else before
                 gross = pre_split * div
                 tax = gross * v[8][day]
@@ -1043,7 +1037,9 @@ class Engine:
             **self.data,
             initial_cash=self.config.initial_cash,
             positions=self.positions,
-            trades=self.trades,
+            trades=TradesTable.from_trades(self.trades)
+            if self.trades is not None
+            else None,
             delist_events=self.events,
             diagnostics=self.counts,
             coverage=self.coverage,

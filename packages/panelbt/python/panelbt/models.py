@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, fields
 from enum import IntEnum
+from functools import cached_property
+from operator import index
 from reprlib import recursive_repr
-from typing import Any
+from typing import Any, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -236,14 +239,15 @@ class Futures:
                 t,
             )
         if validate:
-            empty, none = np.empty((0, 0)), np.empty((0, 0), np.uint8)
+            none = np.empty((0, 0), np.uint8)
             _core.validate_futures(
                 kind.view(np.uint8),
                 multiplier,
                 expiry,
                 settlement,
-                empty if market.split is None else market.split,
-                empty if market.cash_div is None else market.cash_div,
+                market.action_cols,
+                market.action_split,
+                market.action_div,
                 none if market.delist is None else market.delist.view(np.uint8),
                 list(rates.items()),
             )
@@ -256,6 +260,99 @@ class Futures:
             **rates,
             **extra,
             exec_at_open=self.exec_at_open,
+        )
+
+
+@dataclass(frozen=True)
+class CorporateActions:
+    """Non-neutral split and cash-dividend cells in strict row-major order."""
+
+    days: IntArray
+    cols: IntArray
+    split: FloatArray
+    cash_div: FloatArray
+    shape: tuple[int, int]
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.shape, (tuple, list))
+            or len(self.shape) != 2
+            or any(
+                isinstance(x, bool) or not isinstance(x, (int, np.integer)) or x < 0
+                for x in self.shape
+            )
+        ):
+            raise ValueError("actions.shape: expected two nonnegative dimensions")
+        object.__setattr__(self, "shape", tuple(map(int, self.shape)))
+        for name in ("days", "cols", "split", "cash_div"):
+            dtype = np.int64 if name in ("days", "cols") else np.float64
+            value = getattr(self, name)
+            if np.ndim(value) != 1:
+                raise ValueError(f"actions.{name}: expected a 1-D column")
+            if dtype == np.int64 and isinstance(value, (list, tuple)) and not value:
+                value = np.empty(0, np.int64)
+            object.__setattr__(self, name, array(value, name, dtype, 1))
+        d, c = self.days, self.cols
+        if not len(d) == len(c) == len(self.split) == len(self.cash_div):
+            raise ValueError("actions: columns must have equal lengths")
+        if (
+            (d < 0).any()
+            or (d >= self.shape[0]).any()
+            or (c < 0).any()
+            or (c >= self.shape[1]).any()
+        ):
+            raise ValueError("actions: indices outside market shape")
+        if ((d[1:] < d[:-1]) | ((d[1:] == d[:-1]) & (c[1:] <= c[:-1]))).any():
+            raise ValueError("actions: expected strictly ordered (day, col) indices")
+
+    @classmethod
+    def from_dense(
+        cls, split, cash_div, *, nan_as_none=True, validate=True
+    ) -> CorporateActions:
+        from . import _core
+
+        s = array(split, "split", np.float64, 2)
+        d = array(cash_div, "cash_div", np.float64, 2)
+        return cls(*_core.extract_actions(s, d, nan_as_none, validate), shape=s.shape)
+
+    def _dense_column(self, name):
+        dense = np.full(self.shape, 1.0 if name == "split" else 0.0)
+        dense[self.days, self.cols] = getattr(self, name)
+        return dense
+
+    def to_dense(self) -> tuple[FloatArray, FloatArray]:
+        return self._dense_column("split"), self._dense_column("cash_div")
+
+
+class _ActionColumn(np.lib.mixins.NDArrayOperatorsMixin):
+    """Lazy dense compatibility view for code reading Market.split or cash_div."""
+
+    def __init__(self, actions, name):
+        self.actions, self.name = actions, name
+
+    @cached_property
+    def _array(self):
+        values = self.actions._dense_column(self.name)
+        values.flags.writeable = False
+        return values
+
+    def __array__(self, dtype=None, copy=None):
+        return np.array(self._array, dtype=dtype, copy=copy)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._array, name)
+
+    def __getitem__(self, key):
+        return self._array[key]
+
+    def __len__(self):
+        return self.actions.shape[0]
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        return getattr(ufunc, method)(
+            *(x._array if isinstance(x, _ActionColumn) else x for x in inputs), **kwargs
         )
 
 
@@ -279,16 +376,34 @@ class Market:
     low: ArrayLike | None = None
     crypto_spot: bool = field(default=False, kw_only=True)
     validate: bool = field(default=True, kw_only=True)
+    actions: CorporateActions | None = field(default=None, kw_only=True)
     first_delist: IntArray = field(init=False, repr=False)
     first_close: IntArray = field(init=False, repr=False)
     action_indptr: IntArray = field(init=False, repr=False)
     action_cols: IntArray = field(init=False, repr=False)
+    action_split: FloatArray = field(init=False, repr=False)
+    action_div: FloatArray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         from . import _core
 
         # Thin layer: dtype, dimensions, memory layout and matching shapes are
         # always checked here; per-cell values are checked in the kernel.
+        sparse = self.actions
+        if sparse is not None:
+            if not isinstance(sparse, CorporateActions):
+                raise ValueError("actions: expected CorporateActions")
+            for name in ("split", "cash_div"):
+                value = getattr(self, name)
+                # dataclasses.replace may pass back our own lazy compatibility view.
+                if (
+                    isinstance(value, _ActionColumn)
+                    and value.actions is sparse
+                    and value.name == name
+                ):
+                    object.__setattr__(self, name, None)
+                elif value is not None:
+                    raise ValueError("actions: cannot also supply split or cash_div")
         shape = None
         for name in (
             "exec_price",
@@ -352,7 +467,14 @@ class Market:
 
         # Content checks (if requested), the first delist row and the sparse
         # daily corporate-action index are computed in parallel in Rust.
-        first, first_close, pointers, columns = _core.prepare_market(
+        if sparse is not None and sparse.shape != shape:
+            raise ValueError("actions: shape must match the market")
+        action_args = (
+            ()
+            if sparse is None
+            else (sparse.days, sparse.cols, sparse.split, sparse.cash_div)
+        )
+        prepared = _core.prepare_market(
             self.exec_price,
             self.close,
             masks("can_buy"),
@@ -363,13 +485,22 @@ class Market:
             masks("delist"),
             masks("can_short"),
             self.validate,
+            *action_args,
         )
-        for a in (first, first_close, pointers, columns):
+        for name, a in zip(
+            (
+                "first_delist",
+                "first_close",
+                "action_indptr",
+                "action_cols",
+                "action_split",
+                "action_div",
+            ),
+            prepared,
+            strict=True,
+        ):
             a.flags.writeable = False
-        object.__setattr__(self, "first_delist", first)
-        object.__setattr__(self, "first_close", first_close)
-        object.__setattr__(self, "action_indptr", pointers)
-        object.__setattr__(self, "action_cols", columns)
+            object.__setattr__(self, name, a)
         if self.futures is not None:
             if not isinstance(self.futures, Futures):
                 raise ValueError("futures: expected a Futures specification")
@@ -378,6 +509,10 @@ class Market:
                 "futures",
                 self.futures.validated(self.shape, self, self.validate),
             )
+
+        if sparse is not None:
+            for name in ("split", "cash_div"):
+                object.__setattr__(self, name, _ActionColumn(sparse, name))
 
     @property
     def validated(self) -> bool:
@@ -613,6 +748,21 @@ class Config:
     margin: MarginModel = field(default_factory=MarginModel)
     rules: Rules | None = None
     reinvest_dividends: bool = False
+    record_positions: bool | None = None
+
+    def __post_init__(self):
+        if self.record_positions is not None and not isinstance(
+            self.record_positions, bool
+        ):
+            raise ValueError("record_positions: expected None or bool")
+
+    @property
+    def records_positions(self) -> bool:
+        return (
+            self.record_trades
+            if self.record_positions is None
+            else self.record_positions
+        )
 
 
 class TradeReason(IntEnum):
@@ -638,6 +788,128 @@ class Trade:
     slippage_cost: float
     impact_cost: float = 0.0
     reason: TradeReason = TradeReason.REBALANCE
+
+
+_TRADE_COLUMNS = tuple(f.name for f in fields(Trade))
+_TRADE_DTYPES = (np.int64, np.int64, *(np.float64,) * 7, np.uint8)
+
+
+class TradesTable(Sequence[Trade]):
+    """Read-only fill columns. Indexing boxes one fill and slicing borrows columns."""
+
+    __slots__ = _TRADE_COLUMNS
+    day: IntArray
+    col: IntArray
+    qty: FloatArray
+    price: FloatArray
+    commission: FloatArray
+    tax: FloatArray
+    other_fee: FloatArray
+    slippage_cost: FloatArray
+    impact_cost: FloatArray
+    reason: NDArray[np.uint8]
+
+    def __init__(
+        self,
+        day,
+        col,
+        qty,
+        price,
+        commission,
+        tax,
+        other_fee,
+        slippage_cost,
+        impact_cost,
+        reason,
+    ):
+        columns = (
+            day,
+            col,
+            qty,
+            price,
+            commission,
+            tax,
+            other_fee,
+            slippage_cost,
+            impact_cost,
+            reason,
+        )
+        for name, value, dtype in zip(
+            _TRADE_COLUMNS, columns, _TRADE_DTYPES, strict=True
+        ):
+            a = np.asarray(value, dtype=dtype).view()
+            if a.ndim != 1 or len(a) != len(day):
+                raise ValueError(f"{name}: expected 1-D trade columns of equal length")
+            a.flags.writeable = False
+            setattr(self, name, a)
+
+    def __len__(self) -> int:
+        return len(self.day)
+
+    def __bool__(self) -> bool:
+        return bool(len(self))
+
+    @overload
+    def __getitem__(self, key: int) -> Trade: ...
+    @overload
+    def __getitem__(self, key: slice) -> TradesTable: ...
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return TradesTable(*(getattr(self, name)[key] for name in _TRADE_COLUMNS))
+        i = index(key)
+        return Trade(
+            int(self.day[i]),
+            int(self.col[i]),
+            float(self.qty[i]),
+            float(self.price[i]),
+            float(self.commission[i]),
+            float(self.tax[i]),
+            float(self.other_fee[i]),
+            float(self.slippage_cost[i]),
+            float(self.impact_cost[i]),
+            TradeReason(int(self.reason[i])),
+        )
+
+    def __iter__(self) -> Iterator[Trade]:
+        return (self[i] for i in range(len(self)))
+
+    def to_list(self) -> list[Trade]:
+        return list(self)
+
+    def to_dict(self) -> dict[str, np.ndarray]:
+        return {name: getattr(self, name) for name in _TRADE_COLUMNS}
+
+    @classmethod
+    def empty(cls) -> TradesTable:
+        return cls(*(np.empty(0, dtype) for dtype in _TRADE_DTYPES))
+
+    @classmethod
+    def from_trades(cls, trades: Sequence[Trade]) -> TradesTable:
+        if isinstance(trades, cls):
+            return trades
+        return cls(
+            *(
+                np.fromiter(
+                    (getattr(t, name) for t in trades), dtype=dtype, count=len(trades)
+                )
+                for name, dtype in zip(_TRADE_COLUMNS, _TRADE_DTYPES, strict=True)
+            )
+        )
+
+    def __eq__(self, other):
+        if isinstance(other, TradesTable):
+            return all(
+                np.array_equal(getattr(self, k), getattr(other, k))
+                for k in _TRADE_COLUMNS
+            )
+        if isinstance(other, (list, tuple)):
+            return len(self) == len(other) and all(
+                a == b for a, b in zip(self, other, strict=True)
+            )
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"TradesTable({len(self)} fills)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -794,7 +1066,7 @@ class Result:
     n_blocked_buy: IntArray
     n_blocked_sell: IntArray
     delist_events: list[DelistEvent] | list[list[DelistEvent]]
-    trades: list[Trade] | list[list[Trade]] | None = None
+    trades: TradesTable | list[TradesTable] | None = None
     positions: FloatArray | None = None
     diagnostics: dict[str, int | IntArray] = field(default_factory=dict)
     impact_cost: FloatArray | None = None
@@ -851,8 +1123,24 @@ class Result:
             raise TypeError(type(value).__name__)
 
         meta = {k: v for k, v in vars(self).items() if k not in arrays}
+        trades = meta.pop("trades", None)
+        if trades is not None:
+            if self.nav.ndim == 1:
+                columns = TradesTable.from_trades(trades).to_dict()
+            else:
+                tables = [TradesTable.from_trades(row) for row in trades]
+                arrays["trades__indptr"] = np.cumsum(
+                    [0, *map(len, tables)], dtype=np.int64
+                )
+                columns = {
+                    k: np.concatenate([getattr(table, k) for table in tables])
+                    if tables
+                    else np.empty(0, dtype)
+                    for k, dtype in zip(_TRADE_COLUMNS, _TRADE_DTYPES, strict=True)
+                }
+            arrays.update({f"trades__{k}": v for k, v in columns.items()})
         arrays["metadata"] = np.array(json.dumps(meta, default=encode))
-        arrays["format_version"] = np.array(1)
+        arrays["format_version"] = np.array(2)
         np.savez_compressed(path, **arrays)
 
     @classmethod
@@ -861,7 +1149,8 @@ class Result:
         import json
 
         with np.load(path, allow_pickle=False) as archive:
-            if archive["format_version"].item() != 1:
+            version = archive["format_version"].item()
+            if version not in (1, 2):
                 raise ValueError("unsupported Result archive version")
             values = json.loads(archive["metadata"].item())
             values.update(
@@ -869,7 +1158,37 @@ class Result:
                     k: archive[k]
                     for k in archive.files
                     if k not in ("metadata", "format_version")
+                    and not k.startswith("trades__")
                 }
+            )
+            if version == 2 and "trades__day" in archive:
+                table = TradesTable(*(archive[f"trades__{k}"] for k in _TRADE_COLUMNS))
+                if "trades__indptr" in archive:
+                    ptr = archive["trades__indptr"]
+                    if (
+                        ptr.shape != (len(values["nav"]) + 1,)
+                        or ptr.dtype != np.int64
+                        or ptr[0] != 0
+                        or ptr[-1] != len(table)
+                        or (ptr[1:] < ptr[:-1]).any()
+                    ):
+                        raise ValueError("trades: invalid batch offsets")
+                    values["trades"] = [
+                        table[a:b] for a, b in zip(ptr[:-1], ptr[1:], strict=True)
+                    ]
+                else:
+                    values["trades"] = table
+
+        if version == 1 and values.get("trades") is not None:
+
+            def legacy_table(rows):
+                return TradesTable.from_trades([Trade(**row) for row in rows])
+
+            rows = values["trades"]
+            values["trades"] = (
+                legacy_table(rows)
+                if values["nav"].ndim == 1
+                else [legacy_table(x) for x in rows]
             )
 
         def restore(items, kind):
@@ -878,7 +1197,6 @@ class Result:
             ]
 
         for key, kind in (
-            ("trades", Trade),
             ("delist_events", DelistEvent),
             ("liquidation_events", LiquidationEvent),
             ("expiry_events", ExpiryEvent),

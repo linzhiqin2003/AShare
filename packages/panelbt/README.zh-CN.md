@@ -34,7 +34,7 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 `GroupWeightTargets(labels, long_group, short_group=-1, long_budget=1,
 short_budget=0)` 让多条组合共享分组标签，不展开每组完整目标矩阵。
 `keep_weights=False` 只保留日序列；批量模式也支持逐组合选择是否保留持仓。
-计算期间释放 GIL，调用方须保证输入不被并发修改。借用的数组视图临时设为只读，
+权重引擎在计算期间释放 GIL，调用 NumPy 点积时重新获取。调用方须保证输入不被并发修改。借用的数组视图临时设为只读，
 最后一个重叠调用结束后恢复原有标志，异常退出也恢复；这不能锁住同一内存的既有别名。
 旧 NumPy 实现保存在
 `panelbt.reference_weights`，用于逐位验证。
@@ -47,7 +47,7 @@ short_budget=0)` 让多条组合共享分组标签，不展开每组完整目标
 现金和股数成交模式仍采用原有记账规则。
 
 `run_group_weights_batch(..., variants=[{"rebalance": 1}, {"rebalance": 3,
-"weighted": True, "record_holdings": True}])` 在一次释放 GIL 的调用中共享逐日
+"weighted": True, "record_holdings": True}])` 在一次调用中共享逐日
 中性化、排名、目标和价格历史，各调仓周期独立记账。其余参数与 `run_group_weights`
 相同，调仓、权重组合和持仓记录选项只放在 `variants` 中。返回顺序与输入相同，输出
 数组彼此独立；相同调仓周期还会复用共同账本。目标工作区最多保留 64 日。
@@ -185,7 +185,10 @@ A 股监管担保物/负债公式与模型不同，`markets.ashare_margin` 要�
 `result.to_npz(path)` / `Result.from_npz(path)` 存取版本化数组和 JSON，不使用 pickle。
 `result.to_frame(index=dates)` 仅在调用时导入可选 pandas。
 `run_batch(..., threads=0)` 使用全部可用 CPU，批量共享行情；同一环境下，线程数不改变单策略浮点执行顺序。
-开启 `record_trades=True` 会保存 T×N（批量 K×T×N）持仓及成交，较大的批量通常保持默认关闭。
+默认 `record_positions=None` 跟随 `record_trades`。仅需成交流水时，设置 `record_trades=True, record_positions=False` 可省去 T×N（批量 K×T×N）的持仓数组。仅需持仓时，设置 `record_positions=True` 即可。
+成交表 `TradesTable` 提供只读 NumPy 列，例如 `result.trades.qty`。按行索引得到 `Trade`，切片得到共享列内存的视图。批量结果为每个策略保存一张表。NPZ 直接保存各列，也能读取旧版 JSON 流水。
+
+稀疏公司行为可通过 `Market(..., actions=CorporateActions(days, cols, split, cash_div, shape))` 传入，坐标按日、列严格升序。`CorporateActions.from_dense(split, cash_div)` 默认把 NaN 视为当天无相应事件。
 
 ## 期货对冲列
 

@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -21,12 +22,46 @@ from .sync import compact
 
 
 class Panel:
-    def __init__(self, dates, symbols, arrays, version, temporary=None):
+    def __init__(
+        self, dates, symbols, arrays, version, temporary=None, *, action_slice=None
+    ):
         self._temporary = temporary
         self.dates, self.symbols = dates, symbols
         self.dates.flags.writeable = False
         self.symbols.flags.writeable = False
         self._arrays, self.version = arrays, version
+        self._action_slice = action_slice
+
+    @cached_property
+    def _actions(self):
+        if self._action_slice is None:
+            return None
+        columns, rows, indices, n = self._action_slice
+        days, cols, split, cash_div = columns
+        lo, hi = np.searchsorted(days, (rows.start, rows.stop))
+        days, cols = days[lo:hi], cols[lo:hi]
+        split, cash_div = split[lo:hi], cash_div[lo:hi]
+        if rows.start:
+            days = days - rows.start
+        if indices is not None:
+            remap = np.full(n, -1, dtype=np.int64)
+            remap[indices] = np.arange(len(indices))
+            local = remap[cols]
+            take = np.flatnonzero(local >= 0)
+            take = take[np.lexsort((local[take], days[take]))]
+            days, cols, split, cash_div = (
+                days[take],
+                local[take],
+                split[take],
+                cash_div[take],
+            )
+        for column in (days, cols, split, cash_div):
+            column.flags.writeable = False
+        return days, cols, split, cash_div
+
+    def corporate_actions(self):
+        """此面板坐标系的稀疏公司行为；没有随附事件文件的旧版返回 None。"""
+        return self._actions
 
     def __getitem__(self, name):
         return self._arrays[name]
@@ -71,6 +106,21 @@ class Data:
 
     def fields(self):
         return tuple(FIELDS)
+
+    def has_corporate_actions(self):
+        return (
+            self._path is not None and (self._path / "corporate_actions.npz").is_file()
+        )
+
+    @cached_property
+    def _action_columns(self):
+        # 按代只读一次，已取得的面板在旧代清理后仍可用。
+        with np.load(
+            self._path / "corporate_actions.npz", allow_pickle=False
+        ) as source:
+            if tuple(source["shape"]) != tuple(self._meta["shape"]):
+                raise ValueError("公司行为文件的形状与面板不一致")
+            return tuple(source[k] for k in ("days", "cols", "split", "cash_div"))
 
     def field(self, name):
         if name not in FIELDS:
@@ -125,14 +175,15 @@ class Data:
             raise KeyError(
                 f"缺少证券 {sorted(unknown)}；请运行 sync --datasets stock_basic 并 build-panel"
             )
-        indices = [int(np.searchsorted(codes, code)) for code in requested]
+        full_width = np.array_equal(requested, codes)
+        indices = np.searchsorted(codes, requested)
         if len(indices) != len(set(indices)):
             raise ValueError("symbols 不允许重复")
         arrays = {}
         temporary = None
         for name in fields:
             full = np.load(self._path / f"{name}.npy", mmap_mode="r")
-            if requested == list(codes):
+            if full_width:
                 arrays[name] = full[row_slice]
             else:
                 # 任意列投影需要复制；只复制所请求日期，缓存位于系统临时目录。
@@ -142,8 +193,21 @@ class Data:
                 np.save(path, np.ascontiguousarray(full[row_slice][:, indices]))
                 arrays[name] = np.load(path, mmap_mode="r")
 
+        action_slice = None
+        if self.has_corporate_actions():
+            action_slice = (
+                self._action_columns,
+                row_slice,
+                None if full_width else indices,
+                len(codes),
+            )
         return Panel(
-            dates[row_slice], np.array(requested), arrays, self.version, temporary
+            dates[row_slice],
+            np.array(requested),
+            arrays,
+            self.version,
+            temporary,
+            action_slice=action_slice,
         )
 
     def futures(self):

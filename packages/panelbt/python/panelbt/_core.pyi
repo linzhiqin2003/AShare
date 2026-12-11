@@ -39,7 +39,7 @@ def run(
     scalars: list[float],
     flags: list[bool],
     first_delist: NDArray,
-    actions: tuple[NDArray, NDArray, NDArray],
+    actions: tuple[NDArray, NDArray, NDArray, NDArray, NDArray],
     future: tuple[NDArray, NDArray, NDArray, list[NDArray]],
     validated: list[bool],
     context: tuple[bool, bool],
@@ -54,7 +54,7 @@ def run_batch(
     scalars: list[float],
     flags: list[bool],
     first_delist: NDArray,
-    actions: tuple[NDArray, NDArray, NDArray],
+    actions: tuple[NDArray, NDArray, NDArray, NDArray, NDArray],
     future: tuple[NDArray, NDArray, NDArray, list[NDArray]],
     validated: list[bool],
     context: tuple[bool, bool],
@@ -72,7 +72,15 @@ def prepare_market(
     delist: NDArray,
     can_short: NDArray,
     validate: bool,
+    action_days: NDArray | None = None,
+    action_cols_in: NDArray | None = None,
+    action_split_in: NDArray | None = None,
+    action_div_in: NDArray | None = None,
+) -> tuple[NDArray, NDArray, NDArray, NDArray, NDArray, NDArray]: ...
+def extract_actions(
+    split: NDArray, cash_div: NDArray, nan_as_none: bool, validate: bool
 ) -> tuple[NDArray, NDArray, NDArray, NDArray]: ...
+def replace_nan(arr: NDArray, fill: float) -> NDArray: ...
 def validate_ohlc(open: NDArray, high: NDArray, low: NDArray) -> None: ...
 def from_dense(
     weights: NDArray, limits: NDArray, validate: bool, kind: int = 0
@@ -89,6 +97,7 @@ def validate_futures(
     multiplier: NDArray,
     expiry: NDArray,
     settlement: NDArray,
+    action_cols: NDArray,
     split: NDArray,
     dividend: NDArray,
     delist: NDArray,

@@ -120,6 +120,14 @@ class Truncated:
         self.symbols = np.asarray(source.symbols)
         self.version = f"{source.version}:rows<{self.dates[-1]}"
 
+    def corporate_actions(self):
+        get = getattr(self._source, "corporate_actions", None)
+        actions = get() if get else None
+        if actions is None:
+            return None
+        stop = actions[0].searchsorted(self.rows)
+        return tuple(col[:stop] for col in actions)
+
     def __getitem__(self, name):
         value = self._source[name]
         return np.asarray(value)[: self.rows]
@@ -852,7 +860,7 @@ def _truncate_market(market, rows, exec="open"):
             "market: 需要 ashare.backtest.market_from_panel 的结果（要能截掉留出段）"
         )
     view = Truncated(market.panel, rows)
-    inputs = market_inputs(view, exec)
+    inputs = market_inputs(view, exec, sparse_actions=True)
     if not np.array_equal(
         np.asarray(inputs["exec_price"], dtype=np.float64),
         np.asarray(market.market.exec_price, dtype=np.float64)[:rows],
@@ -879,11 +887,19 @@ def _obj_digest(obj):
                 {
                     f.name: enc(getattr(x, f.name))
                     for f in fields(x)
-                    # 新增可选开关处于旧默认 False 时省略，保持既有台账与冻结摘要不变。
+                    # 省略与旧配置等价的默认值，使历史台账和冻结样本沿用原摘要。
                     if not (
                         type(x).__name__ == "Config"
-                        and f.name == "reinvest_dividends"
-                        and getattr(x, f.name) is False
+                        and (
+                            (
+                                f.name == "reinvest_dividends"
+                                and x.reinvest_dividends is False
+                            )
+                            or (
+                                f.name == "record_positions"
+                                and x.record_positions is None
+                            )
+                        )
                     )
                 },
             ]

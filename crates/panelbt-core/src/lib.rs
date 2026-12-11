@@ -30,12 +30,12 @@ pub struct Market<'a> {
     pub sell: &'a [u8],
     pub can_short: &'a [u8],
     pub volume: &'a [f64],
-    pub split: &'a [f64],
-    pub dividend: &'a [f64],
     pub first_delist: &'a [i64],
     pub first_close: &'a [i64],
     pub action_indptr: &'a [i64],
     pub action_cols: &'a [i64],
+    pub action_split: &'a [f64],
+    pub action_div: &'a [f64],
     pub futures: Option<Futures<'a>>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +91,10 @@ pub struct Settings<'a> {
     pub rules: Option<rules::Rules<'a>>,
 }
 impl Settings<'_> {
+    fn record_positions(&self) -> bool {
+        self.flags.get(9).copied().unwrap_or(self.flags[1])
+    }
+
     #[inline]
     fn v(&self, k: usize, day: usize) -> f64 {
         let slice = self.vectors[k];
@@ -139,6 +143,12 @@ pub struct Output {
 }
 
 impl Output {
+    fn record_holdings(&mut self, base: usize, shares: &[f64]) {
+        if let Some(positions) = self.positions.as_mut() {
+            positions[base..base + shares.len()].copy_from_slice(shares);
+        }
+    }
+
     /// Write a daily metric when its bit pattern is not `+0.0`, keeping untouched
     /// planes as zero-initialized OS pages (zero page faults, zero batch copy traffic).
     #[inline(always)]
@@ -424,13 +434,15 @@ fn past_close_cached(
         past_val[i] = 0.0;
         return 0.0;
     };
-    if !m.dividend.is_empty() || !m.split.is_empty() {
+    if !m.action_cols.is_empty() {
         for j in start_j..=day {
-            if !m.dividend.is_empty() {
-                mark = (mark - m.dividend[j * m.n + i]).max(0.0);
-            }
-            if !m.split.is_empty() {
-                mark /= m.split[j * m.n + i];
+            let a = m.action_indptr[j] as usize;
+            let b = m.action_indptr[j + 1] as usize;
+            if a < b
+                && let Ok(offset) = m.action_cols[a..b].binary_search(&(i as i64))
+            {
+                let idx = a + offset;
+                mark = (mark - m.action_div[idx]).max(0.0) / m.action_split[idx];
             }
         }
     }
@@ -654,7 +666,7 @@ pub fn run(m: &Market<'_>, targets: &Targets<'_>, s: &Settings<'_>) -> Output {
     let track = s.rules.is_some() || !targets.limits.is_empty();
     let fut = m.futures.is_some();
     let mut sc = RunScratch::new(m, s, track, fut, s.flags[6] && !fut);
-    if s.flags[1] {
+    if s.record_positions() {
         sc.core.out.positions = Some(vec![0.0; m.t * m.n]);
     }
     run_into_scratch(m, targets, s, &mut sc, None);
@@ -1080,13 +1092,19 @@ pub struct Core {
 impl Core {
     /// `track` allocates the rule state (stepping interface, rules).
     pub fn new(m: &Market<'_>, s: &Settings<'_>, track: bool) -> Core {
-        Self::new_inner(m, s, track, true)
+        Self::new_inner(m, s, track, true, s.record_positions())
     }
     /// Lightweight constructor for `run_impl` (skips unused stepper buffers).
     fn new_run(m: &Market<'_>, s: &Settings<'_>, track: bool, classic_spot: bool) -> Core {
-        Self::new_inner(m, s, track, !classic_spot)
+        Self::new_inner(m, s, track, !classic_spot, false)
     }
-    fn new_inner(m: &Market<'_>, s: &Settings<'_>, track: bool, alloc_extra: bool) -> Core {
+    fn new_inner(
+        m: &Market<'_>,
+        s: &Settings<'_>,
+        track: bool,
+        alloc_extra: bool,
+        record_positions: bool,
+    ) -> Core {
         Core {
             out: Output {
                 wallet: m
@@ -1104,7 +1122,7 @@ impl Core {
                     }
                 ],
                 written_daily: 0,
-                positions: s.flags[1].then(|| vec![0.0; m.t * m.n]),
+                positions: record_positions.then(|| vec![0.0; m.t * m.n]),
                 trades: s.flags[1].then(Vec::new),
                 events: Vec::new(),
                 counts: [0; COUNTS],
@@ -1159,7 +1177,6 @@ impl Core {
             rb,
             ..
         } = self;
-        let base = day * m.n;
         // Futures collateral at the last settlement and today's rate.
         *fm_before = if FUT {
             futures::held_margin(&book.held, st.shares, book.basis, day, m)
@@ -1212,26 +1229,27 @@ impl Core {
         let action_start = m.action_indptr[day] as usize;
         let action_end = m.action_indptr[day + 1] as usize;
         let mut removed = false;
-        for &col in &m.action_cols[action_start..action_end] {
+        for idx in action_start..action_end {
+            let col = m.action_cols[idx];
             let i = col as usize;
             if st.shares[i] == 0.0 {
                 continue;
             }
-            if !m.dividend.is_empty() && m.dividend[base + i] != 0.0 {
-                let d = st.shares[i] * m.dividend[base + i];
+            if m.action_div[idx] != 0.0 {
+                let d = st.shares[i] * m.action_div[idx];
                 let tax = if d > 0.0 { d * s.v(8, day) } else { 0.0 };
                 if st.last[i] > 0.0 {
-                    st.last[i] = (st.last[i] - m.dividend[base + i]).max(0.0);
+                    st.last[i] = (st.last[i] - m.action_div[idx]).max(0.0);
                 }
                 if T && s.rules.as_ref().is_some_and(|r| r.div_adjust) {
-                    trk.cost[i] = (trk.cost[i] - m.dividend[base + i]).max(0.0);
-                    trk.peak[i] = (trk.peak[i] - m.dividend[base + i]).max(0.0);
+                    trk.cost[i] = (trk.cost[i] - m.action_div[idx]).max(0.0);
+                    trk.peak[i] = (trk.peak[i] - m.action_div[idx]).max(0.0);
                 }
                 st.cash += d - tax;
                 out.contribution[i] += d - tax;
                 out.add_daily(10, m.t, day, d);
                 out.add_daily(11, m.t, day, tax);
-                if m.dividend[base + i] > 0.0 {
+                if m.action_div[idx] > 0.0 {
                     out.counts[6] += 1;
                 }
                 if tax > 0.0 {
@@ -1241,8 +1259,8 @@ impl Core {
                     out.counts[22] += 1;
                 }
             }
-            if !m.split.is_empty() && m.split[base + i] != 1.0 {
-                let f = m.split[base + i];
+            if m.action_split[idx] != 1.0 {
+                let f = m.action_split[idx];
                 st.shares[i] *= f;
                 st.last[i] /= f;
                 if T {
@@ -1293,17 +1311,18 @@ impl Core {
         let crypto_spot = shares && s.flags.get(7).copied().unwrap_or(false);
         // Reinvest same-day net dividends at the start of trade(day) so
         // Simulator.state before step(day) never reads day's price or mask.
-        if s.flags.get(8) == Some(&true) && !m.dividend.is_empty() {
+        if s.flags.get(8) == Some(&true) {
             let base = day * m.n;
             let action_start = m.action_indptr[day] as usize;
             let action_end = m.action_indptr[day + 1] as usize;
-            for &col in &m.action_cols[action_start..action_end] {
+            for idx in action_start..action_end {
+                let col = m.action_cols[idx];
                 let i = col as usize;
                 let before = st.shares[i];
                 if before <= 0.0
                     || is_future::<FUT>(m, i)
                     || m.first_delist[i] <= day as i64
-                    || m.dividend[base + i] <= 0.0
+                    || m.action_div[idx] <= 0.0
                 {
                     continue;
                 }
@@ -1311,12 +1330,12 @@ impl Core {
                 if !p.is_finite() || p <= 0.0 || m.buy[base + i] == 0 {
                     continue;
                 }
-                let pre_split = if !m.split.is_empty() && m.split[base + i] != 1.0 {
-                    before / m.split[base + i]
+                let pre_split = if m.action_split[idx] != 1.0 {
+                    before / m.action_split[idx]
                 } else {
                     before
                 };
-                let d = pre_split * m.dividend[base + i];
+                let d = pre_split * m.action_div[idx];
                 let tax = d * s.v(8, day);
                 let net = (d - tax).min(st.cash.max(0.0));
                 if net > 0.0 {
@@ -2176,9 +2195,7 @@ impl Core {
             }
         }
         *previous = equity;
-        if let Some(p) = out.positions.as_mut() {
-            p[base..base + m.n].copy_from_slice(st.shares);
-        }
+        out.record_holdings(base, st.shares);
     }
     fn reset(&mut self, m: &Market<'_>, s: &Settings<'_>, track: bool) {
         let mut mask = self.out.written_daily;
@@ -2295,9 +2312,7 @@ struct RunScratch {
 
 impl RunScratch {
     fn new(m: &Market<'_>, s: &Settings<'_>, track: bool, fut: bool, classic_spot: bool) -> Self {
-        let mut core = Core::new_run(m, s, track, classic_spot);
-        // Batch packed mode writes positions directly into the shared (K, T, N) buffer.
-        core.out.positions = None;
+        let core = Core::new_run(m, s, track, classic_spot);
         Self {
             shares: vec![0.0; m.n],
             last: vec![0.0; m.n],
@@ -2604,6 +2619,7 @@ pub fn run_batch_summary(
         // Disable per-fill trade and position recording in summary mode.
         let mut flags_no_record = s.flags.to_vec();
         flags_no_record[1] = false;
+        flags_no_record.truncate(9);
         let s_summary = Settings {
             vectors: s.vectors,
             scalars: s.scalars,
@@ -2795,7 +2811,7 @@ pub fn run_batch_packed(
     let mut rule_counts = has_rules.then(|| vec![0i64; k * rules::RULE_COUNTS]);
     let mut wallet_balance = has_wallet.then(|| vec![0.0f64; k * t]);
     let mut unrealized = has_wallet.then(|| vec![0.0f64; k * t]);
-    let mut positions = record.then(|| vec![0.0f64; k * t * n]);
+    let mut positions = s.record_positions().then(|| vec![0.0f64; k * t * n]);
     let mut trades = record.then(|| vec![Vec::new(); k]);
     let mut events: Vec<Vec<DelistEvent>> = vec![Vec::new(); k];
     let mut liquidations: Vec<Vec<LiquidationEvent>> = vec![Vec::new(); k];
