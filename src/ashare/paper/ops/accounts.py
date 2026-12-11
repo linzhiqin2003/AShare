@@ -25,7 +25,7 @@ from pathlib import Path
 from ashare.platform.backtest import settings as contract
 
 from .context import Context, read_json, write_json
-from .strategy import NAME, Strategy, load, parse_source
+from .strategy import NAME, Strategy, load, parse_source, resolve_callable
 
 BACKTEST_ID = r"[0-9a-f]{24}"
 
@@ -50,7 +50,11 @@ def create(
     ctx: Context,
     name: str,
     *,
-    source: str,
+    source: str = "",
+    callable: str | None = None,
+    params: dict | None = None,
+    fields: list[str] | None = None,
+    allow_empty: bool = False,
     settings: dict | None = None,
     display_name: str | None = None,
     capital: float | None = None,
@@ -66,19 +70,27 @@ def create(
     except ValueError as error:
         raise AccountError(str(error)) from None
     try:
-        parse_source(source)
+        if callable is None:
+            parse_source(source)
+        else:
+            resolve_callable(callable)
+        label = (display_name or name).strip()[:80] or name
+        strategy = Strategy(
+            name=label,
+            source=source,
+            settings=normalized,
+            initial_cash=float(normalized["capital"]) * 10_000,
+            enabled=enabled,
+            created_at=ctx.now().isoformat(timespec="seconds"),
+            origin=origin
+            or {"kind": "callable" if callable is not None else "expression"},
+            callable=callable,
+            params={} if params is None else params,
+            fields=[] if fields is None else fields,
+            allow_empty=allow_empty,
+        )
     except ValueError as error:
-        raise AccountError(f"表达式不能用于模拟账户：{error}") from None
-    label = (display_name or name).strip()[:80] or name
-    strategy = Strategy(
-        name=label,
-        source=source,
-        settings=normalized,
-        initial_cash=float(normalized["capital"]) * 10_000,
-        enabled=enabled,
-        created_at=ctx.now().isoformat(timespec="seconds"),
-        origin=origin or {"kind": "expression"},
-    )
+        raise AccountError(f"策略不能用于模拟账户：{error}") from None
     if directory.exists():
         raise AccountError("已有同名账户", 409)
     # 先在 .ops/tmp 里建好整个目录再改名过去：中途失败不会留下没有策略定义的半成品账户

@@ -67,6 +67,98 @@ pub fn round_close(quantity: f64, position: f64, minimum: f64, step: f64) -> f64
         (quantity / step).floor() * step
     }
 }
+/// Currency is in 1/10,000 units. Rates are parts per million.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FixedFeeTerms {
+    pub commission_ppm: i64,
+    pub minimum: i64,
+    pub commission_max_ppm: Option<i64>,
+    pub buy_tax_ppm: i64,
+    pub sell_tax_ppm: i64,
+    pub fee_rate_buy_ppm: i64,
+    pub fee_rate_sell_ppm: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FixedFees {
+    pub commission: i64,
+    pub tax: i64,
+    pub other: i64,
+}
+
+/// Round up to the smallest ledger unit. An unrepresentable charge traps.
+pub fn rate_ceil(notional: i64, ppm: i64) -> i64 {
+    let product = i128::from(notional) * i128::from(ppm);
+    i64::try_from((product + 999_999) / 1_000_000).expect("rate overflow")
+}
+
+impl FixedFeeTerms {
+    pub fn charge(self, notional: i64, is_sell: bool) -> FixedFees {
+        if notional <= 0 {
+            return FixedFees::default();
+        }
+        let mut commission = rate_ceil(notional, self.commission_ppm).max(self.minimum);
+        if let Some(cap) = self.commission_max_ppm {
+            commission = commission.min(rate_ceil(notional, cap));
+        }
+        FixedFees {
+            commission,
+            tax: rate_ceil(
+                notional,
+                if is_sell {
+                    self.sell_tax_ppm
+                } else {
+                    self.buy_tax_ppm
+                },
+            ),
+            other: rate_ceil(
+                notional,
+                if is_sell {
+                    self.fee_rate_sell_ppm
+                } else {
+                    self.fee_rate_buy_ppm
+                },
+            ),
+        }
+    }
+}
+
+/// Integer equivalent of round_open for whole-share accounts.
+pub fn fixed_round_open(qty: i64, minimum: i64, step: i64) -> i64 {
+    if step == 0 {
+        return qty.max(0);
+    }
+    if qty < minimum {
+        return 0;
+    }
+    minimum + (qty - minimum) / step * step
+}
+
+pub fn fixed_round_close(qty: i64, position: i64, minimum: i64, step: i64) -> i64 {
+    if qty >= position || step == 0 {
+        return qty.min(position).max(0);
+    }
+    if qty < minimum {
+        return 0;
+    }
+    qty / step * step
+}
+
+/// A sell order can include the entire odd-lot component of the available
+/// position. For step-one boards a sub-minimum order must close in full.
+/// Inventory sufficiency is checked separately by the broker.
+pub fn fixed_lot_valid(qty: i64, is_sell: bool, available: i64, minimum: i64, step: i64) -> bool {
+    qty > 0
+        && step > 0
+        && ((qty >= minimum.max(step) && qty % step == 0)
+            || (is_sell && (qty == available || (step > 1 && qty % step == available % step))))
+}
+
+pub fn fixed_dividend_net(gross: i64, tax_ppm: i64) -> (i64, i64) {
+    let tax = rate_ceil(gross, tax_ppm);
+    (gross.checked_sub(tax).expect("dividend overflow"), tax)
+}
+
 /// Balance-sheet values. Future variation margin can change cash independently
 /// of spot principal; derivative margin belongs in `additional_margin` below.
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,6 +214,70 @@ pub fn futures_charge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_and_float_fees_agree_on_ledger_units() {
+        for cap in [None, Some(100)] {
+            let fixed = FixedFeeTerms {
+                commission_ppm: 250,
+                minimum: 50_000,
+                commission_max_ppm: cap,
+                buy_tax_ppm: 100,
+                sell_tax_ppm: 500,
+                fee_rate_buy_ppm: 10,
+                fee_rate_sell_ppm: 10,
+            };
+            for sell in [false, true] {
+                let float = FeeTerms {
+                    commission_rate: 0.00025,
+                    commission_min: 5.0,
+                    commission_max_rate: cap.map(|r| r as f64 / 1e6),
+                    tax_rate: if sell { 0.0005 } else { 0.0001 },
+                    fee_rate: 1e-5,
+                    ..Default::default()
+                };
+                for price in [0, 1_000, 40_000] {
+                    let a = fixed.charge(price * 10_000, sell);
+                    let b = float.charge(1.0, price as f64);
+                    assert_eq!(
+                        [a.commission, a.tax, a.other],
+                        [b.commission, b.tax, b.other].map(|x| (x * 1e4).round() as i64)
+                    );
+                }
+            }
+        }
+        assert_eq!(rate_ceil(1, 10), 1);
+        assert_eq!(rate_ceil(i64::MAX, 1_000_000), i64::MAX);
+        assert_eq!(fixed_dividend_net(123_456, 200_000), (98_764, 24_692));
+        assert_eq!(fixed_dividend_net(50_000, 200_000), (40_000, 10_000));
+    }
+
+    #[test]
+    #[should_panic(expected = "rate overflow")]
+    fn oversized_fixed_rate_is_checked() {
+        rate_ceil(i64::MAX, 1_000_001);
+    }
+
+    #[test]
+    fn integer_lot_rounding_and_residual_orders() {
+        for (minimum, step) in [(100, 100), (200, 1), (100, 1)] {
+            for qty in 0..501 {
+                assert_eq!(
+                    fixed_round_open(qty, minimum, step) as f64,
+                    round_open(qty as f64, minimum as f64, step as f64)
+                );
+                assert_eq!(
+                    fixed_round_close(qty, 253, minimum, step) as f64,
+                    round_close(qty as f64, 253.0, minimum as f64, step as f64)
+                );
+            }
+            assert!(fixed_lot_valid(53, true, 53, minimum, step));
+            assert!(!fixed_lot_valid(52, true, 53, minimum, step));
+            assert!(!fixed_lot_valid(53, false, 53, minimum, step));
+        }
+        assert!(fixed_lot_valid(153, true, 253, 100, 100));
+        assert!(!fixed_lot_valid(153, true, 253, 200, 1));
+    }
+
     #[test]
     fn cap_wins() {
         let x = FeeTerms {
