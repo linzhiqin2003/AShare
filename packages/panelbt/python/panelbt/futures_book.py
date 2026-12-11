@@ -6,8 +6,8 @@ multiplier, margin and fee rates, last trading row) into a ready `Market`,
 multiple), forced closes (last trading row of physically settled contracts,
 optional last holding row of retail accounts), price-limit masks, and
 converts three kinds of targets (contracts, notional, margin) into kernel
-plans. The kernel loop is the unchanged `run` of SPEC "Futures"; this module
-only prepares arrays, so results are ordinary `Result` objects.
+plans. Product-level plans can roll across a supplied schedule of contract
+columns. Both entry points return ordinary `Result` objects.
 
 Minimal example (one contract, 10 contracts long for the whole sample)::
 
@@ -27,7 +27,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .models import Config, Costs, Futures, Market, Targets
+from . import _core
+from .api import _prepare, _result, _rules
+from .models import Config, Costs, Futures, Market, Result, Targets
 
 KINDS = ("lots", "notional", "margin")
 
@@ -434,6 +436,103 @@ class FuturesBook:
             self.config,
             threads,
         )
+
+    def _product_inputs(self, held, kind):
+        if kind not in KINDS:
+            raise ValueError(f"kind: expected one of {KINDS}")
+        held = np.asarray(held)
+        if (
+            held.ndim != 2
+            or held.shape[0] != self.shape[0]
+            or held.dtype.kind not in "iu"
+        ):
+            raise ValueError(
+                "held: expected a T by P array of integer contract indices"
+            )
+        if held.dtype.kind == "u" and np.any(held > np.iinfo(np.int64).max):
+            raise ValueError("held: contract index outside [-1, N)")
+        held = np.ascontiguousarray(held, dtype=np.int64)
+        floats, masks, _, vectors, scalars, flags, first, actions, future = _prepare(
+            self.market, [], self.costs, self.config
+        )
+        market = (
+            floats,
+            masks,
+            vectors,
+            scalars,
+            flags,
+            first,
+            actions,
+            future,
+            _rules(self.market, self.config.rules, False),
+        )
+        schedule = (
+            held,
+            self.end_row,
+            np.ascontiguousarray(self.margin_rate),
+            np.ascontiguousarray(self.is_future, dtype=np.uint8),
+        )
+        return market, schedule
+
+    @staticmethod
+    def _product_weights(weights, shape):
+        if isinstance(weights, Targets):
+            if weights.kind != "weights":
+                raise ValueError(
+                    "pass Targets with kind='weights' and choose product kind separately"
+                )
+            weights = weights.to_dense(*shape)
+        weights = np.ascontiguousarray(weights, dtype=np.float64)
+        if weights.shape != shape:
+            raise ValueError(f"weights: expected T by P shape {shape}")
+        return weights
+
+    def _product_result(self, output):
+        raw, stats = output
+        result = _result(
+            raw,
+            self.market.validated,
+            self.market.futures.has_crypto,
+            self.config.initial_cash,
+        )
+        result.diagnostics["futures_portfolio"] = stats
+        return result
+
+    def simulate_products(self, held, weights, kind: str = "notional") -> Result:
+        """Simulate a rolling contract schedule with T by P product targets.
+
+        held contains contract columns (-1 when unavailable). An all-NaN
+        target row leaves the plan in effect. Other rows replace the entire
+        target, treating NaN cells as zero. Targets can also be sparse
+        `Targets` of kind "weights". Choose "lots", "notional", or "margin"
+        for their units. A roll converts lots by the multiplier ratio and
+        truncates toward zero. Rounding and overlap counts are available
+        in `result.diagnostics["futures_portfolio"]`.
+        """
+        market, schedule = self._product_inputs(held, kind)
+        weights = self._product_weights(weights, schedule[0].shape)
+        return self._product_result(
+            _core.simulate_futures_products(
+                market, schedule, weights, kind, self.market.validated
+            )
+        )
+
+    def simulate_products_batch(
+        self, held, weights_list, kind: str = "notional", threads: int = 0
+    ) -> list[Result]:
+        """Run product plans in input order, sharing one prepared schedule.
+
+        Each plan accepts the same inputs as simulate_products. One thread
+        runs serially and zero uses the available CPUs.
+        """
+        if not isinstance(threads, int) or isinstance(threads, bool) or threads < 0:
+            raise ValueError("threads: expected nonnegative integer")
+        market, schedule = self._product_inputs(held, kind)
+        plans = [self._product_weights(w, schedule[0].shape) for w in weights_list]
+        outputs = _core.simulate_futures_products_batch(
+            market, schedule, plans, kind, self.market.validated, threads
+        )
+        return [self._product_result(out) for out in outputs]
 
     def simulator(self, kind: str = "notional", **kwargs):
         """A `Simulator` over this book; kind "lots" or "notional".

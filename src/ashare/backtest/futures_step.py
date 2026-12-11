@@ -1,7 +1,7 @@
 """品种层面的目标逐行推进到具体合约（``FuturesPortfolio.run`` 的实现）。
 
-规则见 ``FuturesPortfolio.simulate`` 和 ``docs/FUTURES_BACKTEST.md`` 第 6 条。这里只管
-「哪一行给引擎下什么单」；账户、成交、追保、到期都由 ``panelbt.Simulator`` 按内核规则做。
+规则见 ``FuturesPortfolio.simulate`` 和 ``docs/FUTURES_BACKTEST.md`` 第 6 条。原生驱动与
+逐行参考实现共用同一期货内核。参考实现可记录每行下单的品种和行首顺延单。
 """
 
 from __future__ import annotations
@@ -46,6 +46,13 @@ import numpy as np
 
 
 def simulate(pf, w, kind, trace=None):
+    """默认使用原生驱动，需要逐行跟踪时走参考实现。"""
+    if trace is not None:
+        return simulate_reference(pf, w, kind, trace=trace)
+    return pf.book.simulate_products(pf.held, w, kind=kind)
+
+
+def simulate_reference(pf, w, kind, trace=None):
     """逐行推进。``trace``（列表）给测试用：每行记 (行, 下单的品种, 行首顺延中的列)。"""
     book = pf.book
     sim = book.simulator("lots" if kind == "lots" else "notional")
