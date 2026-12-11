@@ -300,7 +300,7 @@ def run_bridge(bundle_dir: Path, output_dir: Path) -> None:
             return None
 
         def get_exchange_rate(self, trading_date, local, settlement=None):
-            return ExchangeRate(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+            return ExchangeRate(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
         def current_snapshot(self, instrument, frequency, dt_val):
             return None
