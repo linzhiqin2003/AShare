@@ -31,6 +31,36 @@ def run_group_weights(
     cache: ExposureCache | None = None,
     variants: list[tuple[int, bool, bool]] | None = None,
 ) -> list[dict[str, Any]] | list[list[dict[str, Any]]]: ...
+
+_ProductMarket = tuple[
+    list[NDArray],
+    list[NDArray],
+    list[NDArray],
+    list[float],
+    list[bool],
+    NDArray,
+    tuple[NDArray, NDArray, NDArray, NDArray, NDArray],
+    tuple[NDArray, NDArray, NDArray, list[NDArray]],
+    Any,
+]
+_ProductSchedule = tuple[NDArray, NDArray, NDArray, NDArray]
+_ProductOutput = tuple[dict[str, Any], dict[str, int | float]]
+
+def simulate_futures_products(
+    market: _ProductMarket,
+    schedule: _ProductSchedule,
+    weights: NDArray,
+    kind: str,
+    validate: bool,
+) -> _ProductOutput: ...
+def simulate_futures_products_batch(
+    market: _ProductMarket,
+    schedule: _ProductSchedule,
+    weights_list: list[NDArray],
+    kind: str,
+    validate: bool,
+    threads: int,
+) -> list[_ProductOutput]: ...
 def run(
     floats: list[NDArray],
     masks: list[NDArray],

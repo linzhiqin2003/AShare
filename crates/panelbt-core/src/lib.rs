@@ -2470,6 +2470,7 @@ fn run_into_scratch(
 
 pub mod crypto;
 pub mod futures;
+pub mod futures_portfolio;
 pub mod group_weights;
 pub mod rules;
 pub mod validate;

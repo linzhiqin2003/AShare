@@ -11,6 +11,9 @@ use numpy::{
     PyUntypedArrayMethods,
     ndarray::{Array2, Array3},
 };
+use panelbt_core::futures_portfolio::{
+    self, PreparedSchedule, ProductKind, ProductPlan, ProductSchedule,
+};
 use panelbt_core::{
     BatchOutput, Futures, Market, Output, Row, Settings, Stepper, TargetKind, Targets, Vectors,
     rules::Rules,
@@ -456,30 +459,25 @@ fn batch_dict<'py>(
     Ok(d)
 }
 
-#[pyfunction]
-#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
-#[allow(clippy::too_many_arguments)]
-fn run<'py>(
-    py: Python<'py>,
-    floats: Vec<PyReadonlyArray2<'py, f64>>,
-    masks: Vec<PyReadonlyArray2<'py, u8>>,
-    plans: Vec<Plan<'py>>,
-    vectors: Vec<PyReadonlyArray1<'py, f64>>,
-    scalars: Vec<f64>,
-    flags: Vec<bool>,
-    first_delist: PyReadonlyArray1<'py, i64>,
-    actions: PreparedActions<'py>,
-    future: (
+type MarketInputs<'py> = (
+    Vec<PyReadonlyArray2<'py, f64>>,
+    Vec<PyReadonlyArray2<'py, u8>>,
+    Vec<PyReadonlyArray1<'py, f64>>,
+    Vec<f64>,
+    Vec<bool>,
+    PyReadonlyArray1<'py, i64>,
+    PreparedActions<'py>,
+    (
         PyReadonlyArray1<'py, u8>,
         PyReadonlyArray1<'py, f64>,
         PyReadonlyArray1<'py, i64>,
         Vec<PyReadonlyArray2<'py, f64>>,
     ),
-    validated: Vec<bool>,
-    context: (bool, bool),
-    threads: usize,
-    rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
-) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+);
+
+fn borrow_market<'a>(inputs: &'a MarketInputs<'_>) -> PyResult<(Market<'a>, Settings<'a>)> {
+    let (floats, masks, vectors, scalars, flags, first_delist, actions, future, rule_spec) = inputs;
     if floats.is_empty() {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
     }
@@ -506,7 +504,7 @@ fn run<'py>(
         .map(|x| x.as_slice())
         .collect::<Result<_, _>>()?;
     let kind = future.0.as_slice()?;
-    let rule_arrays: Vec<&[f64]> = match &rule_spec {
+    let rule_arrays: Vec<&[f64]> = match rule_spec {
         Some((a, _)) => a.iter().map(|x| x.as_slice()).collect::<Result<_, _>>()?,
         None => Vec::new(),
     };
@@ -516,8 +514,8 @@ fn run<'py>(
         &fs,
         &ms,
         vs,
-        &scalars,
-        &flags,
+        scalars,
+        flags,
         first_delist.as_slice()?,
         actions.2.as_slice()?,
         actions.0.as_slice()?,
@@ -530,9 +528,137 @@ fn run<'py>(
         &panels,
         true,
     )?;
-    if let Some((_, terms)) = rule_spec {
-        s.rules = Some(rules(t, n, &rule_arrays, terms)?);
+    if let Some((_, terms)) = rule_spec.as_ref() {
+        s.rules = Some(rules(t, n, &rule_arrays, *terms)?);
     }
+    Ok((m, s))
+}
+
+type ScheduleInputs<'py> = (
+    PyReadonlyArray2<'py, i64>,
+    PyReadonlyArray1<'py, i64>,
+    PyReadonlyArray2<'py, f64>,
+    PyReadonlyArray1<'py, u8>,
+);
+type ProductResult<'py> = (Bound<'py, PyDict>, Bound<'py, PyDict>);
+
+#[pyfunction]
+fn simulate_futures_products<'py>(
+    py: Python<'py>,
+    market: MarketInputs<'py>,
+    schedule: ScheduleInputs<'py>,
+    weights: PyReadonlyArray2<'py, f64>,
+    kind: &str,
+    validate: bool,
+) -> PyResult<ProductResult<'py>> {
+    let mut results =
+        simulate_futures_products_batch(py, market, schedule, vec![weights], kind, validate, 1)?;
+    Ok(results.pop().expect("one product plan"))
+}
+
+#[pyfunction]
+fn simulate_futures_products_batch<'py>(
+    py: Python<'py>,
+    market: MarketInputs<'py>,
+    schedule: ScheduleInputs<'py>,
+    weights_list: Vec<PyReadonlyArray2<'py, f64>>,
+    kind: &str,
+    validate: bool,
+    threads: usize,
+) -> PyResult<Vec<ProductResult<'py>>> {
+    let kind = match kind {
+        "lots" => ProductKind::Lots,
+        "notional" => ProductKind::Notional,
+        "margin" => ProductKind::Margin,
+        _ => return Err(PyValueError::new_err("unknown product target kind")),
+    };
+    let (m, s) = borrow_market(&market)?;
+    let (held, end_row, margin_rate, is_future) = schedule;
+    let shape = held.shape();
+    if shape[0] != m.t || weights_list.iter().any(|w| w.shape() != shape) {
+        return Err(PyValueError::new_err(
+            "held and weights must have the same T by P shape",
+        ));
+    }
+    if margin_rate.shape() != [m.t, m.n] {
+        return Err(PyValueError::new_err("margin_rate: expected T by N panel"));
+    }
+    let schedule = ProductSchedule {
+        held: held.as_slice()?,
+        p: shape[1],
+        end_row: end_row.as_slice()?,
+        margin_rate: margin_rate.as_slice()?,
+        is_future: is_future.as_slice()?,
+    };
+    let plans: Vec<_> = weights_list
+        .iter()
+        .map(|w| {
+            Ok(ProductPlan {
+                weights: w.as_slice()?,
+                kind,
+            })
+        })
+        .collect::<PyResult<_>>()?;
+    let outputs = py
+        .detach(|| {
+            let prep = PreparedSchedule::new(&m, schedule, validate)?;
+            futures_portfolio::simulate_batch(&m, &s, &prep, &plans, threads)
+        })
+        .map_err(PyValueError::new_err)?;
+    outputs
+        .into_iter()
+        .map(|(out, stats)| {
+            let d = PyDict::new(py);
+            d.set_item("roll_rounding_events", stats.roll_rounding_events)?;
+            d.set_item("roll_rounding_notional", stats.roll_rounding_notional)?;
+            d.set_item("roll_overlap_events", stats.roll_overlap_events)?;
+            d.set_item("landings", stats.landings)?;
+            d.set_item("liquidation_rows", stats.liquidation_rows)?;
+            d.set_item("liquidation_dropped_waits", stats.liquidation_dropped_waits)?;
+            d.set_item("liquidation_dropped_units", stats.liquidation_dropped_units)?;
+            Ok((output_dict(py, out, m.t, m.n)?, d))
+        })
+        .collect()
+}
+
+#[pyfunction]
+#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
+#[allow(clippy::too_many_arguments)]
+fn run<'py>(
+    py: Python<'py>,
+    floats: Vec<PyReadonlyArray2<'py, f64>>,
+    masks: Vec<PyReadonlyArray2<'py, u8>>,
+    plans: Vec<Plan<'py>>,
+    vectors: Vec<PyReadonlyArray1<'py, f64>>,
+    scalars: Vec<f64>,
+    flags: Vec<bool>,
+    first_delist: PyReadonlyArray1<'py, i64>,
+    actions: PreparedActions<'py>,
+    future: (
+        PyReadonlyArray1<'py, u8>,
+        PyReadonlyArray1<'py, f64>,
+        PyReadonlyArray1<'py, i64>,
+        Vec<PyReadonlyArray2<'py, f64>>,
+    ),
+    validated: Vec<bool>,
+    context: (bool, bool),
+    threads: usize,
+    rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let inputs = (
+        floats,
+        masks,
+        vectors,
+        scalars,
+        flags,
+        first_delist,
+        actions,
+        future,
+        rule_spec,
+    );
+    let (m, s) = borrow_market(&inputs)?;
+    let (t, n) = (m.t, m.n);
+    let kind = m.futures.as_ref().map_or(&[][..], |f| f.kind);
     let targets: Vec<Targets<'_>> = plans
         .iter()
         .map(|p| {
@@ -2079,6 +2205,8 @@ fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(group_weights::run_group_weights, m)?)?;
     m.add_class::<group_weights::ExposureCache>()?;
     m.add_function(wrap_pyfunction!(weights::run_weights_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_futures_products, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_futures_products_batch, m)?)?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch_summary, m)?)?;
