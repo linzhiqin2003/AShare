@@ -2,6 +2,17 @@
 
 每一项优化一条：改了什么、手段、改动前后的配对计时、一致性结论、对应提交。试过放弃的也记。发现不合理时按提交回滚。计时条件写在每条里；忙机上的数字只看相对关系，正式数字等空闲机器上重测。
 
+## 第四轮全链路非高频性能攻坚（2026-12-12，基于 `5d11cfb`）
+
+本轮针对除高频撮合外的四处端到端瓶颈（`panelbt` 成交/持仓记录与公司行为准备、期货组合逐日换月驱动、全历史风险模型重建）实施 P-038..P-043 优化，均在 Apple M5 Pro（15 核 / 24 GB / macOS arm64）上以真实 `data/cn` 与 `data/cn/futures_panel` 实测并校验一致性：
+
+| 编号 | 做了什么 | 代表场景实测（`5d11cfb` / 参考 → 优化后） | 一致性与回归守卫 | 提交 |
+|---|---|---|---|---|
+| [P-038](perf_log.d/P-038-panelbt-trades-positions.md) | `Config.record_positions` 与 `record_trades` 解耦 + Rust 零拷贝列式 `TradesTable`（v2 列式归档兼容 v1） | 合成 4,000×5,500 日频 H=100（29.8 万笔）：`398.3 → 81.2 ms`（含持仓，**4.90×**） / **`68.3 ms`**（仅明细 0 持仓内存，**5.83×**）；真实 A 股 53.9 万笔仅明细 **42.3 ms**（25 ns/笔，省 230 MB） | 全字段 100% 逐位一致；冻结挖掘摘要不变；`test_round4_trades_actions.py` | `208e780` |
+| [P-039](perf_log.d/P-039-futures-portfolio-native.md) | `crates/panelbt-core/src/futures_portfolio.rs` 原生 Rust 期货换月驱动（免探针到期读取 + Rayon 共享日程批量） | 真实 20 品种 × 620 合约（1,455 日）：月度名义 `27.8 → 1.85 ms`（**15.0×**）、月度保证金 `30.9 → 1.83 ms`（**16.9×**）、日频名义 `31.9 → 2.57 ms`（**12.4×**）；K=32 批量 `1069.6 → 8.09 ms`（4t **132×**） / **`4.70 ms`**（自动 **228×**） | 200 随机 + 真实 20 品种三口径全字段 100% 逐位一致；`test_round4_futures_native.py`（240 项） | `60fb8b4` |
+| [P-040](perf_log.d/P-040-sparse-corporate-actions.md) | 稀疏 `CorporateActions` + Rust 并行提取/索引 + 面板旁路 `corporate_actions.npz` 持久化与重映射 | 真实 `data/cn`（4,846×5,929，51,557 事件）：转换 `np.where` 460 MB `62.8 ms` → 稀疏提取 1.7 MB **`3.84 ms`**（**16.3×**） / 旁路 **`0.165 ms`**；`Market` 完整构建 `44.6 → 14.8 / 11.5 ms`（**3.0× / 3.9×**） | 100% 逐位一致；跨稠密/稀疏旧版快照零物化恢复；不触碰 `split.npy`/`cash_dividend.npy` | `208e780` |
+| [P-041..043](perf_log.d/P-041-043-risk-rust-pipeline.md) | `portopt-core` 批量 `RollingDescriptors` / `exposures_batch` / 行主序增量 `SpecificMoments` / 正交行业压缩 SVD `specific_variance` / `factor_covariance` + 并行 `ModelCache` | 真实 A 股（N=5,929, K=42）：300d 无缓存 `6.10 → 0.632 s`（同负载配对 **4.87×**，空闲 **9.65×**）；600d 含缓存 `18.29 → 2.627 s`（**6.96×**）；全历史 4,846d 无缓存 **19.97 s** / 含落盘 **24.02 s** | 机器精度一致（`dB ≤ 2.49e-14`、`dF ≤ 7.59e-19`、`rel dD ≤ 3.00e-15`）；`test/risk/` 180 项全过 | `3352d91` |
+
 ## 第三轮全系统算法级优化与高频 5m 引擎（2026-12-06，基于 `6656598`）
 
 本轮跨越 `panelops-core`、`portopt-core`、`ashare.risk`、`ashare.portfolio` 与 `panelbt` 实施 5 项算法与内存级优化（P-033..P-037），同时打通 BTC 5 分钟涨跌预测研究全链路。所有优化以冻结的 `6656598` 在同机（Apple M5 Pro 15 核 / 24 GB / macOS arm64）完成 3 轮交替 AB/BA 配对实测：29/29 场景全部提速（**1.01× – 41.77×**，0 回退），`panelops` 与 `panelbt` 100% 逐位一致、`risk` 机器精度（$\le 6.88 \times 10^{-15}$）、`portfolio` 在锥求解器容差内（目标差 $1.17 \times 10^{-13}$），全套检验通过（`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测 + 6,911 项 pytest，0 失败）。

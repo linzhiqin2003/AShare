@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-12（第四轮性能攻坚 P-038..P-043 + RQAlpha 外部独立对账 + 模拟盘 P3 闭环）
+- **第四轮全链路非高频性能攻坚（P-038..P-043，详见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-038..P-043`）**：
+  - **P-038（`panelbt` 持仓记录解耦与零拷贝列式 `TradesTable`）**：新增 `Config.record_positions: bool | None = None` 与实现 `Sequence[Trade]` 的只读列式 `TradesTable`（Rust 零拷贝 10 列输出、v2 列式 `.npz` 归档兼容读取 v1 JSON），29.8 万笔合成回测 `398.3 → 68.3 ms`（**5.83×**，0 持仓内存），真实 A 股 53.9 万笔仅明细 **42.3 ms**（25 ns/笔，省 230 MB），冻结挖掘摘要逐位不变。
+  - **P-039（期货组合原生 Rust 换月驱动）**：`crates/panelbt-core/src/futures_portfolio.rs` 将 `FuturesPortfolio` 换月驱动下沉至 Rust（释放 GIL、免探针强平+到期读取、Rayon 共享日程批量并行），经 `FuturesBook.simulate_products` / `simulate_products_batch` 接入 `ashare.backtest.futures_step` 与 `FuturesPortfolio.run_batch`；真实 20 品种 × 620 合约（1,455 日）单次 **11.9×–16.9×**（1.75–2.57 ms），K=32 批量 **132×–228×**（4.70 ms），200 随机与真实三口径 100% 逐位一致。
+  - **P-040（稀疏 `CorporateActions` 与面板旁路索引）**：新增 `panelbt.CorporateActions` 与 Rust 并行 `extract_actions` / `action_index`（保留惰性 `Market.split`/`cash_div` 视图与旧版 `PBTSTEP2/3/4` 快照零物化兼容）；`ashare.data.panel.build` 同步发布 `corporate_actions.npz` 旁路、`Data.panel` 与 `market_from_panel` 直接按区间与证券投影重映射，4,846×5,929 公司行为转换由 460 MB / 62.8 ms 降至 1.7 MB / **3.84 ms**（旁路 **0.165 ms**），`Market` 完整构建提速 **3.0×–3.9×**。
+  - **P-041..P-043（风险模型全历史重建 Rust 管线）**：`crates/portopt-core` 新增批量 `RollingDescriptors`、`exposures_batch`、行主序增量 `SpecificMoments`、正交行业压缩 SVD `specific_variance` 与 `factor_covariance`，结合并行 `ModelCache` 落盘与零拷贝 `_prefix_chain`；真实 A 股（N=5,929, K=42）300 日无缓存 **0.632 s**（配对 **4.87×** / 空闲 **9.65×**）、600 日含缓存 **2.627 s**（**6.96×**）、全历史 4,846 日重建仅 **19.97 s**（无缓存）/ **24.02 s**（含落盘），精度达 $10^{-14}$–$10^{-19}$。
+- **外部独立体检（RQAlpha 6.5.1 对账，DESIGN 第 4 步，详见 `docs/RECON_RQALPHA.md`）**：
+  - 新增 `ashare.recon`（`rqalpha_bridge.py` + `reconcile.py`）与自动跳过测试 `test/recon/test_rqalpha_recon.py`，在隔离 `.cache/rqalpha-venv` 中直接将本地真实 `data/cn` 注入 RQAlpha `AbstractDataSource`（不进主依赖与许可证边界）。
+  - 5 年真实 A 股（2021–2025，1,212 日）6 场景审计全部通过：精确重放 **1,379/1,379** 与 **1,368/1,368** 匹配（0 股/0 元差，净值差 ≤ 0.005 bps），极端压力组（4 只非整数拆股 + 3 只退市 + 29 分红 + 科创板）净值差 `-0.015 bps`，独立权重偏差全部归因；同数据纯内存性能对比实测 `panelbt` 单次快 **7,800×–9,300×**、100 组批量快 **47,000×–81,000×**。
+- **研究→模拟盘闭环（P3，详见 `docs/PAPER_OPS.md`）**：
+  - `crates/tradecore` 新增定点费用/整手/红利税原语并接入 `crates/paperbroker-core`（含双向过户费、佣金上限、红利税、`buy_fees` 敞口，保持 v3 WAL/快照兼容）；`ashare.paper.profiles` 直接同步 `strategy.json` 参数。
+  - `ashare.paper.ops` 新增自定义 Python 策略钩子（`--callable module:func` / `--params` / `--fields` / `--allow-empty`）、`LiveSource` 活跃监控列表剪枝（清仓标的自动移出轮询）、`carry_blocked` 未成交残余跨日顺延、以及 `daily reconcile` / `nightly --reconcile` 影子回测四项归因（三日精确对账 0.0000 未解释差额，扰动四项精确拆解）。
+- **验证**：`ruff`（925 文件）、`cargo fmt`、`cargo clippy --locked -D warnings`、40 项 Rust 单测、**7,333 项 pytest**（0 失败）与 306 项前端 Vitest 全绿。
+
 ## 2026-12-07（现金流回测引擎原语、美股 ETF 数据源与通用回测可视化）
 - 设计先更新 `docs/DESIGN.md`（4.20 节与 6.14 节）及 `packages/panelbt/SPEC.md`：
   - **`panelbt` 内核与指标层（Rust + 纯 Python 参考实现对拍）**：

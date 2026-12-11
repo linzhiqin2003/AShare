@@ -92,15 +92,17 @@ doc 32、涨跌停价 doc 183、停复牌 doc 214「不定期」、ST doc 397「
 ```sh
 # 账户（只写策略定义；账本由第一个运行日的运行器建立）
 python -m ashare.paper account create <名称> --expression '<表达式>' --settings '{"universe":"csi300","rebalance":"month","top_n":30}' --capital 1000
+python -m ashare.paper account create <名称> --callable 'pkg.mod:strategy_fn' [--params '{"top_n":20}'] [--fields 'close,volume'] [--allow-empty] --capital 1000
 python -m ashare.paper account create <名称> --backtest <回测 id> [--capital 万元] [--title 展示名]
 python -m ashare.paper account create <名称> --backtest-file <回测记录.json>
 python -m ashare.paper account list | show <名称> | enable <名称> | disable <名称>
 
 # 每日流水线（调度器调用的就是这几条）
-python -m ashare.paper daily nightly          # = after-close + signal
+python -m ashare.paper daily nightly [--reconcile]  # = after-close + signal（可选附带对账）
 python -m ashare.paper daily after-close [--force] [--accept-verify]
 python -m ashare.paper daily signal [--account <名称>]
 python -m ashare.paper daily run [--until 17:00] [--account <名称>] [--dry-run]
+python -m ashare.paper daily reconcile [--account <名称>] [--start YYYYMMDD] [--end YYYYMMDD]
 python -m ashare.paper daily status           # alerts（今天没有目标等）+ 各阶段最近一次的结果
 
 # 调度文件（默认只打印；--apply 只写文件，launchd 写到暂存目录，都不加载任务）
@@ -118,7 +120,8 @@ python -m ashare.paper install-schedule --systemd --python <解释器> --env-fil
   ops/plan.json          上次信号日、上次成交日、下次信号日、待执行的成交日
   ops/targets/<日>.json  成交日的目标（运行器 --targets 的格式，另记信号日、面板版本、理由）
   ops/signals.jsonl      每次出信号一行
-  ops/runs/<日>.json     每个运行日的开始、结束、结算结果
+  ops/runs/<日>.json     每个运行日的开始、结束、结算结果（含残余未成交权重与收盘持仓权重）
+  ops/reconcile/<日>.json 影子回测对账摘要与逐日归因（`daily reconcile` 生成）
   manifest.json …        运行器的账本、快照、行情录制、日报（DESIGN 8.5）
 <账户根>/.ops/
   state/<阶段>.json       每个阶段最近一次的结果；after-close-done.json；verify-baseline.json
@@ -148,9 +151,9 @@ python -m ashare.paper install-schedule --systemd --python <解释器> --env-fil
 ```
 
 `settings` 就是回测页的设置，经回测页的 `settings.normalize` 校验（同一个白名单，不收窗口和起止日期）。
-模拟盘实际用到 `universe`、`rebalance`、`top_n`、`trade_at`、`capital`；费用、整手、红利税由模拟盘内核
-自己的规则决定（DESIGN 8.3/8.4，P3 接入 `tradecore` 后与回测统一），这里原样记录便于对账。
-`origin` 从回测建的是 `{"kind": "backtest", "id": "<回测 id>", "data_version": "<回测时的数据版本>"}`。
+P3 完成后，`paperbroker-core` 已接入 `tradecore` 共享定点费用与整手规则，新建账户的佣金率、最低佣金、双向过户费（股票 10 ppm，基金 0）、滑点（`slippage_bps`）、红利税（`dividend_tax`）、整手模式（`lots="board"|"none"`）与 `carry_blocked` 均直接取自 `strategy.json`（历史旧账本仍按开户时 manifest 冻结规则重放，保持 v3 兼容）。
+自定义策略可用 `--callable module.path:func`（函数签名 `(panel, day, params) -> dict[str, float]`，支持 `--params` JSON、`--fields` 声明所需面板字段及 `--allow-empty` 允许空仓）。
+`origin` 从回测建的是 `{"kind": "backtest", "id": "<回测 id>", "data_version": "<回测时的数据版本>"}`，自定义函数为 `{"kind": "callable"}`。
 
 ### 选股口径
 
@@ -174,10 +177,10 @@ N = 11），这时把最大的权重往下挪一个浮点末位（约 1e-17）�
 `account create --backtest <id>` 和页面接口默认只读打开回测页结果库 `<平台目录>/backtests/index.sqlite3`
 的 `backtests` 表取这条记录（不启动回测工作进程）；也可以把它存成文件交给 `--backtest-file`。
 
-## 与回测的差别
+## 与回测的差别与盘后对账
 
-- 回测默认 `carry_blocked=True`：成交日因停牌、涨跌停没做完的部分，之后每天重试到下一个调仓日。模拟盘
-  只在成交日当天对齐目标（9:15–14:56:50 每 30 秒一轮），之后几天不补；没做完的差额留到下一次调仓。
+- `carry_blocked`（P3 已对齐）：成交日因停牌、涨跌停等未能成交的目标差额记入 `ops/runs/<日>.json` 的 `residual_weights`；开启 `carry_blocked=true` 时，下一盘后 `daily signal` 自动生成顺延补单目标（`顺延补单：<原日期>`），锁定待补证券并保留其余持仓相对比例，直至补齐或下一次正式调仓覆盖。
+- 盘后影子对账（`daily reconcile` / `daily nightly --reconcile`）：以账户实际成交日目标与相同 `strategy.json` 设置驱动原生 `panelbt` 影子回测，将模拟盘与影子回测的净值差按开户资金拆解为 **执行价与收盘标价差（`price_slippage_diff`）、费用与税差（`fee_tax_diff`）、未成交股数残余差（`fill_residual_diff`）、分红/利息/资金流差（`dividend_cash_diff`）与未解释差额（`unexplained_diff`）**，输出至 `ops/reconcile/<末日>.json`。
 - 回测按开盘价或收盘价一次成交；模拟盘按实时快照撮合（DESIGN 8.3、8.8）。
 - 漏过的周期末、没执行的调仓用补跑当天的数据调仓，回测里没有这种情况。
 - 指数成分：股票池用面板里当时的成分数据。指数公司事后修订成分（或 Tushare 补录）时，面板重建后历史
@@ -192,7 +195,7 @@ N = 11），这时把最大的权重往下挪一个浮点末位（约 1e-17）�
   两个账户需要 20 次，被令牌桶压到 15 次，每个账户约 8 秒一轮；账户越多每个账户越慢，总量不变。两边
   没有共享配额，录制任务若改快，要同时把这里调低。
 - 运行器的出口锁是本机独占的，同一时间只能有一个 `run`（或手工 `start`）在取数。
-- 关注列表只增不减（账本里登记过的证券都会轮询）；持仓换手多年后列表会变长。
+- 活跃监控列表剪枝（P3 已落地）：`LiveSource` 仅轮询当前仍有持仓或当日目标权重的证券，已清仓的旧证券不再占 `rt_k` 查询配额（账本内稳定整数 ID 保持不变）。
 - 停电或睡眠：launchd 模板用 `caffeinate -i` 防止空闲睡眠，但合上笔记本盖子、断电仍会睡；醒来时还在
   当天的运行时段内就从日志继续，已过截止就收尾退出；错过的行情不补。
 

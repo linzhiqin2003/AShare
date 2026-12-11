@@ -9,10 +9,14 @@ The default is the original long-only, unlevered cash account. Signed holdings
 are enabled only by `MarginModel.allow_short`.
 
 Market panels share nonempty T×N shapes. Required: `exec_price`, `close`,
-`can_buy`, `can_sell`. Optional: `volume`, `split`, `cash_div`, `delist`,
+`can_buy`, `can_sell`. Optional: `volume`, `split`, `cash_div`, `actions`
+(`CorporateActions`, mutually exclusive with dense `split`/`cash_div`), `delist`,
 `can_short`. Prices are positive finite values or NaN; volumes are nonnegative
 finite values or NaN; splits are positive finite multipliers; dividends are
-nonnegative finite amounts per pre-split share. NaN execution prices never trade.
+nonnegative finite amounts per pre-split share. `CorporateActions(days, cols,
+split, cash_div, shape)` stores strictly row-major non-neutral corporate action
+cells without materializing dense T×N arrays; `Market.split`/`Market.cash_div`
+expose lazy read-only compatibility views when constructed from `actions`. NaN execution prices never trade.
 NaN closing marks use the most recent valid close adjusted for intervening
 corporate actions: `mark = max(mark - cash_div, 0) / split`. This price series
 also applies on reentry and to delisting recovery. Before any valid close,
@@ -157,8 +161,12 @@ Daily arrays include nav=E/initial_cash, equity, cash, long_value, short_value,
 turnover, commission, tax, other_fee, slippage_cost, impact_cost, blocked counts,
 dividend_gross, dividend_tax, actual cash_flow, withdrawal_shortfall, cash_interest,
 borrow_cost, financing_interest, initial margin_usage and maintenance margin_call.
-Trade and position recording is optional; delisting, liquidation and bankruptcy
-events are always available. Diagnostics count original branches; coverage counts
+Trade and position recording are independently configurable via `Config.record_trades`
+and `Config.record_positions` (`None` follows `record_trades` for backward
+compatibility; `record_trades=True, record_positions=False` avoids allocating the
+T×N positions matrix). `Result.trades` is a read-only columnar NumPy `TradesTable`
+implementing `Sequence[Trade]` (lazy indexing to `Trade`, zero-copy slicing,
+`to_dict()`, `to_list()`); delisting, liquidation and bankruptcy events are always available. Diagnostics count original branches; coverage counts
 new branches separately so original coverage tests retain their meaning.
 
 Turnover=(sum of absolute effective execution amounts)/2/pretrade equity.
@@ -174,7 +182,8 @@ For cash accounts, sum(contribution)+sum(cash_interest)=final equity-initial
 cash-net inflows. With financing, subtract financing_interest as a separate
 account-level expense. Financing is not arbitrarily attributed to one security.
 
-`to_npz` stores versioned arrays and JSON, never pickle; `from_npz` rejects unknown
+`to_npz` stores versioned arrays and JSON (format v2 writes columnar `trades__*`
+arrays directly; `from_npz` continues reading legacy v1 JSON trades), never pickle; `from_npz` rejects unknown
 versions and loads with allow_pickle=False. Event types, batch axes and counters
 round-trip. `to_frame` lazily imports optional pandas and accepts only a single
 strategy. Batch results prepend K, preserve input order, and are bitwise identical
@@ -721,12 +730,13 @@ row (below); outside it margin and fees are zero and need no value.
    a row that opens at the limit and then trades away from it is not caught,
    so a fill at such an open is optimistic. With limit prices available, pass
    `limit_up`/`limit_down` and leave `infer_locked` off.
-6. **Rolls.** The book holds individual contracts; the research package
-   steps product targets onto contracts on its roll schedule (decision at row
-   t−1's close, execution at row t's open, both legs paying fees and
-   slippage). A roll row moves only the rolling product (same lots, rescaled
-   by the multiplier ratio); other positions do not trade. Continuous prices
-   are for signals only.
+6. **Rolls.** The book holds individual contracts; `FuturesBook.simulate_products`
+   and `simulate_products_batch` execute the product-rolling loop directly in Rust
+   over the same `Stepper` kernel (decision at row t−1's close, execution at row
+   t's open, both legs paying fees and slippage, sharing the prepared schedule
+   across parallel batch runs). A roll row moves only the rolling product (same
+   lots, rescaled by the multiplier ratio); other positions do not trade. Continuous
+   prices are for signals only.
 7. **End rows.** A futures column ends on `min(expiry, last_hold + 1)`.
    `last_hold[N]` is the last row a position may be held at the close (a
    retail position limit); the next row still trades normally, and whatever

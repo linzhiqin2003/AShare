@@ -723,6 +723,15 @@ NumPy ufunc 批量计算，保留所用数学库的逐位结果，其余逐日�
 
 完整英文执行规格见 `packages/panelbt/SPEC.md`；Rust 内核、纯 Python 参考实现、随机对拍、性质测试与变异检查同步齐备。
 
+### 4.21 第四轮引擎与风险管线原语（2026-12-12）
+
+在保持既有回测、快照与因子挖掘摘要逐位不变的前提下，补齐四项关键性能与工程原语（详细实测见 `docs/PERF_LOG.md`）：
+
+1. **持仓与成交明细解耦 + 零拷贝列式 `TradesTable`（P-038）**：`Config.record_positions: bool | None = None`（默认 `None` 跟随 `record_trades`）；仅需成交明细时设 `record_trades=True, record_positions=False`，彻底省掉 `T×N` 持仓矩阵分配（4,846×5,929 省 230 MB）。Rust 侧直接返回 10 列只读 NumPy 数组封装为实现 `Sequence[Trade]` 的 `TradesTable`（按需惰性装箱 `Trade`、零拷贝切片、`to_npz` v2 列式直存且兼容读取 v1 JSON）。
+2. **期货组合原生 Rust 换月驱动（P-039）**：`crates/panelbt-core/src/futures_portfolio.rs` 直接在 Rust 内驱动 `Stepper`（释放 GIL、免探针直读当日 `expiries` 处理强平+结束行、Rayon 共享换月日程批量并行），经 `FuturesBook.simulate_products` / `simulate_products_batch` 暴露并接入 `ashare.backtest.futures_step` / `FuturesPortfolio.run_batch`；Python `simulate_reference` 保留供 `trace` 跟踪与逐位对拍。
+3. **稀疏 `CorporateActions` 与旁路索引（P-040）**：`panelbt.CorporateActions(days, cols, split, cash_div, shape)` 与 Rust `extract_actions` / `action_index` 替代全市场稠密 `np.where` 拷贝（4,846×5,929 从 460 MB 降至 1.7 MB），`Market.split`/`cash_div` 保留惰性兼容视图与旧版 `PBTSTEP2/3/4` 快照零物化兼容；`ashare.data.panel.build` 同步原子发布 `corporate_actions.npz` 旁路文件，`market_from_panel` 与 `Data.panel` 直接切片重映射、不加载稠密公司行为矩阵。
+4. **风险模型全量重建 Rust 管线（P-041..043）**：`crates/portopt-core` 新增批量滚动描述符 `RollingDescriptors`、批量风格暴露 `exposures_batch`、行主序增量特质矩 `SpecificMoments`、正交行业压缩 SVD 特质方差 `specific_variance` 与因子协方差 `factor_covariance`，结合 `ModelCache` 后台并行写入与零拷贝 `_prefix_chain`，端到端全历史 A 股风险模型重建由 ~150 s 级压进 ~20 s 级（机器精度一致）。
+
 ## 5. panelops：因子算子
 
 
@@ -1167,7 +1176,7 @@ REFERENCES = {"my_range": my_range}
 | 1c | `panelbt` 期货对冲腿（4.11） | 参考实现、对拍、性质测试（逐日结算守恒、到期平仓、保证金占用）和变异检查通过；不含期货的结果与 1b 逐位一致 |
 | 2 | 数据层：采集、原始库、行情面板、校验 | 小样本端到端跑通；全量下载完成后校验报告无未解释的差异 |
 | 3 | `panelops` + 单因子检验 | 每个算子有基线对比数字和实现方式的依据；算子对拍通过；一个因子的完整报告能在真实数据上生成 |
-| 4 | rqalpha 对账 + 第一批因子复现 | 同一组持仓的净值偏差有逐项解释；红利低波的结果与已知结论方向一致 |
+| 4 | rqalpha 对账（已完成，见 `docs/RECON_RQALPHA.md`）+ 公开因子库复现 | 隔离 RQAlpha 6.5.1 在 5 年真实 A 股 6 场景逐笔对账 1,379/1,379 匹配、0 股/0 元差，偏差逐项归因 |
 | 5 | 时点财务与事件数据 | 任取一天，面板里的财务值都能追溯到当天已公告的报告 |
 | 6 | 滚动训练 + 组合构建 → 中证 1000 增强基线 | 基线回测完整跑通，结果记入试验账本 |
 | C1 | `panelbt` 加密货币内核能力（4.17 第 1–6 条） | 先写确定性反例并给期望值，再独立扩展参考实现、对拍语料覆盖 4.17「验证」列出的全部分支、逐位不变的性质测试、手算例子、变异检查通过；不给新输入时全部现有测试逐位不变 |
@@ -1189,7 +1198,7 @@ REFERENCES = {"my_range": my_range}
 |---|---|---|
 | P1 | `paperbroker` 内核：订单状态机、快照撮合、账户、结算、事件日志，加 Python 绑定和回放工具 | 8.7 的性质测试、回放一致性、崩溃恢复全部通过 |
 | P2 | `ashare.paper`：实时行情采集与录制、交易时段调度、命令行 | 用历史分钟线合成的快照流端到端跑通一个交易日 |
-| P3 | 接入 `tradecore`，与 `panelbt` 对账 | 同一天的成交交给 `panelbt` 回放，费用、持仓、现金一致 |
+| P3 | 接入 `tradecore`，与 `panelbt` 对账（已完成，见 `docs/PAPER_OPS.md`） | `paperbroker-core` 接入 `tradecore` 定点费用/整手/红利税，支持 `--callable` 自定义策略、活跃监控剪枝、`carry_blocked` 顺延与 `daily reconcile` 影子回测四项归因（精确对账 0.0000 未解释差额） |
 | P4 | 常驻运行与实盘时段联调 | 连续运行若干交易日，中途重启能恢复；录制的真实快照回放结果与当时一致 |
 | B1 | 券商接口（第 9 节）：统一接口、模拟盘适配器、miniQMT 适配器的系统侧（假 `xtquant`） | 同一套契约测试在两个适配器上都通过；预交易风控和暂停、全撤有测试；不发出任何真实委托 |
 
