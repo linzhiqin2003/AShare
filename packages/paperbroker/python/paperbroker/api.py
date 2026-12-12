@@ -225,16 +225,20 @@ class Broker:
         self._sync_symbols()
         return result
 
-    def _capture(self) -> list[Event]:
+    def _capture(self, *, replaying: bool = False) -> list[Event]:
         events = json.loads(self._core.events())
         if events:
             day = events[-1]["day"]
-            self.history = [e for e in self.history if e["day"] == day]
-            self._pending = [e for e in self._pending if e["day"] == day]
-            self.daily_states = {
-                k: v for k, v in self.daily_states.items() if int(k) == day
-            }
-        self._pending.extend(events)
+            # A replay has no consumers until recovery finishes. The core tags
+            # every event in a batch with one day, so only rescan on rollover.
+            if not replaying or not self.history or self.history[-1]["day"] != day:
+                self.history = [e for e in self.history if e["day"] == day]
+                self.daily_states = {
+                    k: v for k, v in self.daily_states.items() if int(k) == day
+                }
+            if not replaying:
+                self._pending = [e for e in self._pending if e["day"] == day]
+                self._pending.extend(events)
         self.history.extend(events)
         if any(e["type"] == "settled" for e in events):
             summary = self.summary()

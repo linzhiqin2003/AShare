@@ -6,8 +6,6 @@ from functools import lru_cache
 
 import numpy as np
 
-from ashare.factor import groupbt
-
 from .analysis import finite, packed
 
 # 与数据目录的默认值一致；访问名单通过公开 Data.indexes，不反向依赖 catalog 内部模块。
@@ -88,35 +86,54 @@ class Benchmarks:
         output = dict(selected, parts=[], relatives={})
         if not selected["symbol"]:
             return output
+        # 相同成交时点和日期轴只做一次指数查找。仅保留每个窗口的上一条，
+        # 不把搜索过的整套日期组合缓存到服务或磁盘。
+        previous = {}
         for run in runs:
             if run["status"] != "complete":
                 continue
-            arrays = store.series(run["id"])
-            daily = self.daily(selected["symbol"], run["settings"]["trade_at"])
+            trade_at = run["settings"]["trade_at"]
+            daily = self.daily(selected["symbol"], trade_at)
             relative, parts = {}, []
-            for part, _ in (("is", groupbt.IS), ("validation", groupbt.VALIDATION)):
-                dates = arrays[f"{part}.dates"]
-                baseline = np.array([daily.get(str(day), np.nan) for day in dates])
-                top = arrays[f"{part}.groups"][0]
-                keep = np.isfinite(top) & np.isfinite(baseline)
-                excess = top[keep] - baseline[keep]
-                volatility = np.std(excess, ddof=1) if len(excess) > 1 else np.nan
-                relative[part] = {
-                    "excess": finite(np.mean(excess) * 240) if len(excess) else None,
-                    "information_ratio": finite(
-                        np.mean(excess) / volatility * np.sqrt(240)
-                    )
-                    if volatility > 0
-                    else None,
-                    "n": int(keep.sum()),
-                }
-                parts.append(
-                    {
-                        "part": part,
-                        "dates": dates.tolist(),
-                        "series": {"benchmark": packed(baseline)},
+            with store.open_series(run["id"]) as file:
+                for part in ("is", "validation"):
+                    dates = file[f"{part}.dates"]
+                    cached = previous.get(part)
+                    if (
+                        cached is not None
+                        and cached[0] is daily
+                        and cached[1].dtype == dates.dtype
+                        and np.array_equal(cached[1], dates)
+                    ):
+                        baseline = cached[2]
+                    else:
+                        baseline = np.array(
+                            [daily.get(str(day), np.nan) for day in dates]
+                        )
+                        previous[part] = daily, dates, baseline
+                    top = file[f"{part}.groups"][0]
+                    keep = np.isfinite(top) & np.isfinite(baseline)
+                    excess = top[keep] - baseline[keep]
+                    volatility = np.std(excess, ddof=1) if len(excess) > 1 else np.nan
+                    relative[part] = {
+                        "excess": finite(np.mean(excess) * 240)
+                        if len(excess)
+                        else None,
+                        "information_ratio": finite(
+                            np.mean(excess) / volatility * np.sqrt(240)
+                        )
+                        if volatility > 0
+                        else None,
+                        "n": int(keep.sum()),
                     }
-                )
+                    if not output["parts"]:
+                        parts.append(
+                            dict(
+                                part=part,
+                                dates=dates.tolist(),
+                                series={"benchmark": packed(baseline)},
+                            )
+                        )
             output["relatives"][run["id"]] = relative
             if not output["parts"]:
                 output["parts"] = parts
