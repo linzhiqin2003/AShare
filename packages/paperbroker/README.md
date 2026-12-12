@@ -112,6 +112,11 @@ Output types: `appended`, `accepted`, `rejected`, `fill`, `ended`, `account`, `s
 `suspended`, `quantity`, `tick`, `price_band`, `cash`, `sellable`, `unknown_order`,
 `time`, `already_settled`, `invalid_action`.
 
+`report_inputs()` returns a detached tuple of account, instrument names, marks
+and all current-day orders from one ledger read. Names and marks use symbol ID
+order. Reading these values leaves pending events intact. Use `summary()` for the
+version 3 daily report, which includes only nonempty positions and their IDs.
+
 Settlement requires `closed` and the current day, expires DAY orders, applies any
 explicit corporate actions, unlocks positions and emits an account snapshot. Call
 it once per trading day before advancing the day. The raw `corporate` event is
