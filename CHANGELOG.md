@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-12（合入 PR #10 稳定性与内存留存修复 `P-055..P-057` + 阿里云 OSS 共享数据同步）
+- **合入 PR #10（`d73a290`，稳定性、防损坏修复与 `P-055..P-057`）**：
+  - `paperbroker` WAL 提交后异常锁死故障句柄防旧快照覆盖新进度；`panelbt.Result.to_npz` 同目录临时文件原子替换（含 NumPy 2.1 ZIP 异常处理）+ `run_batch(max_position_bytes=...)` + `Targets.snapshot()`。
+  - 平台研究/回测调度器写库或启动失败后释放名额并退避补写终态，持仓缺档/超时返回 HTTP 503；四标签页严守并发预算并即时释放诊断/结果数组（`P-055`，4 页线程模式峰值 RSS −31.5%、进程模式耗时 −32.4%）；`panelops`/`portopt` 空闲 Rayon 线程池自动回收（`P-056`，额外线程 54 → 0）；`ashare.data.manifest` 用 `weakref.finalize` 修复 SQLite 连接与 WAL 泄漏（`P-057`，96 次开关泄漏连接 96 → 0、未回写 WAL 页 192 → 0）。
+- **阿里云 OSS 共享行情同步（`src/ashare/data/oss_sync.py`、`docs/OSS_SYNC.md`、`test/data/test_oss_sync.py`）**：
+  - 基于官方 `ossutil` v2 提供 `python -m ashare.data.oss_sync push|pull|status`，严格按公开行情白名单同步（`panels` 默认同步 A 股/基金/可转债/期货面板与美股 ETF；`full` 另同步 `cn/raw` 与 `sqlite3.backup()` 无 WAL 一致性清单快照），严禁触碰 `mining`/`paper`/`platform`/`research`/`live` 与 `account.json`；版本化面板先同步 `<version>/` 后原子发布 `current.json`，附 RAM 单桶读写/只读最小权限策略模板与离线单测。
+
 ## 2026-12-12（x86 AVX-512 `log1p` 根因修复 + PR #9 `P-050..P-052` + PR #8 `P-053..P-054` + PR #5）
 - **修复 GitHub Linux x86 AVX-512 CI 偶发 1-ULP 失败（`portopt._rolling`、`ashare.risk.rolling`、`ashare.risk.fundamental`）**：定位 `test_rolling_batch_checkpoint_bits[131-291]` 在 AVX-512 机器上 `cmra_prefix[194, 127]` 出现 `0x96`/`0x95` 1-ULP 偏差的根因——NumPy 2.5.4 `DOUBLE_log1p_X86_V4` 用无符号右移检查步长，负步长（1D 或单行 2D `risk_free[:, ::-1]`）回退标量 glibc `log1p`，而多行 2D 被 `NpyIter` 缓冲为正步长走 Intel SVML `__svml_log1p8_ha`（且 1 元素逆序切片虽标 `C_CONTIGUOUS` 仍保留负步长）。统一经正步长 C 连续缓冲区调用 `np.log1p` 并补确定性回归测试。
 - **合入 PR #9（`P-050..P-052`，稀疏选股、按需简版估值与稠密窗口零拷贝错位，100% 逐字节无损）**：

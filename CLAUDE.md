@@ -73,5 +73,7 @@ A 股量化研究框架。方案见 `docs/DESIGN.md`，改设计先改它，再�
   - 合入 PR #9（`P-050..P-052`：平台/模拟盘共用稀疏选股 `top_equal_targets` 日度选股 −91.5%、简版报告按需估值 `_sample_marks` −70.1%、稠密错位 `Targets.from_dense(first_day=...)` −54.1%，全线逐字节一致）
   - 合入 PR #8（`P-053..P-054`：`Result.to_npz(..., compact=True)` v4 只读零广播归档 + `panelbt-core` 复用当前 Rayon 池与 4 槽 LRU 显式池缓存）
   - 审查修复并合入 PR #5（`docs/notebooks/single_factor_check.ipynb` + `ashare_single_factor.py` + `test/test_single_factor_notebook.py`），关闭已被替代的 PR #4（PR #3 暂不动）
+  - 合入 PR #10（`d73a290`，`P-055..P-057`：`paperbroker` 故障锁死防丢账、`panelbt` NPZ 原子落盘、平台调度防假死与持仓 503、并发预算与任务数组即时释放、`panelops`/`portopt` 空闲线程池回收、`Manifest` SQLite 连接与 WAL 泄漏修复），GitHub Actions 4/4 全绿
+  - 新增阿里云 OSS 共享行情同步模块 `ashare.data.oss_sync` 与 `docs/OSS_SYNC.md`（基于 `ossutil` v2，白名单隔离私有数据、版本化面板原子发布、`sqlite3.backup()` 无 WAL 清单快照与 RAM 单桶策略模板），待用户确认是否推送及执行首次全量面板上传
 - 机器资源：派 Codex 一律 `nice -n 15 taskpolicy -b`，优先 `gpt-6.3-astra`（复杂任务不再用 `gpt-6.2-astra`），全量测试同一时间只跑一组；卡顿时跑 `~/.local/bin/calm-agents`
 - 下一步：WorldQuant BRAIN 顾问本地灵感工坊（BRAIN 指标卡 + 本地撞车去重 + Tushare PIT 财报/研报预测/资金流补厚）、P4 模拟盘常驻与实盘时段联调
