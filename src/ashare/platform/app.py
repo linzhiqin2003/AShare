@@ -427,10 +427,11 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
 
     @lru_cache(maxsize=64)
     def cached_series(run, view):
-        arrays = store.series(run)
-        if arrays is None:
-            raise HTTPException(404, "结果尚未就绪")
-        return dumps(plot_payload(arrays, view)).encode()
+        with store.open_series(run) as arrays:
+            if arrays is None:
+                raise HTTPException(404, "结果尚未就绪")
+            payload = plot_payload(arrays, view)
+        return dumps(payload).encode()
 
     @app.get("/api/runs/{run}/series")
     def series(
