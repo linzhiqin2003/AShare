@@ -207,6 +207,34 @@ def _costs_meta(costs, config):
     return out
 
 
+def _sample_marks(close):
+    """简版报告只取采样日持仓价。按列缓存缺价回溯，连续停牌不重复扫描。"""
+    cache = {}
+
+    def marks(day, held):
+        prices = close[day, held].astype(float, copy=False)
+        for j in np.flatnonzero(~np.isfinite(prices)):
+            col = held[j]
+            last, price = cache.get(col, (-1, np.nan))
+            if last > day:
+                last, price = -1, np.nan
+            # 从最近的 64 行开始，遇到有效价格立即停止；不越过已查过的日期。
+            end = day
+            while end > last + 1:
+                start = max(last + 1, end - 64)
+                chunk = close[start:end, col]
+                finite = np.flatnonzero(np.isfinite(chunk))
+                if finite.size:
+                    price = chunk[finite[-1]]
+                    break
+                end = start
+            cache[col] = day, price
+            prices[j] = price
+        return prices
+
+    return marks
+
+
 def build_tearsheet(
     result,
     market,
@@ -521,14 +549,21 @@ def build_tearsheet(
         suspended = np.asarray(suspended, dtype=bool)
         if suspended.shape != (T, N):
             raise ReportError("停牌掩码形状与行情不一致")
-    active_cols = (
-        pos.active_columns() if is_sparse else np.flatnonzero((pos > 0).any(axis=0))
-    )
-    mark = np.asarray(market.close)[:, active_cols].astype(float, copy=False)
-    for i in range(1, T):  # 停牌、无行情日沿用上一个收盘价估值（仅用于行业权重分摊）
-        bad = ~np.isfinite(mark[i])
-        if bad.any():
-            mark[i, bad] = mark[i - 1, bad]
+    if extras:
+        active_cols = (
+            pos.active_columns() if is_sparse else np.flatnonzero((pos > 0).any(axis=0))
+        )
+        mark = np.asarray(market.close)[:, active_cols].astype(float, copy=False)
+        # 完整报告的集中度需要每日估值。
+        for i in range(1, T):
+            bad = ~np.isfinite(mark[i])
+            if bad.any():
+                mark[i, bad] = mark[i - 1, bad]
+
+        def marks_at(day, held):
+            return mark[day, np.searchsorted(active_cols, held)]
+    else:
+        marks_at = _sample_marks(market.close)
     long_value = _arr(result, "long_value")
     blocked_buy = np.asarray(result.n_blocked_buy, dtype=np.int64)
     blocked_sell = np.asarray(result.n_blocked_sell, dtype=np.int64)
@@ -623,7 +658,7 @@ def build_tearsheet(
         held, shares = _day_holdings(d)
         if len(held) == 0 or not equity[d] > 0:
             return held, np.zeros(len(held))
-        val = shares * mark[d, np.searchsorted(active_cols, held)]
+        val = shares * marks_at(d, held)
         val = np.where(np.isfinite(val), val, 0.0)
         total = val.sum()
         lv = long_value[d] if long_value is not None else total

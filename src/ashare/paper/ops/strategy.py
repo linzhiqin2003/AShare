@@ -15,8 +15,7 @@
 
 选股与回测页逐位同一套函数：信号用 ``ashare.factor.Evaluator`` 在整张面板上求值（与回测页
 ``evaluate_signal`` 相同的因果算子，只是不在验证期末截断——模拟盘本来就是向前跑的），股票池
-用回测页的 ``universe_mask``，``ashare.portfolio.top_equal`` 取前 N 只等权，再经
-``ashare.portfolio.to_targets`` 规整（回测页 ``build_targets`` 的同一条路径）。
+用回测页的 ``universe_mask``，``ashare.portfolio.top_equal_targets`` 按单行生成等权稀疏目标（回测页 ``build_targets`` 的同一条路径）。
 
 自定义策略经 module:func 调用，参数为面板、信号日和参数字典。
 信号日收盘后得到的目标在下一个开市日成交（回测的
@@ -353,12 +352,12 @@ def signal_alpha(panel, expression) -> np.ndarray:
 
 
 def target_weights(alpha_row, pool, top_n: int, symbols) -> dict[str, float]:
-    """前 N 只等权 → ``to_targets`` 规整后的权重（证券 → 权重，按面板列序）。"""
-    from ashare.portfolio import to_targets, top_equal
+    """按单个信号日取等权目标，按面板列序返回证券到权重的映射。"""
+    from ashare.portfolio import top_equal_targets
 
-    w = top_equal(np.asarray(alpha_row), top_n, eligible=pool)
-    columns = np.flatnonzero(w).astype(np.int64)
-    sparse = to_targets(np.array([0], dtype=np.int64), w[columns][None, :], columns)
+    sparse = top_equal_targets(
+        np.asarray(alpha_row)[None, :], np.asarray(pool)[None, :], [0], top_n
+    )
     cols = np.asarray(sparse.cols)
     weights = np.asarray(sparse.weights, dtype=np.float64)
     return {str(symbols[int(c)]): float(x) for c, x in zip(cols, weights, strict=True)}

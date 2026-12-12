@@ -2,7 +2,7 @@
 
 全部数值来自已有模块，这里只做接线：
 - 信号：平台表达式经 `analysis.evaluate_signal` 求值（截到验证期末，TEST 不进入计算）；
-- 选股：`ashare.portfolio.top_equal` 取信号最高的前 N 只等权，`to_targets` 转稀疏目标；
+- 选股：`ashare.portfolio.top_equal_targets` 取信号最高的前 N 只等权，直接生成稀疏目标；
 - 错位：`ashare.backtest.execution_targets`，信号日收盘后的目标在下一交易日成交；
 - 行情与规则：`ashare.backtest.market_inputs`、`boards`，A 股费用 `ASHARE.costs`（历年印花税、
   过户费）、整手 `ASHARE.config`，涨跌停与停牌由面板可买可卖掩码交给引擎；
@@ -23,7 +23,7 @@ from ashare.backtest import boards, execution_targets, iso_dates, market_inputs
 from ashare.backtest.market import MASKS, RULES
 from ashare.factor import groupbt
 from ashare.factor.groupbt.api import UNIVERSES
-from ashare.portfolio import to_targets, top_equal
+from ashare.portfolio import top_equal_targets
 from ashare.report import build_tearsheet
 from ashare.report.context import index_benchmark, industry_switch_date
 
@@ -136,18 +136,7 @@ def signal_days(panel, start, stop, rebalance):
 
 def build_targets(alpha, pool, days, top_n, length):
     """每个信号日取池内信号有限值最高的 N 只等权，返回成交日上的 `panelbt.Targets`。"""
-    rows, chosen = [], set()
-    for d in days:
-        w = top_equal(alpha[d], top_n, eligible=pool[d])
-        rows.append(w)
-        chosen.update(np.flatnonzero(w).tolist())
-    columns = np.array(sorted(chosen), dtype=np.int64)
-    dense = (
-        np.array([w[columns] for w in rows])
-        if len(rows)
-        else np.zeros((0, len(columns)))
-    )
-    sparse = to_targets(np.asarray(days, dtype=np.int64), dense, columns)
+    sparse = top_equal_targets(alpha, pool, days, top_n)
     return execution_targets(sparse, t=length, lag=1)
 
 

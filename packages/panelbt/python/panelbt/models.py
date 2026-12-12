@@ -624,15 +624,23 @@ class Targets:
         kind: str = "weights",
         limits: ArrayLike | None = None,
         validate: bool = True,
+        first_day: int = 0,
     ) -> Targets:
         """Dense rows: all-NaN = no target; NaN elsewhere = 0.
 
+        `first_day` gives the absolute row index of a window within the market.
         `limits` (T×N, NaN = ordinary) attaches a limit price to a cell; a
         cell with a limit is kept even when its weight is 0 (a limit exit).
         """
         from . import _core
 
         w = array(weights, "weights", np.float64, 2)
+        if (
+            isinstance(first_day, bool)
+            or not isinstance(first_day, (int, np.integer))
+            or not 0 <= int(first_day) <= 2**63 - max(1, len(w))
+        ):
+            raise ValueError("first_day: expected a nonnegative int64 window")
         lim = None
         if limits is not None:
             lim = array(limits, "limits", np.float64, 2)
@@ -644,6 +652,10 @@ class Targets:
         days, indptr, cols, values, lim_out, has_neg, max_sum = _core.from_dense(
             w, np.empty((0, 0)) if lim is None else lim, validate, kind_code
         )
+        # The converter owns these indices. Set their coordinates before
+        # freezing the plan, retaining the validation summaries from Rust.
+        if first_day:
+            days += int(first_day)
         for a in (days, indptr, cols, values):
             a.flags.writeable = False
         if lim is not None:
