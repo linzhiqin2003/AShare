@@ -462,7 +462,8 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     pub fn drain(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.events.pending)
     }
-    pub fn account(&self) -> Value {
+    /// Marked value and total equity, in exact ledger units.
+    pub fn valuation(&self) -> (i128, i128) {
         let market_value: i128 = self
             .state
             .positions
@@ -470,7 +471,12 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             .zip(&self.state.marks)
             .map(|(p, price)| p.total as i128 * (*price) as i128)
             .sum();
-        let mut account = json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":self.state.cash as i128+self.state.frozen as i128+market_value,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase});
+        let equity = self.state.cash as i128 + self.state.frozen as i128 + market_value;
+        (market_value, equity)
+    }
+    pub fn account(&self) -> Value {
+        let (market_value, equity) = self.valuation();
+        let mut account = json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":equity,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase});
         if self.state.config.dividend_tax_ppm != 0 {
             account["dividend_tax"] = json!(self.state.dividend_tax);
         }
