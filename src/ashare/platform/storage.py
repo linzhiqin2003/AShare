@@ -63,7 +63,7 @@ class Store:
                     "margin": "REAL",
                     "holding_days": "REAL",
                 },
-                "runs": {"benchmark": "TEXT"},
+                "runs": {"benchmark": "TEXT", "holdings_expected": "INTEGER"},
             }.items():
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 for name, kind in additions.items():
@@ -264,8 +264,8 @@ class Store:
         )
         with self.connect() as db:
             db.execute(
-                "UPDATE runs SET status='complete',summary=?,elapsed=?,data_version=? WHERE id=?",
-                (dumps(summary), elapsed, data_version, run),
+                "UPDATE runs SET status='complete',summary=?,elapsed=?,data_version=?,holdings_expected=? WHERE id=?",
+                (dumps(summary), elapsed, data_version, bool(holdings), run),
             )
             db.execute(
                 """UPDATE entries SET latest=?,status=?,sharpe=?,validation=?,turnover=?,fitness=?,
@@ -331,7 +331,9 @@ class Store:
                 else [f for f in [self._pending.get(run)] if f is not None]
             )
         if futures:
-            wait_futures(futures, timeout=timeout)
+            _, pending = wait_futures(futures, timeout=timeout)
+            return not pending
+        return True
 
     def close(self):
         self.wait_holdings()
