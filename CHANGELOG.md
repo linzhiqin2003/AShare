@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-12（券商插件化体系 + Rust 组合路径规则与事件策略 + 可转债全生命周期回测）
+- **券商 / 行情 / 钩子 Mod 插件化体系（`ashare.broker` + `ashare.paper`，详见 `docs/BROKER_PLUGINS.md`、`docs/DESIGN.md` 9.2）**：
+  - 定义统一 9 态订单状态机（`OrderStatus`）、不可变领域模型与 `BrokerAdapter` / `FeedAdapter` / `HookPlugin` 协议（显式连接态不自重连、`BrokerQueryError` 严格区分查询失败与空结果、`client_order_id ≤ 24 ASCII` 幂等提交）。
+  - 基于 Python `entry_points` 实现 `ashare.brokers` / `ashare.feeds` / `ashare.hooks` / `ashare.mods` 严格发现（导入/注册/重名立即报错），内置 `"paper"`/`"paperbroker"`（`PaperBrokerAdapter` 包装现有 `paperbroker.Broker`，含崩盘恢复 `client_orders.json`）、`"tushare_rt"`/`"replay"`/`"minute"` 与 `"audit_log"`；外部实盘适配器（miniQMT / CTP / IBKR 等）可在独立包挂载、零污染主库依赖。
+  - 新增适配器前置预交易风控门 `RiskGuard`（实盘适配器默认 `dry_run=True` 必须人工显式关闭；单笔金额、单股权重、单日笔数、每秒速率、价格偏离、可卖数量、黑名单 7 项检查；`pause()` / `resume()` / `cancel_all()`；崩溃未决委托 `_uncertain` 核查与白名单脱敏审计日志）。
+  - 接入 `ashare.paper.ops`（`strategy.json` v1 100% 向后兼容，新增 `python -m ashare.paper plugins list [--json]` 与 `account create --broker/--feed/--hook`，插件产出的 v2 日报直接走 `daily reconcile` 影子对账、`unexplained_diff == 0.0`）。
+- **组合级路径依赖声明式规则与轻量事件驱动策略接口（`panelbt`，详见 `packages/panelbt/SPEC.md`、`docs/DESIGN.md` 4.22）**：
+  - **Rust 声明式 `PortfolioRules`**（`crates/panelbt-core/src/portfolio_rules.rs` + `Config.portfolio_rules`）：单态化编译保证未启用时零运行时开销且保持原有快照（`PBTSTEP3/4`）与冻结摘要逐位不变；启用时在 `run` / `run_batch` / `run_batch_summary` / `Simulator`（`PBTSTEP5` 快照可恢复）全链路提供严格因果的**回撤阶梯降仓**（含滞回恢复与非调仓日触发减仓）、**组合回撤止损与冷却重置**、**滚动 Welford / EWMA 目标波动率缩放**，新增 `TradeReason.PORTFOLIO_DRAWDOWN` / `PORTFOLIO_STOP`，并与独立纯 Python 参考实现 `reference_portfolio_rules.py` 随机逐位对拍通过。
+  - **轻量事件驱动 `Strategy` 接口**（`packages/panelbt/python/panelbt/strategy.py`）：在 Rust `Simulator` 上封装 `Strategy` / `Context` / `PositionView` / `StrategyRunner` / `run_strategy`，支持 `on_start` / `on_bar` / `on_after_bar` / `on_end`、四种目标下单模式与资金划转；`ctx.history()` 严格止于 `day - 1` 杜绝前视、`ctx.positions` 直连 Rust 稀疏持仓列（500 日 × 2,000 股 × 30 持仓每日读完整持仓仅 **34.9 ms**），支持无 pickle 的安全快照恢复。
+- **可转债全生命周期回测升级（`ashare.data.cb_rules` + `ashare.backtest.cb`，详见 `docs/CB_BACKTEST.md`、`docs/DESIGN.md` 6.15）**：
+  - 新增 `coupon_cashflows` 周年派息与 `coupon_tax_rate`（0% / 20% 利息税，严格防到期赎回价重复计息与摘牌后派息）、`PutEvent` 回售行权结算、`exchange_fees=True` 沪深经手费与 `in_conversion_period` 转股期掩码（保持原 `cb_market` 默认行为 100% 向后兼容）。
+  - 新增 `run_cb_backtest` 三模式赎回/转股生命周期（`"exit"` / `"redemption"` / `"convert"` 经济转股：Decimal 精确整股 + 零头现金、T+1 卖股含两代印花税与跌停/停牌顺延及逐笔重放对齐）、`compare_redemption_modes`、`cb_stock_market` 转债+正股联合面板、`double_low_weights` 双低轮动与 `discount_arb_backtest` 负溢价折价转股套利；2020–2024 真实 `data/cn/fund_panel/cb` 1,212 日双低周度轮动三模式净值分别为 2.4495 / 2.4145 / 2.4587，折价套利独立 Decimal 复算 0 股差、现金/权益误差 `< 1e-6` 元。
+
 ## 2026-12-12（第五轮全链路无损内存优化 P-046..P-049）
 - **P-046（`ashare.data` 惰性 SQLite 清单与前缀扫描）**：`Manifest` 改为按需主键前缀范围扫描，避免 `ad.open()` 启动时全量反序列化 87,785 行分区元信息；`Store.open_reader` / `Manifest.pin_reader()` 用 `clonefile`/`FICLONE`/WAL 事务固定一致性快照并保持插入序。真实 `data/cn` 启动峰值 RSS `294.4 → 90.5 MB`（**−69.3%**）、耗时 `208.1 → 15.2 ms`（**13.7×**），期货组合构建提速 **3.73×**。
 - **P-047（`ashare.risk` 零拷贝 mmap 面板与低峰值初始化）**：新增零拷贝 `PanelView` 与 `_CastView` 惰性窗口转型、行业码 `int8/int16` 紧凑查找表、分块 `adjusted_returns` 与连续批量视图。600 日风险模型初始化峰值 RSS **`3,212.6 → 261.4 MB`（−91.9%）**，全程峰值 **`3,212.6 → 697.4 MB`（−78.3%，省 2.52 GB）**，总耗时 `3,714.7 → 1,602.2 ms`（**2.32×**），输出逐位一致。
