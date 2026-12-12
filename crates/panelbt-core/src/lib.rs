@@ -89,6 +89,7 @@ pub struct Settings<'a> {
     pub borrow: &'a [f64],
     /// Declarative exit rules and limit-order settings (spot only).
     pub rules: Option<rules::Rules<'a>>,
+    pub portfolio_rules: Option<&'a portfolio_rules::PortfolioRules>,
 }
 impl Settings<'_> {
     fn record_dense_positions(&self) -> bool {
@@ -1210,6 +1211,7 @@ pub struct Core {
     fm_before: f64,
     flow: f64,
     pub rb: rules::RuleBook,
+    portfolio: Option<Box<portfolio_rules::Policy>>,
     static_flow: bool,
     past_day: Vec<i64>,
     past_val: Vec<f64>,
@@ -1283,6 +1285,7 @@ impl Core {
             bankrupt: false,
             fm_before: 0.0,
             flow: 0.0,
+            portfolio: s.portfolio_rules.map(portfolio_rules::Policy::new),
             rb: if track {
                 rules::RuleBook::new(m.n)
             } else {
@@ -2336,6 +2339,7 @@ impl Core {
         self.out.expiries.clear();
         self.out.reasons.clear();
         self.out.rule_counts.clear();
+        self.portfolio = s.portfolio_rules.map(portfolio_rules::Policy::new);
         self.out.error = None;
         if let Some(trades) = self.out.trades.as_mut() {
             trades.clear();
@@ -2394,7 +2398,10 @@ impl Core {
             self.out.contribution[i] += st.shares[i] * st.last[i];
         }
         if s.rules.is_some() {
-            self.out.rule_counts = self.rb.counts.to_vec();
+            self.out.rule_counts.extend(self.rb.counts);
+        }
+        if let Some(p) = &self.portfolio {
+            self.out.rule_counts.extend(p.counts);
         }
     }
     /// A maintenance call at the last close (liquidation is due on this row).
@@ -2467,7 +2474,13 @@ impl RunScratch {
     }
 }
 
-fn run_loop_scratch<const CLASSIC: bool, const FUT: bool, const T: bool, const C: bool>(
+fn run_loop_scratch<
+    const CLASSIC: bool,
+    const FUT: bool,
+    const T: bool,
+    const C: bool,
+    const PORTFOLIO: bool,
+>(
     m: &Market<'_>,
     targets: &Targets<'_>,
     s: &Settings<'_>,
@@ -2513,16 +2526,21 @@ fn run_loop_scratch<const CLASSIC: bool, const FUT: bool, const T: bool, const C
         } else {
             None
         };
-        sc.core.trade::<CLASSIC, FUT, T, C>(
-            day,
-            row,
-            targets.kind,
-            m,
-            s,
-            &mut st,
-            &mut book,
-            &mut trk,
-        );
+        if PORTFOLIO {
+            sc.core
+                .portfolio_trade::<CLASSIC, T>(day, row, m, s, &mut st, &mut book, &mut trk);
+        } else {
+            sc.core.trade::<CLASSIC, FUT, T, C>(
+                day,
+                row,
+                targets.kind,
+                m,
+                s,
+                &mut st,
+                &mut book,
+                &mut trk,
+            );
+        }
         if let Some(p) = pos_dst.as_deref_mut() {
             let base = day * m.n;
             p[base..base + m.n].copy_from_slice(st.shares);
@@ -2543,54 +2561,74 @@ fn run_into_scratch(
         .then(|| SparsePositions::new(m.t));
     let crypto = m.futures.as_ref().is_some_and(|f| f.crypto.is_some());
     let track = s.rules.is_some() || !targets.limits.is_empty();
+    if s.portfolio_rules.is_some() {
+        if m.futures.is_some() || targets.kind != TargetKind::Weights {
+            sc.core.out.error = Some("portfolio_rules require spot weight targets".into());
+            return;
+        }
+        return match (s.flags[6], track) {
+            (true, true) => {
+                run_loop_scratch::<true, false, true, false, true>(m, targets, s, sc, pos_dst)
+            }
+            (true, false) => {
+                run_loop_scratch::<true, false, false, false, true>(m, targets, s, sc, pos_dst)
+            }
+            (false, true) => {
+                run_loop_scratch::<false, false, true, false, true>(m, targets, s, sc, pos_dst)
+            }
+            (false, false) => {
+                run_loop_scratch::<false, false, false, false, true>(m, targets, s, sc, pos_dst)
+            }
+        };
+    }
     match (s.flags[6], m.futures.is_some(), track, crypto) {
         (true, false, false, false) => {
-            run_loop_scratch::<true, false, false, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, false, false, false, false>(m, targets, s, sc, pos_dst)
         }
         (false, false, false, false) => {
-            run_loop_scratch::<false, false, false, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, false, false, false, false>(m, targets, s, sc, pos_dst)
         }
         (true, true, false, false) => {
-            run_loop_scratch::<true, true, false, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, true, false, false, false>(m, targets, s, sc, pos_dst)
         }
         (false, true, false, false) => {
-            run_loop_scratch::<false, true, false, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, true, false, false, false>(m, targets, s, sc, pos_dst)
         }
         (true, false, true, false) => {
-            run_loop_scratch::<true, false, true, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, false, true, false, false>(m, targets, s, sc, pos_dst)
         }
         (false, false, true, false) => {
-            run_loop_scratch::<false, false, true, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, false, true, false, false>(m, targets, s, sc, pos_dst)
         }
         (true, true, true, false) => {
-            run_loop_scratch::<true, true, true, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, true, true, false, false>(m, targets, s, sc, pos_dst)
         }
         (false, true, true, false) => {
-            run_loop_scratch::<false, true, true, false>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, true, true, false, false>(m, targets, s, sc, pos_dst)
         }
         (true, false, false, true) => {
-            run_loop_scratch::<true, false, false, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, false, false, true, false>(m, targets, s, sc, pos_dst)
         }
         (false, false, false, true) => {
-            run_loop_scratch::<false, false, false, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, false, false, true, false>(m, targets, s, sc, pos_dst)
         }
         (true, true, false, true) => {
-            run_loop_scratch::<true, true, false, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, true, false, true, false>(m, targets, s, sc, pos_dst)
         }
         (false, true, false, true) => {
-            run_loop_scratch::<false, true, false, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, true, false, true, false>(m, targets, s, sc, pos_dst)
         }
         (true, false, true, true) => {
-            run_loop_scratch::<true, false, true, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, false, true, true, false>(m, targets, s, sc, pos_dst)
         }
         (false, false, true, true) => {
-            run_loop_scratch::<false, false, true, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, false, true, true, false>(m, targets, s, sc, pos_dst)
         }
         (true, true, true, true) => {
-            run_loop_scratch::<true, true, true, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<true, true, true, true, false>(m, targets, s, sc, pos_dst)
         }
         (false, true, true, true) => {
-            run_loop_scratch::<false, true, true, true>(m, targets, s, sc, pos_dst)
+            run_loop_scratch::<false, true, true, true, false>(m, targets, s, sc, pos_dst)
         }
     }
 }
@@ -2599,6 +2637,7 @@ pub mod crypto;
 pub mod futures;
 pub mod futures_portfolio;
 pub mod group_weights;
+pub mod portfolio_rules;
 pub mod rules;
 pub mod validate;
 pub mod wallets;
@@ -2627,6 +2666,7 @@ pub struct BatchOutput {
     pub contribution: Vec<f64>,
     pub counts: Vec<i64>,
     pub rule_counts: Option<Vec<i64>>,
+    pub rule_len: usize,
     pub wallet_balance: Option<Vec<f64>>,
     pub unrealized: Option<Vec<f64>>,
     pub positions: Option<Vec<f64>>,
@@ -2739,7 +2779,13 @@ pub fn run_batch_summary(
     let k = targets.len();
     let t = m.t;
     let crypto = m.futures.as_ref().is_some_and(|f| f.crypto.is_some());
-    let count_len = if crypto { COUNTS } else { 39 };
+    let base_len = if crypto { COUNTS } else { 39 };
+    let count_len = base_len
+        + if s.portfolio_rules.is_some() {
+            portfolio_rules::COUNTERS + usize::from(s.rules.is_some()) * rules::RULE_COUNTS
+        } else {
+            0
+        };
     let mut final_nav = vec![1.0; k];
     let mut final_unit_nav = vec![1.0; k];
     let mut final_equity = vec![s.scalars[5]; k];
@@ -2774,6 +2820,7 @@ pub fn run_batch_summary(
             impact: s.impact,
             borrow: s.borrow,
             rules: s.rules,
+            portfolio_rules: s.portfolio_rules,
         };
 
         let summarize_one =
@@ -2809,7 +2856,10 @@ pub fn run_batch_summary(
                     std,
                 ]);
                 vals[7..].copy_from_slice(&close.totals);
-                let cnt: Vec<i64> = o.counts[..count_len].iter().map(|&c| c as i64).collect();
+                let mut cnt: Vec<i64> = o.counts[..base_len].iter().map(|&c| c as i64).collect();
+                if s_summary.portfolio_rules.is_some() {
+                    cnt.extend(o.rule_counts.iter().map(|&c| c as i64));
+                }
                 Ok((vals, cnt))
             };
 
@@ -2913,7 +2963,9 @@ pub fn run_batch_packed(
     let mut margin_call = vec![false; k * t];
     let mut contribution = vec![0.0f64; k * n];
     let mut counts = vec![0i64; k * count_len];
-    let mut rule_counts = has_rules.then(|| vec![0i64; k * rules::RULE_COUNTS]);
+    let rule_len = usize::from(has_rules) * rules::RULE_COUNTS
+        + usize::from(s.portfolio_rules.is_some()) * portfolio_rules::COUNTERS;
+    let mut rule_counts = (rule_len > 0).then(|| vec![0i64; k * rule_len]);
     let mut wallet_balance = has_wallet.then(|| vec![0.0f64; k * t]);
     let mut unrealized = has_wallet.then(|| vec![0.0f64; k * t]);
     let mut positions = s.record_dense_positions().then(|| vec![0.0f64; k * t * n]);
@@ -2972,9 +3024,7 @@ pub fn run_batch_packed(
         let mut margin_iter = margin_call.chunks_exact_mut(t);
         let mut contrib_iter = contribution.chunks_exact_mut(n);
         let mut counts_iter = counts.chunks_exact_mut(count_len);
-        let mut rule_iter = rule_counts
-            .as_mut()
-            .map(|v| v.chunks_exact_mut(rules::RULE_COUNTS));
+        let mut rule_iter = rule_counts.as_mut().map(|v| v.chunks_exact_mut(rule_len));
         let mut wb_iter = wallet_balance.as_mut().map(|v| v.chunks_exact_mut(t));
         let mut unr_iter = unrealized.as_mut().map(|v| v.chunks_exact_mut(t));
         let mut pos_iter = positions.as_mut().map(|v| v.chunks_exact_mut(t * n));
@@ -3113,6 +3163,7 @@ pub fn run_batch_packed(
         contribution,
         counts,
         rule_counts,
+        rule_len,
         wallet_balance,
         unrealized,
         positions,
@@ -3198,6 +3249,7 @@ impl Stepper {
                 fm_before: 0.0,
                 flow: 0.0,
                 rb: rules::RuleBook::default(),
+                portfolio: None,
                 past_day: Vec::new(),
                 past_val: Vec::new(),
             },
@@ -3352,7 +3404,27 @@ impl Stepper {
         m: &Market<'_>,
         s: &Settings<'_>,
     ) {
-        if m.futures.as_ref().is_some_and(|f| f.crypto.is_some()) {
+        if s.portfolio_rules.is_some() {
+            let day = self.day;
+            if kind != TargetKind::Weights || m.futures.is_some() {
+                self.core.out.error = Some("portfolio_rules require spot weight targets".into());
+                return;
+            }
+            self.with(v, |c, st, b, k| {
+                if s.flags[6] {
+                    c.portfolio_trade::<true, true>(day, row, m, s, st, b, k);
+                    if day + 1 < m.t {
+                        c.open::<true, false, true>(day + 1, m, s, st, b, k);
+                    }
+                } else {
+                    c.portfolio_trade::<false, true>(day, row, m, s, st, b, k);
+                    if day + 1 < m.t {
+                        c.open::<false, false, true>(day + 1, m, s, st, b, k);
+                    }
+                }
+            });
+            self.day += 1;
+        } else if m.futures.as_ref().is_some_and(|f| f.crypto.is_some()) {
             self.step_selected::<true>(v, row, kind, m, s);
         } else {
             self.step_selected::<false>(v, row, kind, m, s);
@@ -3393,6 +3465,9 @@ impl Stepper {
         if rules {
             out.rule_counts = self.core.rb.counts.to_vec();
         }
+        if let Some(p) = &self.core.portfolio {
+            out.rule_counts.extend(p.counts);
+        }
         out
     }
     /// Serialize; `header` fingerprints the inputs the snapshot belongs to.
@@ -3406,7 +3481,9 @@ impl Stepper {
             + o.contribution.len() * 8
             + v.shares.len() * 48;
         let mut w = Vec::with_capacity(est);
-        w.extend_from_slice(if o.wallet.is_some() {
+        w.extend_from_slice(if c.portfolio.is_some() {
+            b"PBTSTEP5"
+        } else if o.wallet.is_some() {
             b"PBTSTEP4"
         } else {
             SNAPSHOT_MAGIC
@@ -3459,6 +3536,9 @@ impl Stepper {
             p.cols.put(&mut w);
             p.shares.put(&mut w);
         }
+        if let Some(p) = &c.portfolio {
+            p.put(&mut w);
+        }
         let crc = codec::crc32(&w);
         w.extend_from_slice(&crc.to_le_bytes());
         w
@@ -3470,6 +3550,10 @@ impl Stepper {
                 "snapshot: format version 1 is no longer supported; create a new snapshot".into(),
             );
         }
+        let portfolio_format = blob.starts_with(b"PBTSTEP5");
+        if portfolio_format != self.core.portfolio.is_some() {
+            return Err("snapshot: incompatible portfolio_rules settings".into());
+        }
         let old = blob.starts_with(b"PBTSTEP2");
         let wallet_format = blob.starts_with(b"PBTSTEP4");
         if wallet_format && self.core.out.wallet.is_none() {
@@ -3477,7 +3561,9 @@ impl Stepper {
         }
         let body = blob
             .strip_prefix(
-                if wallet_format {
+                if portfolio_format {
+                    b"PBTSTEP5"
+                } else if wallet_format {
                     b"PBTSTEP4"
                 } else if old {
                     b"PBTSTEP2"
@@ -3632,6 +3718,10 @@ impl Stepper {
         } else {
             None
         };
+        let mut portfolio = self.core.portfolio.clone();
+        if let Some(p) = &mut portfolio {
+            p.restore(&mut r, day)?;
+        }
         if !r.is_empty() {
             return Err("snapshot: trailing bytes".into());
         }
@@ -3677,6 +3767,7 @@ impl Stepper {
             error: None,
         };
         let c = &mut self.core;
+        c.portfolio = portfolio;
         c.rb = rules::RuleBook {
             bought,
             used,
@@ -3791,6 +3882,7 @@ mod memory_tests {
             impact: &[],
             borrow: &[0.0],
             rules: None,
+            portfolio_rules: None,
         };
         let mut sc = RunScratch::new(&m, &s, false, true);
         let buffer = sc.core.out.summary.as_ref().unwrap().returns.as_ptr();

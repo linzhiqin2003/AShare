@@ -18,6 +18,7 @@ from .models import (
     CRYPTO_METRICS,
     EXTRA_COUNTERS,
     METRICS,
+    PORTFOLIO_COUNTERS,
     RULE_COUNTERS,
     Config,
     Costs,
@@ -190,6 +191,8 @@ def _prepare(
     if not isinstance(market, Market):
         raise ValueError("market: expected Market")
     t, n = market.shape
+    if config.portfolio_rules is not None and market.futures is not None:
+        raise ValueError("portfolio_rules: spot only, incompatible with futures")
     margin = config.margin
     for target in targets:
         if not isinstance(target, Targets):
@@ -415,10 +418,40 @@ def _validated(market: Market, targets: Sequence[Targets]) -> bool:
     return market.validated and all(x.validated for x in targets)
 
 
+def _portfolio_args(config):
+    rules = config.portfolio_rules
+    if rules is None:
+        return None
+    return (
+        rules.drawdown_tiers,
+        rules.drawdown_recover,
+        rules.de_risk_on_trigger,
+        rules.portfolio_stop,
+        rules.portfolio_cooldown,
+        rules.vol_target,
+        rules.vol_window,
+        rules.vol_ewma_halflife,
+        rules.vol_periods_per_year,
+        rules.vol_min_scale,
+        rules.vol_max_scale,
+        rules.vol_rebalance_only,
+    )
+
+
+def _rule_keys(size):
+    if size == len(PORTFOLIO_COUNTERS):
+        return PORTFOLIO_COUNTERS
+    if size == len(RULE_COUNTERS):
+        return RULE_COUNTERS
+    return RULE_COUNTERS + PORTFOLIO_COUNTERS
+
+
 def _diagnostics(raw: dict[str, Any]) -> dict:
     out = dict(zip(COUNTERS, raw["counts"][: len(COUNTERS)], strict=True))
     if raw["rule_counts"]:
-        out.update(zip(RULE_COUNTERS, raw["rule_counts"], strict=True))
+        out.update(
+            zip(_rule_keys(len(raw["rule_counts"])), raw["rule_counts"], strict=True)
+        )
     return out
 
 
@@ -477,6 +510,7 @@ def run(
         *_checks([targets], config),
         1,
         _rule_args(market, [targets], config),
+        _portfolio_args(config),
     )[0]
     return _result(
         raw,
@@ -514,6 +548,7 @@ def run_batch(
             *_checks(targets, config),
             threads,
             _rule_args(market, targets, config),
+            _portfolio_args(config),
         ),
         *market.shape,
         config.record_trades,
@@ -546,9 +581,19 @@ def run_batch_summary(
         *_checks(targets, config),
         threads,
         _rule_args(market, targets, config),
+        _portfolio_args(config),
     )
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
     counts = raw["counts"]
+    diagnostics = {k: counts[:, i] for i, k in enumerate(COUNTERS)}
+    if config.portfolio_rules is not None:
+        names = (RULE_COUNTERS if config.rules else ()) + PORTFOLIO_COUNTERS
+        diagnostics.update(
+            {
+                k: counts[:, i]
+                for i, k in enumerate(names, len(COUNTERS) + len(counters))
+            }
+        )
     return SummaryBatchResult(
         final_nav=raw["final_nav"],
         final_unit_nav=raw["final_unit_nav"],
@@ -566,7 +611,7 @@ def run_batch_summary(
         total_funding=raw["total_funding"] if crypto else None,
         total_clearance_fee=raw["total_clearance_fee"] if crypto else None,
         total_bankruptcy_deficit=raw["total_bankruptcy_deficit"] if crypto else None,
-        diagnostics={k: counts[:, i] for i, k in enumerate(COUNTERS)},
+        diagnostics=diagnostics,
         coverage={k: counts[:, len(COUNTERS) + i] for i, k in enumerate(counters)},
         inputs_validated=_validated(market, targets),
     )
@@ -624,7 +669,10 @@ def _batch_result(
             | (
                 {}
                 if rule_counts is None
-                else {k: rule_counts[:, i] for i, k in enumerate(RULE_COUNTERS)}
+                else {
+                    k: rule_counts[:, i]
+                    for i, k in enumerate(_rule_keys(rule_counts.shape[1]))
+                }
             ),
             coverage={
                 key: counts[:, len(COUNTERS) + i] for i, key in enumerate(counters)
@@ -680,7 +728,10 @@ def _batch_result(
             | (
                 {}
                 if rule_counts is None
-                else {k: rule_counts[:, i] for i, k in enumerate(RULE_COUNTERS)}
+                else {
+                    k: rule_counts[:, i]
+                    for i, k in enumerate(_rule_keys(rule_counts.shape[1]))
+                }
             ),
             coverage={
                 key: counts[:, len(COUNTERS) + i] for i, key in enumerate(counters)

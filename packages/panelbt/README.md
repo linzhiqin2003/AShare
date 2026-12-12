@@ -454,6 +454,73 @@ rules act on the spot columns only (a scalar percentage applies to spot
 columns; per-security or T×N values must be NaN on futures columns) and limit
 targets are rejected. The exact semantics are in [SPEC.md](SPEC.md).
 
+## Portfolio exposure rules
+
+A spot weight plan can scale exposure using prior-close unit NAV. With the
+following plan the second close crosses the first tier. The third row has
+no scheduled target, so the policy halves the holding at execution.
+
+```python
+import numpy as np
+import panelbt as bt
+
+px = np.array([[10.], [8.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+policy = bt.PortfolioRules(
+    drawdown_tiers=((0.10, 0.5), (0.25, 0.0)), drawdown_recover=0.03,
+    portfolio_stop=0.30, portfolio_cooldown=5, vol_target=0.15, vol_window=20,
+)
+account = bt.Config(portfolio_rules=policy, record_trades=True,
+                    record_positions="sparse")
+plan = bt.Targets.from_dense([[0.9], [np.nan], [np.nan], [0.8]])
+managed = bt.run(bars, plan, config=account)
+assert managed.trades[1].reason == bt.TradeReason.PORTFOLIO_DRAWDOWN
+```
+
+The stop replaces scheduled orders, blocks the next five rows and resets
+its own peak at the fifth close. Use `portfolio_cooldown=-1` to wait for
+the next target. Volatility uses a full rolling sample or an EWMA with
+`vol_ewma_halflife`. Set `vol_rebalance_only=False` for mid-cycle volatility
+reductions. The same policy works with per-position rules, batches,
+streaming summaries and snapshots. See [SPEC.md](SPEC.md#portfolio-exposure-rules).
+
+## Strategies
+
+Use `bt.run_strategy(bars, strategy, ...)` to run all rows, or step and
+resume a runner. History ends before the decision row. This example funds
+each order using a drawdown measured at the previous close.
+
+```python
+import numpy as np
+import panelbt as bt
+
+class Ladder(bt.Strategy):
+    def on_bar(self, ctx):
+        past = ctx.history("close", 60, "ETF")
+        if past.size:
+            amount = 300 if ctx.prev_close("ETF") <= 0.8 * past.max() else 100
+            ctx.deposit(amount)
+            ctx.order_value("ETF", amount)
+
+px = np.array([[10.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+account = bt.Config(initial_cash=0, min_qty=0, qty_step=0)
+runner = bt.StrategyRunner(bars, Ladder(), config=account,
+                           symbols=["ETF"], kind="delta_cash")
+runner.step()
+resumed = bt.StrategyRunner.restore(runner.snapshot(), bars, Ladder(),
+                                    config=account, symbols=["ETF"], kind="delta_cash")
+np.testing.assert_array_equal(resumed.run().cash_flow, [0, 100, 300])
+```
+
+In the default weight mode, `order_target_percent` and `close_position`
+carry other holdings at their last marked weights. `order_target_weights`
+replaces the whole row unless `clear_others=False`. In shares mode untouched
+quantities stay fixed. The delta modes accumulate `order_shares` or
+`order_value` calls. Look up one asset with `ctx.position(asset)` or read
+the lazy sparse mapping `ctx.positions`. The optional `on_after_bar` hook
+sees the next prepared boundary and a record of the completed row.
+
 ## Input validation
 
 `Market(...)` and `Targets(...)` check every cell by default (finite positive

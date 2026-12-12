@@ -62,7 +62,15 @@ def test_random_rules_match_reference():
         reasons.update(t.reason for t in actual.trades)
     # Every rule, every restriction and every order type was really exercised.
     assert all(counts[k] > 0 for k in (*RULE_COUNTERS, "liquidation")), counts
-    assert all(reasons[r] > 0 for r in R), reasons
+    per_position = (
+        R.REBALANCE,
+        R.STOP_LOSS,
+        R.TAKE_PROFIT,
+        R.TRAILING_STOP,
+        R.MAX_HOLD,
+        R.LIMIT,
+    )
+    assert all(reasons[r] > 0 for r in per_position), reasons
     for branch in (
         "gap_stop",
         "gap_target",
