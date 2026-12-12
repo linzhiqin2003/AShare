@@ -8,7 +8,7 @@ from enum import IntEnum
 from functools import cached_property
 from operator import index
 from reprlib import recursive_repr
-from typing import Any, overload
+from typing import Any, Literal, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -733,6 +733,12 @@ class Rules:
 
 @dataclass(frozen=True)
 class Config:
+    """Account settings and recording options.
+
+    By default, positions follow trade recording. Set record_positions to True
+    for a dense holdings matrix, False to omit it, or "sparse" for CSR rows.
+    """
+
     initial_cash: float = 1e7
     min_qty: ArrayLike = 100.0
     qty_step: ArrayLike = 100.0
@@ -748,20 +754,23 @@ class Config:
     margin: MarginModel = field(default_factory=MarginModel)
     rules: Rules | None = None
     reinvest_dividends: bool = False
-    record_positions: bool | None = None
+    record_positions: bool | Literal["sparse"] | None = None
 
     def __post_init__(self):
-        if self.record_positions is not None and not isinstance(
-            self.record_positions, bool
+        mode = self.record_positions
+        if (
+            mode is not None
+            and not isinstance(mode, bool)
+            and not (isinstance(mode, str) and mode == "sparse")
         ):
-            raise ValueError("record_positions: expected None or bool")
+            raise ValueError("record_positions: expected None, bool, or 'sparse'")
 
     @property
     def records_positions(self) -> bool:
         return (
             self.record_trades
             if self.record_positions is None
-            else self.record_positions
+            else bool(self.record_positions)
         )
 
 
@@ -910,6 +919,83 @@ class TradesTable(Sequence[Trade]):
 
     def __repr__(self) -> str:
         return f"TradesTable({len(self)} fills)"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SparsePositions:
+    """Closing holdings in CSR format, with sorted nonzero columns in each row."""
+
+    shape: tuple[int, int]
+    indptr: IntArray
+    cols: IntArray
+    shares: FloatArray
+
+    def __post_init__(self):
+        t, n = map(index, self.shape)
+        object.__setattr__(self, "shape", (t, n))
+        for key, dtype in (
+            ("indptr", np.int64),
+            ("cols", np.int64),
+            ("shares", np.float64),
+        ):
+            a = array(getattr(self, key), key, dtype, 1)
+            object.__setattr__(self, key, np.asarray(memoryview(a).toreadonly()))
+        ptr = self.indptr
+        if (
+            min(t, n) < 0
+            or ptr.size != t + 1
+            or ptr[0] != 0
+            or ptr[-1] != self.nnz
+            or self.cols.size != self.nnz
+            or np.any(ptr[1:] < ptr[:-1])
+            or np.any(self.cols < 0)
+            or np.any(self.cols >= n)
+            or np.any(self.shares == 0)
+        ):
+            raise ValueError("invalid sparse positions")
+        if self.nnz:
+            unordered = self.cols[1:] <= self.cols[:-1]
+            # A column can repeat or decrease at a boundary between days.
+            starts = ptr[1:-1]
+            unordered[starts[(starts > 0) & (starts < self.nnz)] - 1] = False
+            if unordered.any():
+                raise ValueError(
+                    "sparse position columns must increase within each row"
+                )
+
+    @property
+    def nnz(self) -> int:
+        return self.shares.size
+
+    def row(self, day: int) -> tuple[IntArray, FloatArray]:
+        """Borrow the column indices and signed quantities at one close."""
+        day = index(day)
+        if day < 0:
+            day += self.shape[0]
+        if not 0 <= day < self.shape[0]:
+            raise IndexError("position day out of range")
+        span = slice(self.indptr[day], self.indptr[day + 1])
+        return self.cols[span], self.shares[span]
+
+    def todense(self) -> FloatArray:
+        """Materialize the T by N holdings matrix."""
+        dense = np.zeros(self.shape, dtype=np.float64)
+        rows = np.repeat(np.arange(self.shape[0]), np.diff(self.indptr))
+        dense[rows, self.cols] = self.shares
+        return dense
+
+    def row_counts(self) -> IntArray:
+        """Count strictly positive holdings on each day."""
+        nonempty = self.indptr[1:] != self.indptr[:-1]
+        counts = np.zeros(self.shape[0], dtype=np.int64)
+        counts[nonempty] = np.add.reduceat(
+            self.shares > 0, self.indptr[:-1][nonempty], dtype=np.int64
+        )
+        return counts
+
+    def active_columns(self) -> IntArray:
+        """Return the sorted columns held long or short at any close."""
+        return np.unique(self.cols)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1067,7 +1153,7 @@ class Result:
     n_blocked_sell: IntArray
     delist_events: list[DelistEvent] | list[list[DelistEvent]]
     trades: TradesTable | list[TradesTable] | None = None
-    positions: FloatArray | None = None
+    positions: FloatArray | SparsePositions | list[SparsePositions] | None = None
     diagnostics: dict[str, int | IntArray] = field(default_factory=dict)
     impact_cost: FloatArray | None = None
     dividend_gross: FloatArray | None = None
@@ -1106,6 +1192,21 @@ class Result:
     inputs_validated: bool = True
     initial_cash: float | None = None
 
+    def __getitem__(self, strategy: int) -> Result:
+        """Select a strategy from a batch, borrowing its array rows."""
+        if self.nav.ndim != 2:
+            raise TypeError("strategy indexing requires a batch Result")
+        i = index(strategy)
+        values = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, dict):
+                value = {k: int(v[i]) for k, v in value.items()}
+            elif isinstance(value, (np.ndarray, list)):
+                value = value[i]
+            values[f.name] = value
+        return Result(**values)
+
     def to_npz(self, path) -> None:
         """Save arrays and JSON metadata without pickle or executable payloads."""
         import json
@@ -1123,6 +1224,13 @@ class Result:
             raise TypeError(type(value).__name__)
 
         meta = {k: v for k, v in vars(self).items() if k not in arrays}
+        sparse = isinstance(self.positions, (SparsePositions, list))
+        if sparse:
+            positions = meta.pop("positions")
+            rows = positions if isinstance(positions, list) else [positions]
+            for i, row in enumerate(rows):
+                for key in ("indptr", "cols", "shares"):
+                    arrays[f"positions__{i}__{key}"] = getattr(row, key)
         trades = meta.pop("trades", None)
         if trades is not None:
             if self.nav.ndim == 1:
@@ -1140,7 +1248,7 @@ class Result:
                 }
             arrays.update({f"trades__{k}": v for k, v in columns.items()})
         arrays["metadata"] = np.array(json.dumps(meta, default=encode))
-        arrays["format_version"] = np.array(2)
+        arrays["format_version"] = np.array(3 if sparse else 2)
         np.savez_compressed(path, **arrays)
 
     @classmethod
@@ -1150,7 +1258,7 @@ class Result:
 
         with np.load(path, allow_pickle=False) as archive:
             version = archive["format_version"].item()
-            if version not in (1, 2):
+            if version not in (1, 2, 3):
                 raise ValueError("unsupported Result archive version")
             values = json.loads(archive["metadata"].item())
             values.update(
@@ -1158,10 +1266,24 @@ class Result:
                     k: archive[k]
                     for k in archive.files
                     if k not in ("metadata", "format_version")
-                    and not k.startswith("trades__")
+                    and not k.startswith(("trades__", "positions__"))
                 }
             )
-            if version == 2 and "trades__day" in archive:
+            if version == 3:
+                nav = values["nav"]
+                shape = (nav.shape[-1], values["contribution"].shape[-1])
+                positions = [
+                    SparsePositions(
+                        shape,
+                        *(
+                            archive[f"positions__{i}__{key}"]
+                            for key in ("indptr", "cols", "shares")
+                        ),
+                    )
+                    for i in range(1 if nav.ndim == 1 else len(nav))
+                ]
+                values["positions"] = positions[0] if nav.ndim == 1 else positions
+            if version >= 2 and "trades__day" in archive:
                 table = TradesTable(*(archive[f"trades__{k}"] for k in _TRADE_COLUMNS))
                 if "trades__indptr" in archive:
                     ptr = archive["trades__indptr"]

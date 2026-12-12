@@ -1023,9 +1023,7 @@ pub(super) fn trade(
     core.unit *= 1.0 + ret;
     core.call = false;
     core.out.set_daily(15, m.t, day, ret);
-    if let Some(summary) = &mut core.summary {
-        summary.observe(st.cash, core.unit, ret);
-    } else {
+    if core.out.summary.is_none() {
         for (k, v) in [
             (0, super::nav(st.cash, s.scalars[5], core.unit)),
             (1, st.cash),
@@ -1048,17 +1046,9 @@ pub(super) fn trade(
             core.out.set_daily(k, m.t, day, v);
         }
     }
-    if (core.out.written_daily & (1u64 << 2)) != 0 {
-        let raw_turn = core.out.daily[2 * m.t + day];
-        if raw_turn != 0.0 {
-            core.out.daily[2 * m.t + day] = if value_before > 0.0 {
-                raw_turn * 0.5 / value_before
-            } else {
-                0.0
-            };
-        }
-    }
+    core.out
+        .close_day(m.t, day, value_before, st.cash, core.unit);
     core.previous = st.cash;
-    core.out.record_holdings(base, st.shares);
+    core.out.record_holdings(base, st, &book.held);
     Ok(())
 }

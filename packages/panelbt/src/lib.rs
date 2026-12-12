@@ -96,7 +96,7 @@ fn assemble<'a>(
     panels: &[&'a [f64]],
     validate_actions: bool,
 ) -> PyResult<(Market<'a>, Settings<'a>)> {
-    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=10).contains(&flags.len()) {
+    if fs.len() != 8 || ms.len() != 4 || scalars.len() != 10 || !(7..=11).contains(&flags.len()) {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
     }
     for (i, a) in fs.iter().enumerate() {
@@ -236,6 +236,20 @@ fn trade_columns<'py>(
     PyTuple::new(py, columns)
 }
 
+fn sparse_columns(
+    py: Python<'_>,
+    p: panelbt_core::SparsePositions,
+) -> PyResult<Bound<'_, PyTuple>> {
+    PyTuple::new(
+        py,
+        [
+            p.indptr.into_pyarray(py).into_any(),
+            p.cols.into_pyarray(py).into_any(),
+            p.shares.into_pyarray(py).into_any(),
+        ],
+    )
+}
+
 fn output_dict<'py>(
     py: Python<'py>,
     o: Output,
@@ -269,6 +283,8 @@ fn output_dict<'py>(
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
                 .into_pyarray(py),
         )?;
+    } else if let Some(p) = o.sparse_positions {
+        d.set_item("positions", sparse_columns(py, p)?)?;
     } else {
         d.set_item("positions", py.None())?;
     }
@@ -365,6 +381,19 @@ fn check_plans(
     Ok(())
 }
 
+fn batch_plane<T: numpy::Element>(
+    py: Python<'_>,
+    data: Option<Vec<T>>,
+    shape: (usize, usize),
+) -> PyResult<Option<Bound<'_, PyArray2<T>>>> {
+    data.map(|v| {
+        Array2::from_shape_vec(shape, v)
+            .map(|a| a.into_pyarray(py))
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    })
+    .transpose()
+}
+
 fn batch_dict<'py>(
     py: Python<'py>,
     o: BatchOutput,
@@ -380,22 +409,19 @@ fn batch_dict<'py>(
     d.set_item("crypto", o.crypto)?;
     d.set_item(
         "daily_f64",
-        Array3::from_shape_vec((o.n_f64, k, t), o.daily_f64)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .into_pyarray(py),
+        o.daily_f64
+            .into_iter()
+            .map(|p| batch_plane(py, p, (k, t)))
+            .collect::<PyResult<Vec<_>>>()?,
     )?;
     d.set_item(
         "daily_i64",
-        Array3::from_shape_vec((panelbt_core::I64_DAILY.len(), k, t), o.daily_i64)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .into_pyarray(py),
+        o.daily_i64
+            .into_iter()
+            .map(|p| batch_plane(py, p, (k, t)))
+            .collect::<PyResult<Vec<_>>>()?,
     )?;
-    d.set_item(
-        "margin_call",
-        Array2::from_shape_vec((k, t), o.margin_call)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .into_pyarray(py),
-    )?;
+    d.set_item("margin_call", batch_plane(py, o.margin_call, (k, t))?)?;
     d.set_item(
         "contribution",
         Array2::from_shape_vec((k, n), o.contribution)
@@ -439,6 +465,12 @@ fn batch_dict<'py>(
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
                 .into_pyarray(py),
         )?;
+    } else if let Some(positions) = o.sparse_positions {
+        let rows = positions
+            .into_iter()
+            .map(|p| sparse_columns(py, p))
+            .collect::<PyResult<Vec<_>>>()?;
+        d.set_item("positions", rows)?;
     } else {
         d.set_item("positions", py.None())?;
     }
