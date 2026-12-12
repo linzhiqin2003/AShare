@@ -260,3 +260,22 @@ def test_cb_redemption_mark_starts_after_last_trade(cb):
     assert close[LAST_TRADE] == raw[LAST_TRADE]
     assert (close[: LAST_TRADE + 1] == raw[: LAST_TRADE + 1]).all()
     assert close[LAST_TRADE + 1] == 100.3
+
+
+def test_cb_coupon_tax_and_exchange_fees(cb):
+    funds, _, _ = cb
+    cm = cb_market(funds, include_coupons=True)
+    assert cm.coupons.shape == cm.shape
+    assert cm.config(coupon_tax_rate=0.2).dividend_tax_rate == 0.2
+    assert cm.config(dividend_tax_rate=0.2).dividend_tax_rate == 0.2
+    assert (
+        cm.config(coupon_tax_rate=0.2, dividend_tax_rate=0.2).dividend_tax_rate == 0.2
+    )
+    with pytest.raises(ValueError, match="dividend_tax_rate"):
+        cm.config(coupon_tax_rate=0, dividend_tax_rate=0.2)
+    assert np.all(np.asarray(cm.costs().fee_rate_sell) == 0)
+    fees = cm.costs(exchange_fees=True)
+    np.testing.assert_array_equal(fees.fee_rate_buy, 4e-5)
+    np.testing.assert_array_equal(fees.fee_rate_sell, 4e-5)
+    np.testing.assert_array_equal(fees.tax_sell, 0)
+    assert cb_market(funds).coupons is None
