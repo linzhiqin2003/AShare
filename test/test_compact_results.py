@@ -130,9 +130,11 @@ def test_atomic_result_publication(tmp_path, monkeypatch, compact, failure):
     previous = target.read_bytes()
     assert previous == archive(result, compact=compact).read()
     original = zipfile.ZipFile.open
+    interrupted = []
 
     def write(z, name, mode="r", *args, **kwargs):
         if mode == "w" and z.namelist():
+            interrupted.append(z)
             raise OSError("injected failure")
         return original(z, name, mode, *args, **kwargs)
 
@@ -146,6 +148,9 @@ def test_atomic_result_publication(tmp_path, monkeypatch, compact, failure):
             m.setattr(os, "replace", publish)
         with pytest.raises(OSError, match="injected"):
             result.to_npz(str(target), compact=compact)
+    if failure == "write":
+        # NumPy 2.1 may otherwise leave ZipFile.__del__ seeking a closed stream.
+        assert len(interrupted) == 1 and interrupted[0].fp is None
     assert list(tmp_path.iterdir()) == [target]
     assert target.read_bytes() == previous
     assert bt.Result.from_npz(target).nav.tobytes() == result.nav.tobytes()

@@ -1439,6 +1439,7 @@ class Result:
         import os
         from pathlib import Path
         from tempfile import NamedTemporaryFile
+        from zipfile import ZIP_DEFLATED, ZipFile
 
         name = os.fsdecode(path)
         target = Path(name if name.endswith(".npz") else name + ".npz")
@@ -1447,8 +1448,12 @@ class Result:
         stream = NamedTemporaryFile(dir=target.parent, delete=False)
         temporary = Path(stream.name)
         try:
-            with stream:
-                np.savez_compressed(stream, **arrays)
+            # NumPy 2.1 does not close its ZipFile on a failed member write.
+            # Own both lifetimes, closing the archive before the temporary file.
+            with stream, ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+                for key, value in arrays.items():
+                    with archive.open(f"{key}.npy", "w", force_zip64=True) as member:
+                        np.lib.format.write_array(member, value, allow_pickle=False)
             if target.exists():
                 temporary.chmod(target.stat().st_mode & 0o777)
             os.replace(temporary, target)
