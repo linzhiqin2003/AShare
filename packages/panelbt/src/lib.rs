@@ -16,6 +16,7 @@ use panelbt_core::futures_portfolio::{
 };
 use panelbt_core::{
     BatchOutput, Futures, Market, Output, Row, Settings, Stepper, TargetKind, Targets, Vectors,
+    portfolio_rules::PortfolioRules,
     rules::Rules,
     validate::{self, Context, Domain},
 };
@@ -43,6 +44,59 @@ type Plan<'a> = (
 /// Rule terms: (max_hold, timing, both_target, cooldown, dividend_adjusts,
 /// sell_lock, until_next, limit_touch).
 type RuleTerms = (i64, u8, bool, i64, bool, bool, bool, bool);
+
+type PortfolioSpec = (
+    Vec<(f64, f64)>,
+    Option<f64>,
+    bool,
+    Option<f64>,
+    i64,
+    Option<f64>,
+    usize,
+    Option<f64>,
+    f64,
+    f64,
+    f64,
+    bool,
+);
+
+fn portfolio_rules(spec: PortfolioSpec) -> PyResult<PortfolioRules> {
+    let (
+        drawdown_tiers,
+        drawdown_recover,
+        de_risk_on_trigger,
+        portfolio_stop,
+        portfolio_cooldown,
+        vol_target,
+        vol_window,
+        vol_ewma_halflife,
+        vol_periods_per_year,
+        vol_min_scale,
+        vol_max_scale,
+        vol_rebalance_only,
+    ) = spec;
+    if vol_window < 2
+        || !(vol_min_scale >= 0.0 && vol_min_scale <= vol_max_scale && vol_max_scale.is_finite())
+    {
+        return Err(PyValueError::new_err(
+            "invalid portfolio volatility settings",
+        ));
+    }
+    Ok(PortfolioRules {
+        drawdown_tiers,
+        drawdown_recover,
+        de_risk_on_trigger,
+        portfolio_stop,
+        portfolio_cooldown,
+        vol_target,
+        vol_window,
+        vol_ewma_halflife,
+        vol_periods_per_year,
+        vol_min_scale,
+        vol_max_scale,
+        vol_rebalance_only,
+    })
+}
 
 /// Rules from six flattened arrays (open, high, low: T×N; stop, take, trail:
 /// empty, 1, N or T×N) and the scalar terms.
@@ -199,6 +253,7 @@ fn assemble<'a>(
         impact: fs[6],
         borrow: fs[7],
         rules: None,
+        portfolio_rules: None,
     };
     Ok((m, s))
 }
@@ -307,6 +362,9 @@ fn target_kind(code: u8) -> PyResult<TargetKind> {
 }
 
 fn check_target_market(kind: TargetKind, m: &Market<'_>, s: &Settings<'_>) -> Result<(), String> {
+    if s.portfolio_rules.is_some() && (kind != TargetKind::Weights || m.futures.is_some()) {
+        return Err("portfolio_rules require spot weight targets without futures".into());
+    }
     if kind.incremental() {
         if s.flags.get(7) == Some(&true) {
             return Err("delta targets are incompatible with crypto_spot".into());
@@ -437,7 +495,7 @@ fn batch_dict<'py>(
     if let Some(rc) = o.rule_counts {
         d.set_item(
             "rule_counts",
-            Array2::from_shape_vec((k, panelbt_core::rules::RULE_COUNTS), rc)
+            Array2::from_shape_vec((k, o.rule_len), rc)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?
                 .into_pyarray(py),
         )?;
@@ -654,7 +712,7 @@ fn simulate_futures_products_batch<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
+#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None, portfolio_spec=None))]
 #[allow(clippy::too_many_arguments)]
 fn run<'py>(
     py: Python<'py>,
@@ -676,6 +734,7 @@ fn run<'py>(
     context: (bool, bool),
     threads: usize,
     rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+    portfolio_spec: Option<PortfolioSpec>,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     let inputs = (
         floats,
@@ -688,9 +747,11 @@ fn run<'py>(
         future,
         rule_spec,
     );
-    let (m, s) = borrow_market(&inputs)?;
+    let (m, mut s) = borrow_market(&inputs)?;
     let (t, n) = (m.t, m.n);
     let kind = m.futures.as_ref().map_or(&[][..], |f| f.kind);
+    let portfolio = portfolio_spec.map(portfolio_rules).transpose()?;
+    s.portfolio_rules = portfolio.as_ref();
     let targets: Vec<Targets<'_>> = plans
         .iter()
         .map(|p| {
@@ -715,7 +776,7 @@ fn run<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
+#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None, portfolio_spec=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_batch<'py>(
     py: Python<'py>,
@@ -737,6 +798,7 @@ fn run_batch<'py>(
     context: (bool, bool),
     threads: usize,
     rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+    portfolio_spec: Option<PortfolioSpec>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if floats.is_empty() {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
@@ -791,6 +853,8 @@ fn run_batch<'py>(
     if let Some((_, terms)) = rule_spec {
         s.rules = Some(rules(t, n, &rule_arrays, terms)?);
     }
+    let portfolio = portfolio_spec.map(portfolio_rules).transpose()?;
+    s.portfolio_rules = portfolio.as_ref();
     let targets: Vec<Targets<'_>> = plans
         .iter()
         .map(|p| {
@@ -813,7 +877,7 @@ fn run_batch<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None))]
+#[pyo3(signature = (floats, masks, plans, vectors, scalars, flags, first_delist, actions, future, validated, context, threads, rule_spec=None, portfolio_spec=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_batch_summary<'py>(
     py: Python<'py>,
@@ -835,6 +899,7 @@ fn run_batch_summary<'py>(
     context: (bool, bool),
     threads: usize,
     rule_spec: Option<(Vec<PyReadonlyArray1<'py, f64>>, RuleTerms)>,
+    portfolio_spec: Option<PortfolioSpec>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if floats.is_empty() {
         return Err(PyValueError::new_err("invalid internal argument lengths"));
@@ -889,6 +954,8 @@ fn run_batch_summary<'py>(
     if let Some((_, terms)) = rule_spec {
         s.rules = Some(rules(t, n, &rule_arrays, terms)?);
     }
+    let portfolio = portfolio_spec.map(portfolio_rules).transpose()?;
+    s.portfolio_rules = portfolio.as_ref();
     let targets: Vec<Targets<'_>> = plans
         .iter()
         .map(|p| {
@@ -1371,6 +1438,7 @@ struct Simulator {
     future_mask: Vec<bool>,
     rule_arrays: Vec<Py<PyArray1<f64>>>,
     rule_terms: Option<RuleTerms>,
+    portfolio: Option<PortfolioRules>,
     /// Digest of the market panels, computed by the Python layer.
     market_digest: Vec<u8>,
     action_index_validated: bool,
@@ -1410,6 +1478,7 @@ macro_rules! with_market {
             n,
             rule_arrays,
             rule_terms,
+            portfolio,
             action_index_validated,
             stepper: $stepper,
             arrays: $arrays,
@@ -1533,6 +1602,7 @@ macro_rules! with_market {
             &ps,
             !*action_index_validated,
         )?;
+        $s.portfolio_rules = portfolio.as_ref();
         if let Some(terms) = *rule_terms {
             $s.rules = Some(rules(*t, *n, &rs, terms)?);
         }
@@ -1645,6 +1715,13 @@ impl Simulator {
         } else {
             mix(u64::MAX);
         }
+        if let Some(r) = &self.portfolio {
+            let mut data = Vec::new();
+            r.fingerprint(&mut data);
+            for byte in data {
+                mix(u64::from(byte));
+            }
+        }
         Ok(vec![
             2,
             self.t as u64,
@@ -1675,6 +1752,7 @@ impl Simulator {
         validate: bool,
         rule_spec: Option<(Vec<Bound<'py, PyArray1<f64>>>, RuleTerms)>,
         market_digest: Vec<u8>,
+        portfolio_spec: Option<PortfolioSpec>,
     ) -> PyResult<Self> {
         if floats.len() != 8 || masks.len() != 4 || vectors.len() != 16 {
             return Err(PyValueError::new_err("invalid internal argument lengths"));
@@ -1728,6 +1806,7 @@ impl Simulator {
                 .unwrap_or_default(),
             rule_terms: rule_spec.as_ref().map(|x| x.1),
             market_digest,
+            portfolio: portfolio_spec.map(portfolio_rules).transpose()?,
             action_index_validated: false,
             stepper: Stepper::new_empty(),
             arrays: Arrays {
@@ -2124,6 +2203,21 @@ impl Simulator {
             ))
         })?;
         Ok((scalars, pending, wallet_info))
+    }
+
+    /// Copy only the live columns. Both native books are already sparse.
+    fn held_cols<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i64>> {
+        let mut cols: Vec<_> = self
+            .stepper
+            .held
+            .iter()
+            .chain(&self.stepper.book_held)
+            .map(|&i| i as i64)
+            .collect();
+        if !self.stepper.book_held.is_empty() && !self.stepper.held.is_empty() {
+            cols.sort_unstable();
+        }
+        cols.into_pyarray(py)
     }
 
     /// Carried blocked orders as (columns, targets) arrays.
