@@ -2640,34 +2640,53 @@ pub struct BatchOutput {
     pub error: Option<String>,
 }
 
+// Only explicit thread budgets need private pools. Keep a small LRU so a
+// stream of varying requests cannot retain a pool for every batch size.
+const POOL_LIMIT: usize = 4;
+type SharedPool = std::sync::Arc<rayon::ThreadPool>;
+
+#[derive(Default)]
+struct PoolCache(Vec<SharedPool>);
+
+impl PoolCache {
+    fn get(&mut self, workers: usize) -> Result<SharedPool, rayon::ThreadPoolBuildError> {
+        let pool = if let Some(i) = self
+            .0
+            .iter()
+            .position(|p| p.current_num_threads() == workers)
+        {
+            self.0.remove(i)
+        } else {
+            let pool = SharedPool::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(workers)
+                    .build()?,
+            );
+            if self.0.len() == POOL_LIMIT {
+                self.0.remove(0);
+            }
+            pool
+        };
+        self.0.push(SharedPool::clone(&pool));
+        Ok(pool)
+    }
+}
+
 fn with_pool<R: Send>(
     threads: usize,
     tasks: usize,
     f: impl FnOnce() -> R + Send,
 ) -> Result<R, rayon::ThreadPoolBuildError> {
-    let avail = std::thread::available_parallelism().map_or(1, usize::from);
-    let workers = if threads == 0 { avail } else { threads }.min(tasks);
-    if workers <= 1 || (threads == 0 && workers >= avail) {
+    if threads == 0 || threads == 1 || tasks <= 1 {
         return Ok(f());
     }
-    static POOLS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<rayon::ThreadPool>>>,
-    > = std::sync::OnceLock::new();
-    let map = POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let pool = {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = guard.get(&workers) {
-            std::sync::Arc::clone(p)
-        } else {
-            let p = std::sync::Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(workers)
-                    .build()?,
-            );
-            guard.insert(workers, std::sync::Arc::clone(&p));
-            p
-        }
-    };
+    static POOLS: std::sync::Mutex<PoolCache> = std::sync::Mutex::new(PoolCache(Vec::new()));
+    // Release the lock before running user work. Eviction cannot invalidate
+    // a pool held by an in-flight call.
+    let pool = POOLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(threads.min(tasks))?;
     Ok(pool.install(f))
 }
 
@@ -3713,6 +3732,36 @@ fn step_day<const CLASSIC: bool, const FUT: bool, const C: bool>(
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn auto_batches_share_the_current_rayon_pool() {
+        // A small batch used to create a separate pool for every distinct K.
+        let outer = rayon::ThreadPoolBuilder::new()
+            .num_threads(5)
+            .build()
+            .unwrap();
+        outer.install(|| {
+            for jobs in 2..=5 {
+                assert_eq!(with_pool(0, jobs, rayon::current_num_threads).unwrap(), 5);
+            }
+            assert_eq!(with_pool(2, 5, rayon::current_num_threads).unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn explicit_pools_are_bounded_and_in_flight_handles_survive_eviction() {
+        let mut pools = PoolCache::default();
+        let first = pools.get(2).unwrap();
+        for n in 3..=POOL_LIMIT + 1 {
+            pools.get(n).unwrap();
+        }
+        let recent = pools.get(3).unwrap();
+        pools.get(POOL_LIMIT + 2).unwrap();
+        assert_eq!(pools.0.len(), POOL_LIMIT);
+        assert!(!pools.0.iter().any(|p| SharedPool::ptr_eq(p, &first)));
+        assert!(SharedPool::ptr_eq(&pools.get(3).unwrap(), &recent));
+        assert_eq!(first.install(rayon::current_num_threads), 2);
+    }
 
     #[test]
     fn summary_reuses_one_time_series_per_worker() {

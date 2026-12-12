@@ -270,7 +270,9 @@ Disabled metrics remain `None`. The reader supports v1 through v4.
 `result.to_frame(index=dates)` imports optional pandas lazily.
 
 `run_batch(market, targets_list, costs, config, threads=0)` shares market panels;
-zero threads means all available CPUs. Thread counts do not change per-strategy
+zero uses the current Rayon pool (by default the global pool), and one runs
+serially. Explicit parallel budgets are capped at the batch size. The four
+most recently used private pools are cached. Thread counts do not change per-strategy
 floating-point execution order. By default, `record_positions=None` follows
 `record_trades`. Set `record_trades=True, record_positions=False` for a fill
 ledger without the T×N holdings array (K×T×N for a batch). For holdings alone,
