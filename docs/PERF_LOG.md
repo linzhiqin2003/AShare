@@ -246,6 +246,10 @@ databento 依赖跳过；Rust fmt、clippy、test 及 Ruff 全部通过。未新
 完整报告与复跑方法见 [GROUPBT_PERF_REPORT.md](GROUPBT_PERF_REPORT.md) 和
 [bench/groupbt/README.md](../bench/groupbt/README.md)。真实数值仅保存在忽略的 `.cache/`。
 
+## P-067 平台持有期统计（2026-12-12）
+
+`0c3c3a8` 按快照遍历多空方向，累加天数和新进次数。五个合成场景各九对，多空均值逐位相同。平台已加载分组引擎时，中位耗时下降 84.7%–87.0%，日频场景进程峰值 RSS 165.0 → 70.9 MB。独立读取不引入回测库。[详情与独立读取对照](perf_log.d/P-067-intervals.md)
+
 ## 回测报告复用股票代码到行情列号的索引（2026-12-12）
 
 `build_tearsheet` 在首次遇到未成交明细时建立索引，供本报告的所有调仓日查询后续成交。如果整份报告没有未成交明细，就无需建表。
