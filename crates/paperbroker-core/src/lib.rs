@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tradecore::{FixedFeeTerms, fixed_dividend_net, fixed_lot_valid, rate_ceil};
 
+mod atomic;
+
 pub const WIDTH: usize = 18;
 pub const SCALE: i64 = 10_000;
 const MAX_PRICE: i64 = 1_000_000_000;
@@ -1169,6 +1171,84 @@ mod regression_tests {
         });
         assert_eq!(b.state.positions[0].total, 0);
     }
+    #[test]
+    fn rollback_restores_sale_and_transfer_balances() {
+        let mut b = broker();
+        b.apply(Input::Session {
+            time: 0,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        b.feed_at(&quote(1, 0), Some(1)).unwrap();
+        b.state.positions[0].total = 100;
+        b.state.positions[0].sellable = 100;
+        b.state.event_sequence = u64::MAX;
+        for input in [
+            Input::Order {
+                time: 2,
+                symbol: 0,
+                side: Side::Sell,
+                kind: Kind::Limit,
+                qty: 100,
+                price: 100000,
+            },
+            Input::Transfer {
+                time: 2,
+                amount: 100,
+            },
+        ] {
+            let before = b.dump();
+            assert!(b.apply_atomic(input).is_err());
+            assert_eq!(b.dump(), before);
+            assert!(b.active[0].is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_commands_keep_queued_output_and_fifo_on_the_original_engine() {
+        let mut b = broker();
+        b.apply(Input::Session {
+            time: 0,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        b.feed_at(&quote(1, 0), Some(1)).unwrap();
+        let order = Input::Order {
+            time: 2,
+            symbol: 0,
+            side: Side::Buy,
+            kind: Kind::Limit,
+            qty: 100,
+            price: 110000,
+        };
+        for _ in 0..3 {
+            b.apply(order.clone());
+        }
+        let mut reference = b.clone();
+        let sequence = b.state.event_sequence;
+        for input in [order, Input::Cancel { time: 3, id: 2 }] {
+            // Trap at the second emit, after modifying the active index.
+            b.state.event_sequence = u64::MAX - 1;
+            let before = b.dump();
+            let unchanged = b.state.quotes.as_ptr();
+            assert!(b.apply_atomic(input).is_err());
+            assert_eq!(b.dump(), before);
+            assert_eq!(b.state.quotes.as_ptr(), unchanged);
+            assert_eq!(b.active, reference.active);
+            assert_eq!(b.events.pending, reference.events.pending);
+            b.state.event_sequence = sequence;
+        }
+        // Resume without reloading a snapshot. Only the first two can fill.
+        for engine in [&mut b, &mut reference] {
+            engine.feed_at(&quote(4, 0), Some(4)).unwrap();
+            engine.feed_at(&quote(5, 2000), Some(5)).unwrap();
+        }
+        assert_eq!(b.state.positions[0].total, 200);
+        assert_eq!(b.active[0], vec![2]);
+        assert_eq!(b.dump(), reference.dump());
+        assert_eq!(b.drain(), reference.drain());
+    }
+
     #[test]
     fn malformed_batch_is_atomic() {
         let mut b = broker();

@@ -24,16 +24,9 @@ impl BrokerCore {
     fn apply(&mut self, event: &str) -> PyResult<()> {
         let input: Input =
             serde_json::from_str(event).map_err(|_| PyValueError::new_err("invalid event JSON"))?;
-        let before = self.engine.clone();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.engine.apply(input))) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.engine = before;
-                Err(PyOverflowError::new_err(
-                    "accounting overflow; input not applied",
-                ))
-            }
-        }
+        self.engine
+            .apply_atomic(input)
+            .map_err(PyOverflowError::new_err)
     }
     #[pyo3(signature = (quotes, received_at=None))]
     fn feed(
