@@ -22,6 +22,7 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 
 Targets execute on the supplied row: **the engine never shifts signals**.
 An all-NaN row means no rebalance; an all-zero row closes the portfolio.
+For an execution window, `Targets.from_dense(..., first_day=i)` uses market row `i` as row zero of the supplied array.
 `Targets.from_dense(..., kind="shares")` accepts exact signed share targets,
 including fractional/odd shares. Negative targets require
 `Config(margin=MarginModel(allow_short=True, ...))`.

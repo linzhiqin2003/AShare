@@ -19,6 +19,7 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 ```
 
 目标在给定行成交，内核不会移动信号。整行 NaN 不调仓，全零行清仓。
+对已按成交日对齐的窗口，`Targets.from_dense(..., first_day=i)` 将输入首行对应到行情第 `i` 行。
 `Targets.from_dense(..., kind="shares")` 直接指定股数，不按申报单位取整；仍受现金、保证金和可交易性约束。
 负目标要求 `Config(margin=MarginModel(allow_short=True, ...))`。
 
