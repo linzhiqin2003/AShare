@@ -98,6 +98,20 @@ def test_rebalance_unfilled_counts_names(case, ts):
     assert sum(rb["unfilled"] for rb in ts["rebalances"]) > 0  # 用例确实覆盖到了未成交
 
 
+def test_later_fills_across_rebalances():
+    case = make_case(T=60, every=2)
+    rebalances = build(case)["rebalances"]
+    days = [*case["targets"].days, len(case["dates"])]
+    trades = case["result"].trades
+    assert sum(rb["unfilled"] > 0 for rb in rebalances) > 1
+    for rb, day, next_day in zip(rebalances, days[:-1], days[1:], strict=True):
+        traded_symbols = {
+            case["symbols"][tr.col] for tr in trades if day < tr.day < next_day
+        }
+        expected = sum(u["symbol"] in traded_symbols for u in rb["unfilled_detail"])
+        assert rb["unfilled_filled_before_next_rebalance"] == expected
+
+
 def test_holdings_latest(case, ts):
     pos = case["result"].positions[-1]
     assert len(ts["holdings_latest"]) == int((pos > 0).sum())
