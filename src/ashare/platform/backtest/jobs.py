@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ..workers import PendingFinishes, start_worker
+
 LOG = logging.getLogger("ashare.platform")
 PROGRESS = {
     "queued": 0.0,
@@ -156,6 +158,7 @@ class Backtests:
             else keep_seconds
         )
         self.lock = threading.RLock()
+        self.unfinished = PendingFinishes()
         self.pending = []  # (id, source, settings, benchmark_name)
         self.current = None
         self.started = None
@@ -233,12 +236,12 @@ class Backtests:
         with self.lock:
             for item in [item for item in self.pending if item[0] in wanted]:
                 self.pending.remove(item)
-                self._finish(item[0], "cancelled")
+                self._abort(item[0], "cancelled")
                 cancelled.append(item[0])
             if self.current in wanted:
                 key = self.current
                 self._stop_process()
-                self._finish(key, "cancelled")
+                self._abort(key, "cancelled")
                 cancelled.append(key)
             if cancelled:
                 self._schedule()
@@ -339,27 +342,35 @@ class Backtests:
             self.idle_at = time.monotonic()
 
     # ------------------------------------------------------------ 进程
+    def _abort(self, key, status="failed"):
+        self.unfinished.record(self._finish, key, status)
+        self.phase.pop(key, None)
+        if self.current == key:
+            self.current, self.started = None, None
+
     def _schedule(self):
-        if self.current is not None or not self.pending:
+        if self.current is not None or not self.pending or self.unfinished.items:
             return
-        if self.process is None:
-            self.input, self.output = self.context.Queue(), self.context.Queue()
-            self.process = self.context.Process(
-                target=worker_main,
-                args=(
-                    self.input,
-                    self.output,
+        item = self.pending.pop(0)
+        self.current, self.started = item[0], time.monotonic()
+        try:
+            if self.process is None:
+                self.process, self.input, self.output = start_worker(
+                    self.context,
+                    worker_main,
                     self.data_root,
                     str(self.root),
                     os.getpid(),
-                ),
-            )
-            self.process.start()
-        item = self.pending.pop(0)
-        self.current, self.started = item[0], time.monotonic()
-        with self.connect() as db:
-            db.execute("UPDATE backtests SET status='running' WHERE id=?", (item[0],))
-        self.input.put(item)
+                )
+            with self.connect() as db:
+                db.execute(
+                    "UPDATE backtests SET status='running' WHERE id=?", (item[0],)
+                )
+            self.input.put(item)
+        except Exception:
+            LOG.exception("回测调度失败 key=%s", item[0])
+            self._stop_process()
+            self._abort(item[0])
 
     def _stop_process(self):
         process = self.process
@@ -384,8 +395,10 @@ class Backtests:
     def _monitor(self):
         while not self.stopping.wait(0.05):
             with self.lock:
+                self.unfinished.retry(self._finish)
                 process = self.process
                 if process is None:
+                    self._schedule()
                     continue
                 try:
                     while True:
@@ -410,11 +423,11 @@ class Backtests:
                     LOG.exception("回测结果处理失败")
                     self._stop_process()
                     if self.current:
-                        self._finish(self.current, "failed")
+                        self._abort(self.current)
                 if self.process is not None and not process.is_alive():
                     self._stop_process()
                     if self.current:
-                        self._finish(self.current, "failed")
+                        self._abort(self.current)
                 if (
                     self.process is not None
                     and self.current is None

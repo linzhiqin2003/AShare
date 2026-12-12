@@ -374,10 +374,12 @@ class Store:
                         (entry_status, row["entry"], row["id"]),
                     )
         with self.connect() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE jobs SET status=?,elapsed=? WHERE id=? AND status='running'",
                 (status, elapsed, job),
             )
+            if not changed.rowcount:
+                return
             db.execute(
                 "UPDATE runs SET status=? WHERE job=? AND status='running'",
                 (status, job),

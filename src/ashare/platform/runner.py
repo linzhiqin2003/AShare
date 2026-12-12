@@ -29,6 +29,7 @@ from .config import (
     parallel_budget,
 )
 from .language import parse
+from .workers import PendingFinishes, start_worker
 
 LOG = logging.getLogger("ashare.platform")
 
@@ -331,6 +332,7 @@ class Manager:
         )
         self.context = mp.get_context("spawn")
         self.tabs = {}
+        self.unfinished = PendingFinishes()
         self.lock = threading.RLock()
         self.stopping = threading.Event()
         self.monitor = threading.Thread(
@@ -369,7 +371,11 @@ class Manager:
                 tab, name, pairs, code_version(Path(__file__).parent)
             )
             state.update(job=job, last_job=job, started=time.monotonic(), pending=runs)
-            self.store.event(job, {"kind": "queued"})
+            try:
+                self.store.event(job, {"kind": "queued"})
+            except Exception:
+                self._abort(state)
+                raise
             self._schedule()
             return job
 
@@ -378,70 +384,74 @@ class Manager:
             (s for s in self.tabs.values() if s["pending"]), key=lambda s: s["started"]
         )
         for state in pending:
-            active = sum(
-                s["slots"]
-                for s in self.tabs.values()
-                if s is not state and s["job"] and not s["pending"]
-            )
-            available = self.limit - active
-            if available <= 0:
-                continue
-            # 有等待任务时提前回收其他 tab 的空闲缓存；进程总数不突破预算。
-            for other in self.tabs.values():
-                if other is not state and not other["job"] and other["process"]:
-                    self._stop_process(other)
-            children = (
-                min(self.concurrency, available - 1) if self.mode == "processes" else 0
-            )
-            if children < 2:
-                children = 0
-            if state["process"] is None:
-                incoming, outgoing = self.context.Queue(), self.context.Queue()
-                process = self.context.Process(
-                    target=worker_main,
-                    args=(
-                        incoming,
-                        outgoing,
-                        self.data_root,
-                        str(self.store.root),
-                        self.concurrency,
-                        self.mode,
-                    ),
-                )
-                process.start()
-                state.update(process=process, input=incoming, output=outgoing)
-            state["slots"] = 1 + children
-            others = sum(
-                1
-                for s in self.tabs.values()
-                if s is not state and s["job"] and not s["pending"]
-            )
-            parallel = job_concurrency(self.concurrency, len(state["pending"]), others)
-            LOG.info(
-                "调度 job=%s variants=%d parallel=%d budget=%d other_jobs=%d ops_threads=%d mode=%s",
-                state["job"],
-                len(state["pending"]),
-                parallel,
+            if self.unfinished.items:
+                return
+            try:
+                self._dispatch(state)
+            except Exception:
+                LOG.exception("调度失败 job=%s", state["job"])
+                self._abort(state)
+
+    def _dispatch(self, state):
+        active = sum(
+            s["slots"]
+            for s in self.tabs.values()
+            if s is not state and s["job"] and not s["pending"]
+        )
+        available = self.limit - active
+        if available <= 0:
+            return
+        # 有等待任务时提前回收其他 tab 的空闲缓存；进程总数不突破预算。
+        for other in self.tabs.values():
+            if other is not state and not other["job"] and other["process"]:
+                self._stop_process(other)
+        children = (
+            min(self.concurrency, available - 1) if self.mode == "processes" else 0
+        )
+        if children < 2:
+            children = 0
+        if state["process"] is None:
+            process, incoming, outgoing = start_worker(
+                self.context,
+                worker_main,
+                self.data_root,
+                str(self.store.root),
                 self.concurrency,
-                others,
-                ops_threads(),
                 self.mode,
             )
-            state["input"].put((state["job"], state["pending"], children, parallel))
-            state["pending"] = None
+            state.update(process=process, input=incoming, output=outgoing)
+        state["slots"] = 1 + children
+        others = sum(
+            1
+            for s in self.tabs.values()
+            if s is not state and s["job"] and not s["pending"]
+        )
+        parallel = job_concurrency(self.concurrency, len(state["pending"]), others)
+        LOG.info(
+            "调度 job=%s variants=%d parallel=%d budget=%d other_jobs=%d ops_threads=%d mode=%s",
+            state["job"],
+            len(state["pending"]),
+            parallel,
+            self.concurrency,
+            others,
+            ops_threads(),
+            self.mode,
+        )
+        state["input"].put((state["job"], state["pending"], children, parallel))
+        state["pending"] = None
 
     def _stop_process(self, state):
         process = state["process"]
         if process is not None:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 process.terminate()
             process.join(timeout=2)
             if process.is_alive():
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     process.kill()
                 process.join(timeout=2)
             for key in ("input", "output"):
@@ -450,7 +460,10 @@ class Manager:
             state.update(process=None, input=None, output=None, slots=0)
 
     def _finish(self, state, status, elapsed=None):
-        job = state["job"]
+        self._record_finish(state["job"], status, elapsed)
+        self._release(state)
+
+    def _record_finish(self, job, status, elapsed):
         # 事件先写、再标结束：状态一离开 running，这个任务的事件就已经全了。原来顺序相反，
         # 轮询到「已结束」立刻读事件的调用方偶尔漏掉最后这条（2026-11-14 ci-local 上
         # test_benchmark_switch_recomputes_display_only 失败一次）。
@@ -464,6 +477,9 @@ class Manager:
             },
         )
         self.store.finish(job, status, elapsed)
+
+    def _release(self, state):
+        job = state["job"]
         shutil.rmtree(self.store.root / "work" / job, ignore_errors=True)
         state.update(
             job=None,
@@ -472,14 +488,18 @@ class Manager:
             idle_at=time.monotonic(),
         )
 
+    def _abort(self, state, status="failed"):
+        self._stop_process(state)
+        if state["job"]:
+            elapsed = time.monotonic() - state["started"]
+            self.unfinished.record(self._record_finish, state["job"], status, elapsed)
+            self._release(state)
+
     def cancel(self, job):
         with self.lock:
             for state in self.tabs.values():
                 if state["job"] == job:
-                    self._stop_process(state)
-                    self._finish(
-                        state, "cancelled", time.monotonic() - state["started"]
-                    )
+                    self._abort(state, "cancelled")
                     return True
         return False
 
@@ -496,6 +516,7 @@ class Manager:
     def _monitor(self):
         while not self.stopping.wait(0.05):
             with self.lock:
+                self.unfinished.retry(self._record_finish)
                 for state in list(self.tabs.values()):
                     process = state["process"]
                     if process is None:
@@ -518,13 +539,9 @@ class Manager:
                         pass
                     except Exception:
                         LOG.exception("结果落盘失败")
-                        self._stop_process(state)
-                        if state["job"]:
-                            self._finish(state, "failed")
+                        self._abort(state)
                     if state["process"] is not None and not process.is_alive():
-                        self._stop_process(state)
-                        if state["job"]:
-                            self._finish(state, "failed")
+                        self._abort(state)
                     if (
                         state["process"]
                         and not state["job"]
