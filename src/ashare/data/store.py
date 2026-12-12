@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Collection
 
 import polars as pl
 
@@ -65,6 +66,12 @@ class Store:
         self.manifest_path = self._manifest.path
         self._snapshot = None
 
+    @classmethod
+    def open_reader(cls, root, market):
+        store = cls(root, market, readonly=True)
+        store._manifest.pin_reader()
+        return store
+
     def snapshot(self):
         frozen = copy.copy(self)
         frozen._snapshot = dict(self.manifest())
@@ -75,15 +82,20 @@ class Store:
             return self._snapshot
         return self._manifest.read()
 
+    def get(self, key):
+        if self._snapshot is not None:
+            return self._snapshot.get(key)
+        return self._manifest.get(key)
+
     def entries(self, name=None):
-        return {
-            k: v
-            for k, v in self.manifest().items()
-            if name is None or v["dataset"] == name
-        }
+        if name is None:
+            return dict(self.manifest())
+        if self._snapshot is None:
+            return self._manifest.entries(name)
+        return {k: v for k, v in self._snapshot.items() if v.get("dataset") == name}
 
     def complete(self, key, *, verify_hash=True):
-        entry = self.manifest().get(key)
+        entry = self.get(key)
         if not entry or entry["status"] != "complete":
             return False
         if (
@@ -115,7 +127,7 @@ class Store:
         spec = ALL_DATASETS[name]
         table = result.table
         key = f"{name}/{partition}"
-        previous = self.manifest().get(key, {})
+        previous = self.get(key) or {}
         if spec.partition == "fut_day" or name in ("etf_basic", "etf_share_size"):
             self.guard_partition_refresh(key, spec, previous, len(table))
         suspicious = (
@@ -165,8 +177,7 @@ class Store:
         buffer = io.BytesIO()
         ordered.write_ipc(buffer)
         digest = hashlib.sha256(buffer.getvalue()).hexdigest()
-        key = f"{name}/{partition}"
-        previous = self.manifest().get(key, {})
+        previous = self.get(key) or {}
         if (
             previous.get("content_hash") == digest
             and self.complete(key)
@@ -205,7 +216,6 @@ class Store:
                     os.close(fd)
             finally:
                 temp.unlink(missing_ok=True)
-        key = f"{name}/{partition}"
         entry = dict(
             dataset=name,
             partition=partition,
@@ -256,7 +266,7 @@ class Store:
 
     def confirm(self, key, reason):
         """人工确认异常分区，只解除质量隔离，不跳过文件完整性检查。"""
-        entry = self.manifest().get(key, {})
+        entry = self.get(key) or {}
         path = self.root / entry.get("file", "missing")
         if (
             not reason.strip()
@@ -325,13 +335,18 @@ class Store:
 
     def scan(self, name, start=None, end=None, codes=None):
         """codes 只对「代码_年月」分区（指数日线、权重）生效：只打开这些代码的分区。"""
+        spec = ALL_DATASETS.get(name)
+        monthly = spec is not None and spec.partition in (
+            "index_month",
+            "index_month_daily",
+        )
 
         def in_range(entry):
             kind = ALL_DATASETS[name].partition
             part = entry["partition"]
             if kind in ("day", "fut_day"):
                 return (start is None or part >= start) and (end is None or part <= end)
-            if kind in ("index_month", "index_month_daily") and "_" in part:
+            if monthly and "_" in part:
                 code, month = part.rsplit("_", 1)
                 return (
                     (codes is None or code in codes)
@@ -340,17 +355,30 @@ class Store:
                 )
             return True
 
+        # 字符串的子串匹配和单次迭代器的成员判断沿用 in_range 原语义。
+        narrowed = (
+            monthly
+            and self._snapshot is None
+            and isinstance(codes, Collection)
+            and not isinstance(codes, str)
+        )
+        partitions = (
+            self._manifest.monthly_candidates(name, codes)
+            if narrowed
+            else self.entries(name)
+        )
         entries = [
-            v
-            for v in self.entries(name).values()
-            if v["status"] == "complete" and in_range(v)
+            v for v in partitions.values() if v["status"] == "complete" and in_range(v)
         ]
         if not entries and (start is not None or end is not None or codes is not None):
-            candidates = [
-                v for v in self.entries(name).values() if v["status"] == "complete"
-            ]
-            if candidates:
-                return pl.scan_parquet(self.root / candidates[0]["file"]).head(0)
+            if narrowed:
+                sample = self._manifest.first_complete(name)
+            else:
+                sample = next(
+                    (v for v in partitions.values() if v["status"] == "complete"), None
+                )
+            if sample:
+                return pl.scan_parquet(self.root / sample["file"]).head(0)
         if not entries:
             raise FileNotFoundError(
                 f"缺少数据集 {name}；请运行 python -m ashare.data sync --datasets {name}"

@@ -42,7 +42,7 @@ class OverseasData:
                 "universe 只能是 all（按交易日的全部证券）或 sample（2010 年起的样本）"
             )
         self.market, self.universe = market, universe
-        self._store = Store(root, market, readonly=True).snapshot()
+        self._store = Store.open_reader(root, market)
         current = self._store.root / f"panel_{universe}" / "current.json"
         self._path = self._meta = None
         if current.exists():
