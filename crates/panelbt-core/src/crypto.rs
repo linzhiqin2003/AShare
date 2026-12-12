@@ -1022,34 +1022,31 @@ pub(super) fn trade(
     };
     core.unit *= 1.0 + ret;
     core.call = false;
-    for (k, v) in [
-        (
-            0,
-            if s.scalars[5] == 0.0 {
-                core.unit
-            } else {
-                st.cash / s.scalars[5]
-            },
-        ),
-        (1, st.cash),
-        (14, interest),
-        (15, ret),
-        (16, core.unit),
-        (20, financing),
-        (
-            21,
-            if st.cash > 0.0 {
-                fm / st.cash
-            } else if fm > 0.0 {
-                f64::INFINITY
-            } else {
-                0.0
-            },
-        ),
-        (23, st.cash),
-        (27, fm),
-    ] {
-        core.out.set_daily(k, m.t, day, v);
+    core.out.set_daily(15, m.t, day, ret);
+    if let Some(summary) = &mut core.summary {
+        summary.observe(st.cash, core.unit, ret);
+    } else {
+        for (k, v) in [
+            (0, super::nav(st.cash, s.scalars[5], core.unit)),
+            (1, st.cash),
+            (14, interest),
+            (16, core.unit),
+            (20, financing),
+            (
+                21,
+                if st.cash > 0.0 {
+                    fm / st.cash
+                } else if fm > 0.0 {
+                    f64::INFINITY
+                } else {
+                    0.0
+                },
+            ),
+            (23, st.cash),
+            (27, fm),
+        ] {
+            core.out.set_daily(k, m.t, day, v);
+        }
     }
     if (core.out.written_daily & (1u64 << 2)) != 0 {
         let raw_turn = core.out.daily[2 * m.t + day];

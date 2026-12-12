@@ -688,3 +688,41 @@ def test_variants_share_panel_and_security_context(data_root, monkeypatch):
         first["is"]["document"]["series"]["nav"]
         != second["is"]["document"]["series"]["nav"]
     )
+
+
+def test_market_reuse_is_scoped_to_panel_window_and_price(data_root, monkeypatch):
+    from ashare.platform.backtest import engine
+
+    monkeypatch.setitem(WINDOWS, "is", ("20241202", "20241220"))
+    monkeypatch.setitem(WINDOWS, "validation", ("20250106", "20250124"))
+    builds = []
+    original = engine.market_inputs
+
+    def counted(view, price):
+        builds.append((view.start, view.stop, price))
+        return original(view, price)
+
+    monkeypatch.setattr(engine, "market_inputs", counted)
+    expr = parse(SOURCE)[0].expression
+    cache = PanelCache(data_root)
+
+    def execute(panel, price, top_n):
+        settings = config.normalize({"trade_at": price, "top_n": top_n})
+        return run_backtest(panel, expr, settings)
+
+    execute(cache, "open", 5)
+    windows = [(start, stop) for start, stop, _ in builds]
+    assert len(set(windows)) == len(WINDOWS) == len(builds)
+    warm = execute(cache, "open", 7)
+    assert len(builds) == len(WINDOWS)
+    cold = execute(PanelCache(data_root), "open", 7)
+    assert len(builds) == 2 * len(WINDOWS)
+    for part in WINDOWS:
+        assert warm[part]["document"] == cold[part]["document"]
+        assert warm[part]["rebalances"] == cold[part]["rebalances"]
+        for field, values in warm[part]["trades"].items():
+            np.testing.assert_array_equal(values, cold[part]["trades"][field])
+    execute(cache, "close", 7)
+    assert builds[-len(WINDOWS) :] == [(a, b, "close") for a, b in windows]
+    execute(cache, "open", 7)
+    assert len(builds) == 4 * len(WINDOWS)

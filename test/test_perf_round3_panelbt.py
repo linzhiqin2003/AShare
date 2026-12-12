@@ -286,3 +286,46 @@ def test_tall_skinny_batch_summary_smoke_50k() -> None:
     assert res.final_nav.shape == (16,)
     assert np.all(np.isfinite(res.final_nav))
     assert res.total_funding is not None
+
+
+@pytest.mark.parametrize("t", [1, 97])
+@pytest.mark.parametrize("initial_cash", [0.0, 100_000.0])
+def test_summary_close_matches_chronological_reduction_bitwise(t, initial_cash):
+    """Check initial drawdown, external flows and scratch reuse across a flat plan."""
+    mkt = _make_spot_market(t=t, n=2)
+    dense = np.full((t, 2), np.nan)
+    dense[::9] = [0.9, 0.0]
+    invested = bt.Targets.from_dense(dense)
+    flat = bt.Targets.from_dense(np.zeros((t, 2)))
+    plans = [invested, flat, invested]
+    flow = np.zeros(t)
+    if initial_cash == 0.0:
+        flow[0] = 50_000.0
+    flow[1::13] = 250.0
+    cfg = bt.Config(initial_cash=initial_cash, cash_flow=flow)
+    costs = bt.Costs(commission_rate=0.01)
+    summary = bt.run_batch_summary(mkt, plans, costs, cfg, threads=1)
+    for i, plan in enumerate(plans):
+        res = bt.run(mkt, plan, costs, cfg)
+        peak = np.maximum.accumulate(np.r_[1.0, res.unit_nav])[1:]
+        drawdown = np.max(1.0 - res.unit_nav / peak, initial=0.0)
+        total = 0.0
+        for r in res.returns:
+            total += r
+        mean = total / t
+        squared = 0.0
+        for r in res.returns:
+            squared += (r - mean) * (r - mean)
+        std = np.sqrt(squared / (t - 1)) if t > 1 else 0.0
+        for name, value in (
+            ("final_nav", res.nav[-1]),
+            ("final_unit_nav", res.unit_nav[-1]),
+            ("final_cash", res.cash[-1]),
+            ("final_equity", res.equity[-1]),
+            ("max_drawdown", drawdown),
+            ("return_mean", mean),
+            ("return_std", std),
+        ):
+            assert getattr(summary, name)[i].tobytes() == np.float64(value).tobytes(), (
+                name
+            )

@@ -24,6 +24,7 @@ tab 身份由浏览器保存并幂等恢复，数量不受进程预算限制；�
 结果以 SQLite WAL 记录条目及试验，以每次试验一个 NPZ 保存原始 float64 序列。
 前端传输采用按列打包的 float32 序列；计算和存档精度不降低。运行进度以有序 SSE 续传。
 服务只监听回环地址，校验 Host 和写请求 Origin；视觉遵循用户指定的第二版亮色设计稿。
+组合回测工作进程按面板版本和窗口复用已校验行情。每个窗口只保留最近一次成交价口径，账户、费用和选股目标仍由各策略独立构造。
 具体接口、语法、取舍和性能验证见 `docs/PLATFORM.md`。
 
 第五轮增加 `rebalance=1`（逐 N 个信号日、下一日成交），非调仓日保持实际固定权重，验证窗口
@@ -130,6 +131,8 @@ targets = bt.Targets.from_dense(weights)       # 稀疏的目标权重
 result = bt.run(market, targets, costs, config)
 results = bt.run_batch(market, [targets_1, targets_2, ...], costs, config, threads=0)
 ```
+
+`run_batch_summary` 在逐日结算时更新最大回撤和收益合计，只返回各策略的摘要。样本标准差使用同一份日收益按原顺序做第二遍计算，以保持既有数值结果。
 
 目标权重用稀疏结构传入：调仓日下标、每个调仓日的（列号，权重）列表。原因是批量回测时，一千组稠密的 T×N 权重矩阵放不进内存。`Targets.from_dense` 约定：整行 NaN 表示当日不调仓，其余行里的 NaN 当作 0。支持 `kind="shares"` 直接给目标股数。负目标需要 `Config(margin=MarginModel(allow_short=True, ...))`；只做多现金账户仍拒绝负目标和权重和超过 1 的计划。
 
