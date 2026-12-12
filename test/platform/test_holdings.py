@@ -184,3 +184,42 @@ def test_mean_days_sorted_snapshots_match_reference(seed):
     snapshot = dict(days=days, offsets=offsets, columns=columns, weights=weights)
     stop = int(days[-1]) + int(rng.integers(1, 5))
     assert mean_days(snapshot, stop) == _mean_days_reference(snapshot, stop)
+
+
+def test_archive_failure_and_timeout_are_not_empty_holdings(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import ashare.platform.storage as storage
+    from ashare.platform.app import create_app
+    from ashare.platform.holdings import HoldingsUnavailable
+
+    def full(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(storage, "write_archive", full)
+    root = tmp_path / "data"
+    source = write_panel(root)
+    app = create_app(tmp_path / "results", data_root=root)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        store = app.state.store
+        variant = parse("rank(close)", factors={})[0]
+        job, runs = store.begin("tab", "synthetic", [(variant, DEFAULTS)], {})
+        summary, arrays = run_variant(variant.expression, source, DEFAULTS)
+        run = runs[0]["id"]
+        assert store.save(run, summary, arrays, 0, "synthetic")
+        store.finish(job, "complete")
+        assert store.wait_holdings(run)
+        assert store.series(run) is not None
+        url = f"/api/runs/{run}/holdings"
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "wait_holdings", lambda *_: False)
+            response = client.get(url)
+            assert response.status_code == 503 and "仍在写入" in response.text
+        response = client.get(url)
+        assert response.status_code == 503 and "丢失" in response.text
+    store = Store(tmp_path / "results")
+    try:
+        with pytest.raises(HoldingsUnavailable):
+            Holdings(store, root).read(run)
+    finally:
+        store.close()

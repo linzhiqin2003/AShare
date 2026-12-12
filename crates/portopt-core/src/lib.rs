@@ -11,12 +11,10 @@ pub type SparseMatrix = CscMatrix<f64>;
 use clarabel::solver::*;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 static NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
-static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
 
 pub fn set_num_threads(threads: usize) {
     NUM_THREADS.store(threads, Ordering::Relaxed);
@@ -38,20 +36,42 @@ pub fn pool(threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     } else {
         threads
     };
-    let mut pools = POOLS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|e| e.to_string())?;
-    if let Some(pool) = pools.get(&count) {
-        return Ok(Arc::clone(pool));
+    // Keep frequently interleaved widths hot. After 16 calls without reuse,
+    // retire a width even when the caller has settled on a single pool.
+    // Eviction drops only the cache's Arc, never an in-flight installation.
+    type Entry = (u8, Arc<rayon::ThreadPool>);
+    static POOLS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = if let Some(i) = pools
+        .iter()
+        .position(|(_, p)| p.current_num_threads() == count)
+    {
+        if pools.len() == 1 {
+            return Ok(Arc::clone(&pools[i].1));
+        }
+        pools.remove(i).1
+    } else {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(count)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let mut workers = pool.current_num_threads();
+    pools.retain_mut(|(age, p)| {
+        *age += 1;
+        if *age >= 16 {
+            return false;
+        }
+        workers += p.current_num_threads();
+        true
+    });
+    // Hard bound during a burst. A wider pool may occupy the cache alone.
+    while workers > 64 && !pools.is_empty() {
+        workers -= pools.remove(0).1.current_num_threads();
     }
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(count)
-            .build()
-            .map_err(|e| e.to_string())?,
-    );
-    pools.insert(count, Arc::clone(&pool));
+    pools.push((0, Arc::clone(&pool)));
     Ok(pool)
 }
 

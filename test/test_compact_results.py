@@ -116,3 +116,43 @@ def test_empty_sparse_batch_has_no_broadcast_payload():
     assert loaded.positions == loaded.trades == []
     for key in METRICS:
         assert getattr(loaded, key).shape == original.nav.shape
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_atomic_result_publication(tmp_path, monkeypatch, compact, failure):
+    import os
+    import zipfile
+
+    result = batch("sparse", True)
+    target = tmp_path / "result.npz"
+    result.to_npz(tmp_path / "result", compact=compact)
+    previous = target.read_bytes()
+    assert previous == archive(result, compact=compact).read()
+    original = zipfile.ZipFile.open
+    interrupted = []
+
+    def write(z, name, mode="r", *args, **kwargs):
+        if mode == "w" and z.namelist():
+            interrupted.append(z)
+            raise OSError("injected failure")
+        return original(z, name, mode, *args, **kwargs)
+
+    def publish(*args):
+        raise OSError("injected failure")
+
+    with monkeypatch.context() as m:
+        if failure == "write":
+            m.setattr(zipfile.ZipFile, "open", write)
+        else:
+            m.setattr(os, "replace", publish)
+        with pytest.raises(OSError, match="injected"):
+            result.to_npz(str(target), compact=compact)
+    if failure == "write":
+        # NumPy 2.1 may otherwise leave ZipFile.__del__ seeking a closed stream.
+        assert len(interrupted) == 1 and interrupted[0].fp is None
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_bytes() == previous
+    assert bt.Result.from_npz(target).nav.tobytes() == result.nav.tobytes()
+    result.to_npz(target, compact=not compact)
+    assert target.read_bytes() == archive(result, compact=not compact).read()

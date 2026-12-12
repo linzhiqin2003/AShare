@@ -23,6 +23,11 @@ linear vectors, and `(kind, dimension)` cones (0 equality, 1 nonnegative, 2 SOC)
 `solve_many` solves independent problems sharing P and A in parallel. It does not
 implement a dependent rebalance sequence. Returned statuses must be checked.
 
+Thread pools are cached by width. A pool unused for 16 subsequent pool
+requests is retired. The cache keeps at most 64 workers in total, or one
+larger pool when explicitly or automatically requested. In-flight work keeps
+its own reference. These limits apply per extension, not across processes.
+
 Inputs are validated in Python. Arrays are borrowed read-only during detached
 Rust calls; concurrent mutation by the caller is unsupported. `threads=0` uses
 the process default selected with `set_num_threads(n)`; `get_num_threads()` reports

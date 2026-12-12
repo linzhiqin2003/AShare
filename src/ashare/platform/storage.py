@@ -18,6 +18,7 @@ from .analysis import checks
 from .holdings import archive_arrays, write_archive
 
 LOG = logging.getLogger(__name__)
+_HOLDINGS_BYTES = 64 << 20  # 包括写入中的持仓数组。单个超大档案只允许独占。
 
 
 def dumps(value):
@@ -33,7 +34,8 @@ class Store:
         # 持仓档案约 0.2 s/变体，只有打开持仓页才读：放到后台写，读取时等它写完。
         self._writer = ThreadPoolExecutor(max_workers=2, thread_name_prefix="holdings")
         self._pending = {}
-        self._pending_lock = threading.Lock()
+        self._pending_lock = threading.Condition()
+        self._pending_bytes = 0
         with self.connect() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -63,7 +65,7 @@ class Store:
                     "margin": "REAL",
                     "holding_days": "REAL",
                 },
-                "runs": {"benchmark": "TEXT"},
+                "runs": {"benchmark": "TEXT", "holdings_expected": "INTEGER"},
             }.items():
                 columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
                 for name, kind in additions.items():
@@ -264,8 +266,8 @@ class Store:
         )
         with self.connect() as db:
             db.execute(
-                "UPDATE runs SET status='complete',summary=?,elapsed=?,data_version=? WHERE id=?",
-                (dumps(summary), elapsed, data_version, run),
+                "UPDATE runs SET status='complete',summary=?,elapsed=?,data_version=?,holdings_expected=? WHERE id=?",
+                (dumps(summary), elapsed, data_version, bool(holdings), run),
             )
             db.execute(
                 """UPDATE entries SET latest=?,status=?,sharpe=?,validation=?,turnover=?,fitness=?,
@@ -307,6 +309,8 @@ class Store:
     def _write_holdings_later(self, run, holdings):
         path = self.root / "holdings" / f"{run}.npz"
 
+        size = sum(v.nbytes for v in holdings.values())
+
         def write():
             temporary = path.with_name(f"{run}.tmp")
             try:
@@ -318,9 +322,17 @@ class Store:
             finally:
                 with self._pending_lock:
                     self._pending.pop(run, None)
+                    self._pending_bytes -= size
+                    self._pending_lock.notify_all()
 
         with self._pending_lock:
+            self._pending_lock.wait_for(
+                lambda: (
+                    not self._pending or self._pending_bytes + size <= _HOLDINGS_BYTES
+                )
+            )
             self._pending[run] = self._writer.submit(write)
+            self._pending_bytes += size
 
     def wait_holdings(self, run=None, timeout=60):
         """等某个（或全部）后台持仓档案写完；读持仓和关闭服务前调用。"""
@@ -331,7 +343,9 @@ class Store:
                 else [f for f in [self._pending.get(run)] if f is not None]
             )
         if futures:
-            wait_futures(futures, timeout=timeout)
+            _, pending = wait_futures(futures, timeout=timeout)
+            return not pending
+        return True
 
     def close(self):
         self.wait_holdings()
@@ -372,10 +386,12 @@ class Store:
                         (entry_status, row["entry"], row["id"]),
                     )
         with self.connect() as db:
-            db.execute(
+            changed = db.execute(
                 "UPDATE jobs SET status=?,elapsed=? WHERE id=? AND status='running'",
                 (status, elapsed, job),
             )
+            if not changed.rowcount:
+                return
             db.execute(
                 "UPDATE runs SET status=? WHERE job=? AND status='running'",
                 (status, job),

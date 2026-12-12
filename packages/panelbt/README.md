@@ -252,7 +252,18 @@ supports incremental order modes `kind="delta_cash"` and `kind="delta_shares"`,
 which add or reduce listed columns without closing omitted holdings. `Costs`
 accepts directional daily taxes and fees, per-share commission, a commission
 floor/cap, panel slippage, and optional volume impact. All panels must be
-aligned and immutable while in use.
+aligned and immutable while in use. Keep aliases stable for the entire lifetime
+of a borrowed plan. Use `plan.snapshot()` before handing a plan to another thread
+or reusing its source buffers. This copies the CSR arrays and any limit prices,
+recomputes validation summaries, and leaves the market shared.
+
+`run_batch(..., max_position_bytes=...)` optionally caps the dense holdings tensor
+(8 × strategies × days × securities bytes). This also applies when recording
+trades implicitly enables positions. A larger request raises `MemoryError` before
+execution. The cap excludes all other data, including sparse positions and trades.
+Use smaller batches, `record_positions="sparse"`, or `record_positions=False` as needed.
+File paths passed to `to_npz` are replaced only after a complete write in the
+same directory. File-like objects remain caller-managed streams.
 
 `result.nav` remains equity / initial capital (or `unit_nav` when
 `initial_cash == 0`). Use `result.returns` and `result.unit_nav` for

@@ -533,15 +533,39 @@ def run_batch(
     costs: Costs | None = None,
     config: Config | None = None,
     threads: int = 0,
+    *,
+    max_position_bytes: int | None = None,
 ) -> Result:
     """Share one market across K strategies. Zero threads uses the available CPUs.
 
     Index the returned Result by strategy. Unwritten daily metrics are read-only
     broadcast arrays. Sparse recording returns one SparsePositions per strategy.
+    max_position_bytes limits the dense holdings allocation only. Other results,
+    sparse positions, inputs and workspace are outside this optional limit.
     """
     if not isinstance(threads, int) or isinstance(threads, bool) or threads < 0:
         raise ValueError("threads: expected nonnegative integer")
     config = config or Config()
+    if max_position_bytes is not None and (
+        isinstance(max_position_bytes, bool)
+        or not isinstance(max_position_bytes, int)
+        or max_position_bytes < 0
+    ):
+        raise ValueError("max_position_bytes: expected a nonnegative integer or None")
+    if config.records_positions and config.record_positions != "sparse":
+        if not isinstance(market, Market):
+            raise ValueError("market: expected Market")
+        # Python integer products cannot wrap. Check before preparing or copying
+        # any inputs, even when only trade recording was explicitly requested.
+        t, n = market.shape
+        required = len(targets) * t * n * 8
+        if required > np.iinfo(np.intp).max or (
+            max_position_bytes is not None and required > max_position_bytes
+        ):
+            raise MemoryError(
+                f"dense positions require {required} bytes; reduce the batch size "
+                "or set record_positions='sparse' or False"
+            )
     return _batch_result(
         _core.run_batch(
             *_prepare(market, targets, costs or Costs(), config),

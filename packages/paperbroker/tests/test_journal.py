@@ -194,3 +194,59 @@ def test_fullfsync_is_used_and_errors_are_not_suppressed(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="unsupported"):
         journal.durable_write(tmp_path / "durable", b"new")
     assert (tmp_path / "durable").read_bytes() == b"data"
+
+
+@pytest.mark.parametrize("kind", ["event", "quote"])
+@pytest.mark.parametrize("stage", ["execute", "capture"])
+def test_failed_writer_cannot_publish_stale_snapshot(
+    tmp_path, monkeypatch, kind, stage
+):
+    def update(b):
+        if kind == "event":
+            b.transfer(2, 100)
+        else:
+            feed(b, quote(time=2))
+
+    def fail(*args):
+        raise MemoryError("after WAL commit")
+
+    expected = Broker(["A"])
+    expected.session(0, 1, "continuous")
+    update(expected)
+    with Broker(["A"], journal=tmp_path) as b:
+        b.session(0, 1, "continuous")
+        b.checkpoint()
+        core = b._core
+
+        class Crash:
+            dump = core.dump
+            account = core.account
+            apply = staticmethod(fail)
+            feed = staticmethod(fail)
+
+        with monkeypatch.context() as patch:
+            if stage == "execute":
+                patch.setattr(b, "_core", Crash())
+            else:
+                patch.setattr(b, "_capture", fail)
+            with pytest.raises(MemoryError, match="WAL"):
+                update(b)
+        assert b.journal.sequence == 2 and b.journal.broken
+        before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        for write in (
+            b.checkpoint,
+            b.journal.gc,
+            lambda: b.journal.archive({"day": 1}),
+            lambda: feed(b, quote(time=3)),
+            lambda: b.transfer(3, 1),
+        ):
+            with pytest.raises(RuntimeError, match="recover"):
+                write()
+        assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    for _ in range(2):
+        with Broker(["A"], journal=tmp_path) as recovered:
+            assert recovered.dump() == expected.dump()
+            assert recovered.request_id == expected.request_id
+            assert recovered.events() == expected.history
+            recovered.checkpoint()

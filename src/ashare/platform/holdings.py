@@ -76,6 +76,10 @@ def archive_arrays(arrays):
     return result
 
 
+class HoldingsUnavailable(RuntimeError):
+    """持仓尚未发布或发布失败，不能据此判定为空仓。"""
+
+
 class Holdings:
     def __init__(self, store, data_root=None):
         self.store, self.data_root = store, data_root
@@ -96,12 +100,18 @@ class Holdings:
 
     def read(self, run, date=None, *, compare=False, search=""):
         with self.store.connect() as db:
-            row = db.execute("SELECT status FROM runs WHERE id=?", (run,)).fetchone()
+            row = db.execute(
+                "SELECT status,holdings_expected FROM runs WHERE id=?", (run,)
+            ).fetchone()
         if row is None or row["status"] != "complete":
             return None
-        self.store.wait_holdings(run)
+        if not self.store.wait_holdings(run):
+            raise HoldingsUnavailable("持仓档案仍在写入，请稍后重试")
         path = self.store.root / "holdings" / f"{run}.npz"
         if not path.exists():
+            # 旧版记录没有此标记，沿用原来的读取方式。
+            if row["holdings_expected"]:
+                raise HoldingsUnavailable("持仓档案未能保存或已丢失，请重新运行")
             return {"dates": [], "date": None, "items": [], "total": 0}
         with np.load(path, allow_pickle=False) as archive:
             available = []

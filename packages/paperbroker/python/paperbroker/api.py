@@ -278,10 +278,16 @@ class Broker:
             self.journal.apply(encoded)
         else:
             self._core.apply(encoded)
-        self.request_id += 1
-        events = self._capture()
-        if event["type"] == "append":
-            self._sync_symbols()
+        try:
+            self.request_id += 1
+            events = self._capture()
+            if event["type"] == "append":
+                self._sync_symbols()
+        except BaseException:
+            # The input is committed, but the snapshot metadata may be stale.
+            if self.journal is not None:
+                self.journal.broken = True
+            raise
         return {
             "request_id": self.request_id,
             "accepted": not any(e["type"] == "rejected" for e in events),
@@ -302,9 +308,14 @@ class Broker:
             raise ValueError("quotes must be C-contiguous int64 N x 18")
         if self.journal is not None:
             self.journal.feed(quotes, received_at)
+            try:
+                self._capture()
+            except BaseException:
+                self.journal.broken = True
+                raise
         else:
             self._core.feed(quotes, received_at)
-        self._capture()
+            self._capture()
 
     def session(self, time: int, day: int, phase: Phase) -> Event:
         return self.apply({"type": "session", "time": time, "day": day, "phase": phase})

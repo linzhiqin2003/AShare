@@ -610,6 +610,26 @@ class Targets:
         """Whether the plan passed the content checks at construction."""
         return self.validate
 
+    def snapshot(self) -> Targets:
+        """Copy the sparse plan into immutable buffers for later or concurrent reuse.
+
+        Keep input aliases stable until this call returns. Construction recomputes
+        validation summaries from the copied values, preserving the validation mode.
+        """
+
+        def freeze(a):
+            return np.frombuffer(a.tobytes(), dtype=a.dtype)
+
+        return Targets(
+            freeze(self.days),
+            freeze(self.indptr),
+            freeze(self.cols),
+            freeze(self.weights),
+            kind=self.kind,
+            limits=None if self.limits is None else freeze(self.limits),
+            validate=self.validate,
+        )
+
     def validate_shape(self, t: int, n: int) -> None:
         if len(self.days) and self.days[-1] >= t:
             raise ValueError(f"days: expected index < T={t}")
@@ -1411,7 +1431,34 @@ class Result:
             arrays.update({f"trades__{k}": v for k, v in columns.items()})
         arrays["metadata"] = np.array(json.dumps(meta, default=encode))
         arrays["format_version"] = np.array(version)
-        np.savez_compressed(path, **arrays)
+        if hasattr(path, "write"):
+            np.savez_compressed(path, **arrays)
+            return
+
+        # Never truncate a previous result if compression or publication fails.
+        import os
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+        from zipfile import ZIP_DEFLATED, ZipFile
+
+        name = os.fsdecode(path)
+        target = Path(name if name.endswith(".npz") else name + ".npz")
+        if target.is_symlink():
+            target = target.resolve()
+        stream = NamedTemporaryFile(dir=target.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            # NumPy 2.1 does not close its ZipFile on a failed member write.
+            # Own both lifetimes, closing the archive before the temporary file.
+            with stream, ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+                for key, value in arrays.items():
+                    with archive.open(f"{key}.npy", "w", force_zip64=True) as member:
+                        np.lib.format.write_array(member, value, allow_pickle=False)
+            if target.exists():
+                temporary.chmod(target.stat().st_mode & 0o777)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @classmethod
     def from_npz(cls, path) -> Result:

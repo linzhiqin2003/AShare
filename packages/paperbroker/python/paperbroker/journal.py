@@ -219,15 +219,19 @@ class Journal:
         self.handle.seek(0, os.SEEK_END)
 
     def archive(self, summary: dict) -> None:
+        self._require_writer()
         path = self.directory / "days" / f"{summary['day']}.json"
         if not path.exists():
             durable_write(path, canonical(summary))
 
-    def _append(self, body: dict[str, Any]) -> None:
+    def _require_writer(self) -> None:
         if self.read_only:
             raise RuntimeError("read-only journal")
-        if self.broken:
+        if self.broken or self.handle.closed:
             raise RuntimeError("journal failed; close and recover before continuing")
+
+    def _append(self, body: dict[str, Any]) -> None:
+        self._require_writer()
         body = body | {"version": 3, "seq": self.sequence + 1}
         digest = hashlib.sha256(self.digest.encode() + canonical(body)).hexdigest()
         self.handle.seek(0, os.SEEK_END)
@@ -248,6 +252,7 @@ class Journal:
         self.digest = digest
 
     def apply(self, encoded: str) -> None:
+        self._require_writer()
         # Validate on a disposable engine before committing malformed input.
         trial = BrokerCore.restore(self.broker._core.dump())
         trial.apply(encoded)
@@ -259,9 +264,8 @@ class Journal:
             raise
 
     def feed(self, quotes: QuoteArray, received_at: int | None = None) -> None:
+        self._require_writer()
         BrokerCore.validate_quotes(quotes, len(self.broker.symbols))
-        if self.read_only:
-            raise RuntimeError("read-only journal")
         if (
             received_at is not None
             and received_at < json.loads(self.broker.dump())["time"]
@@ -286,8 +290,9 @@ class Journal:
             raise
 
     def checkpoint(self) -> None:
-        if self.read_only:
-            raise RuntimeError("read-only journal")
+        # A committed WAL head can be ahead of the engine or its outputs.
+        # A snapshot at that head would cause recovery to skip the missing input.
+        self._require_writer()
         payload = {
             "version": 3,
             "outputs": self.broker.history,

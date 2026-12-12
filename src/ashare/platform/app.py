@@ -28,7 +28,7 @@ from .backtest.api import router as backtest_router
 from .benchmarks import Benchmarks
 from .compare import router as compare_router
 from .config import CHOICES, expand_settings, platform_dir
-from .holdings import Holdings
+from .holdings import Holdings, HoldingsUnavailable
 from .language import ExpressionError, completions, parse, suggested_name
 from .paper_api import router as paper_router
 from .preferences import Preferences
@@ -457,7 +457,10 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
         compare: bool = False,
         search: str = Query("", max_length=100),
     ):
-        result = holdings.read(run, date, compare=compare, search=search)
+        try:
+            result = holdings.read(run, date, compare=compare, search=search)
+        except HoldingsUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
         if result is None:
             raise HTTPException(404, "结果尚未就绪")
         return result
