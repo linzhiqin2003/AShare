@@ -319,3 +319,52 @@ def test_crypto_summary_and_csr_at_liquidation(case):
     assert getattr(batch, metric)[0].any()
     _check_csr(batch[0].positions, dense.positions)
     _check_csr(_resume(market, plan, costs, cfg).positions, dense.positions)
+
+
+@pytest.mark.parametrize(
+    "options", [dict(record_positions=True), dict(record_trades=True)]
+)
+def test_dense_positions_checked_before_batch_allocation(monkeypatch, options):
+    market, plan, costs, cfg = _mixed_holdings()
+    cfg = replace(cfg, **options)
+    size = 2 * market.shape[0] * market.shape[1] * 8
+    actual = bt.run_batch(market, [plan, plan], costs, cfg, max_position_bytes=size)
+    assert actual.positions.nbytes == size
+    for i in range(2):
+        _assert_result_bitwise(bt.run(market, plan, costs, cfg), actual[i])
+    sparse = bt.run_batch(
+        market,
+        [plan],
+        costs,
+        replace(cfg, record_positions="sparse"),
+        max_position_bytes=0,
+    )
+    _check_csr(sparse.positions[0], actual.positions[0])
+    monkeypatch.setattr(_core, "run_batch", lambda *a: pytest.fail("entered kernel"))
+    with pytest.raises(MemoryError, match=str(size)):
+        bt.run_batch(market, [plan, plan], costs, cfg, max_position_bytes=size - 1)
+    for bad in (-1, True, 1.1):
+        with pytest.raises(ValueError, match="max_position_bytes"):
+            bt.run_batch(market, [plan], costs, cfg, max_position_bytes=bad)
+
+
+def test_isolated_snapshot_freezes_all_plan_inputs():
+    days, ptr, cols = np.array([0]), np.array([0, 1]), np.array([0])
+    w = np.array([0.25])
+    limits = np.array([12.0])
+    borrowed = bt.Targets(days, ptr, cols, w, limits=limits)
+    plan = borrowed.snapshot()
+    for key, a in zip(
+        ("days", "indptr", "cols", "weights", "limits"),
+        (days, ptr, cols, w, limits),
+        strict=True,
+    ):
+        saved = getattr(plan, key)
+        assert saved.tobytes() == a.tobytes() and not np.shares_memory(saved, a)
+        with pytest.raises(ValueError):
+            saved.setflags(write=True)
+    w[0] = 0.75
+    limits[0] = 13
+    assert plan.weights[0] == plan.max_row_sum == 0.25
+    assert plan.limits[0] == 12
+    assert borrowed.snapshot().max_row_sum == 0.75

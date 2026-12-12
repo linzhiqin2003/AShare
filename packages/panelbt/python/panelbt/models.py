@@ -610,6 +610,26 @@ class Targets:
         """Whether the plan passed the content checks at construction."""
         return self.validate
 
+    def snapshot(self) -> Targets:
+        """Copy the sparse plan into immutable buffers for later or concurrent reuse.
+
+        Keep input aliases stable until this call returns. Construction recomputes
+        validation summaries from the copied values, preserving the validation mode.
+        """
+
+        def freeze(a):
+            return np.frombuffer(a.tobytes(), dtype=a.dtype)
+
+        return Targets(
+            freeze(self.days),
+            freeze(self.indptr),
+            freeze(self.cols),
+            freeze(self.weights),
+            kind=self.kind,
+            limits=None if self.limits is None else freeze(self.limits),
+            validate=self.validate,
+        )
+
     def validate_shape(self, t: int, n: int) -> None:
         if len(self.days) and self.days[-1] >= t:
             raise ValueError(f"days: expected index < T={t}")
