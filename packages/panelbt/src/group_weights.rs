@@ -1,11 +1,31 @@
 //! Borrowed mixed-precision price inputs for streaming grouped weights.
-use numpy::{IntoPyArray, PyReadonlyArray2, PyUntypedArrayMethods, ndarray::Array2};
+use numpy::{
+    IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods, ndarray::Array2,
+};
 use panelbt_core::group_weights::{Input, Labels, Numbers, Output, Variant};
 use pyo3::{
     exceptions::PyValueError,
     prelude::*,
     types::{PyDict, PyList},
 };
+
+/// Exact totals for long and short intervals from a group-weights snapshot.
+#[pyfunction]
+pub fn holding_intervals(
+    py: Python<'_>,
+    days: PyReadonlyArray1<'_, usize>,
+    offsets: PyReadonlyArray1<'_, usize>,
+    columns: PyReadonlyArray1<'_, u32>,
+    weights: PyReadonlyArray1<'_, f64>,
+    stop: usize,
+) -> PyResult<[(u128, usize); 2]> {
+    let (days, offsets) = (days.as_slice()?, offsets.as_slice()?);
+    let (columns, weights) = (columns.as_slice()?, weights.as_slice()?);
+    py.detach(|| {
+        panelbt_core::group_weights::holding_intervals(days, offsets, columns, weights, stop)
+    })
+    .map_err(PyValueError::new_err)
+}
 
 #[pyclass(frozen)]
 pub struct ExposureCache(panelbt_core::group_weights::ExposureCache);
