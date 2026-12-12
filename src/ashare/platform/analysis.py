@@ -95,18 +95,44 @@ def _ic_inputs(panel, cut, universe, start, trade_at):
 def _compute_ic_inputs(cut, universe, start, trade_at):
     pool = groupbt.universe_mask(cut, universe, start)
     price, factor = cut[trade_at], cut["adj_factor"]
-    forward = np.empty(pool.shape, dtype=np.float64)
-    previous = np.full(pool.shape[1], np.nan)
-    # 与 groupbt 的复权、前填和未来收益同口径；只保留相邻两行复权价。
+    rows, cols = pool.shape
+    forward = np.empty((rows, cols), dtype=np.float64)
+    if rows <= 1:
+        forward[:] = np.nan
+        pool.flags.writeable = forward.flags.writeable = False
+        return pool, forward
+    # 按 256 行分块借 Rust `ts_ffill` 算复权与未来收益：仅多占 ~23 MB，避免 438 MB 中间面板与逐行循环。
+    chunk = 256
+    previous = None
     with np.errstate(invalid="ignore", divide="ignore"):
-        for day in range(len(price)):
-            current = np.multiply(price[day], factor[day], dtype=np.float64)
-            np.copyto(current, previous, where=~(np.isfinite(current) & (current > 0)))
-            if day:
-                np.divide(current, previous, out=forward[day - 1])
-                forward[day - 1] -= 1.0
-            previous = current
-    forward[-1:] = np.nan
+        for first in range(0, rows, chunk):
+            last = min(first + chunk, rows)
+            n = last - first
+            if previous is None:
+                buf = np.multiply(
+                    price[first:last], factor[first:last], dtype=np.float64
+                )
+                buf[~(np.isfinite(buf) & (buf > 0))] = np.nan
+                filled = panelops.ts_ffill(np.ascontiguousarray(buf))
+                if n > 1:
+                    np.divide(filled[1:], filled[:-1], out=forward[first : last - 1])
+                    forward[first : last - 1] -= 1.0
+            else:
+                buf = np.empty((n + 1, cols), dtype=np.float64)
+                buf[0] = previous
+                np.multiply(
+                    price[first:last],
+                    factor[first:last],
+                    out=buf[1:],
+                    dtype=np.float64,
+                )
+                part = buf[1:]
+                part[~(np.isfinite(part) & (part > 0))] = np.nan
+                filled = panelops.ts_ffill(buf)
+                np.divide(filled[1:], filled[:-1], out=forward[first - 1 : last - 1])
+                forward[first - 1 : last - 1] -= 1.0
+            previous = filled[-1]
+    forward[-1] = np.nan
     pool.flags.writeable = forward.flags.writeable = False
     return pool, forward
 

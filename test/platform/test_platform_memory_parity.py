@@ -50,7 +50,7 @@ def test_lagged_ic_matches_dense_shift(t, monkeypatch):
     assert_bits(analysis._lagged_ic(alpha, forward, pool), expected)
 
 
-@pytest.mark.parametrize("t", [0, 1, 2, 17])
+@pytest.mark.parametrize("t", [0, 1, 2, 17, 256, 257, 513])
 def test_ic_inputs_match_filled_adjusted_prices(t):
     rng = np.random.default_rng(7)
     price = rng.normal(5, 3, (t, 9)).astype(np.float32)
