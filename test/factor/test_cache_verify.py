@@ -241,6 +241,8 @@ def test_fd_stays_open_until_every_chunk_finishes(tmp_path, monkeypatch):
 FORK_CHILD = """
 import os, signal, sys, numpy as np
 import ashare.factor as af
+from ashare.factor import engine
+engine._CHUNK = 4096  # 保证父进程在 fork 前确实启动校验线程
 root = sys.argv[1]
 class S:
     dates = list(range(50)); symbols = list(range(40)); version = "fork"
