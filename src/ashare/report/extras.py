@@ -11,7 +11,7 @@ import math
 from fractions import Fraction
 
 import numpy as np
-from panelbt import TradesTable
+from panelbt import SparsePositions, TradesTable
 
 from . import metrics as m
 from .metrics import rnd
@@ -197,6 +197,38 @@ def marks(market, T: int, N: int, *, columns=None) -> np.ndarray:
     return out
 
 
+def dense_columns(pos, cols):
+    """按给定列号取出 (T, len(cols)) 持仓子矩阵，稀疏持仓不展开全宽矩阵。"""
+    if not isinstance(pos, SparsePositions):
+        return pos[:, cols]
+    t, n = pos.shape
+    out = np.zeros((t, len(cols)), dtype=np.float64)
+    if not len(cols) or not pos.nnz:
+        return out
+    remap = np.full(n, -1, dtype=np.intp)
+    remap[cols] = np.arange(len(cols))
+    local = remap[pos.cols]
+    keep = local >= 0
+    if keep.any():
+        rows = np.repeat(np.arange(t), np.diff(pos.indptr))
+        out[rows[keep], local[keep]] = pos.shares[keep]
+    return out
+
+
+def _lookup_shares(pos, prev_days, cols):
+    if not isinstance(pos, SparsePositions):
+        return np.asarray(pos)[prev_days, cols]
+    out = np.zeros(len(prev_days), dtype=np.float64)
+    ptr, pcols, pshares = pos.indptr, pos.cols, pos.shares
+    for i, (d, c) in enumerate(zip(prev_days, cols, strict=True)):
+        lo, hi = int(ptr[d]), int(ptr[d + 1])
+        if lo < hi:
+            idx = int(np.searchsorted(pcols[lo:hi], c))
+            if idx < hi - lo and pcols[lo + idx] == c:
+                out[i] = pshares[lo + idx]
+    return out
+
+
 def _dividend_flows(result, market, T):
     actions = getattr(market, "actions", None)
     if actions is not None:
@@ -214,7 +246,7 @@ def _dividend_flows(result, market, T):
         days, cols = np.nonzero(cd[1:])
         days += 1
         cash_div = cd[days, cols]
-    shares = np.asarray(result.positions)[days - 1, cols]
+    shares = _lookup_shares(result.positions, days - 1, cols)
     gross = np.asarray(shares, dtype=float) * np.asarray(cash_div, dtype=float)
     take = gross != 0
     days, cols, gross = days[take], cols[take], gross[take]
@@ -285,11 +317,18 @@ def contributions(
     """windows：[(键, a, b, partial)]，a 是期初行（基准日）、b 是期末行。"""
     T, N = pos.shape
     flows = security_flows(result, market, T, N)
-    active = pos.any(axis=0)
+    if isinstance(pos, SparsePositions):
+        active = np.zeros(N, dtype=bool)
+        active[pos.active_columns()] = True
+    else:
+        active = pos.any(axis=0)
     active[flows["col"]] = True
     cols = np.flatnonzero(active)
     columns = None if len(cols) == N else cols
-    pos_sub = pos if columns is None else pos[:, cols]
+    if isinstance(pos, SparsePositions):
+        pos_sub = dense_columns(pos, cols)
+    else:
+        pos_sub = pos if columns is None else pos[:, cols]
     value = marks(market, T, N, columns=columns)
     np.nan_to_num(value, copy=False)
     np.multiply(pos_sub, value, out=value)

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from panelbt import TradesTable
+from panelbt import SparsePositions, TradesTable
 
 from . import extras as ex
 from . import metrics as m
@@ -75,7 +75,12 @@ def _check_result(result, market, T, N):
         raise ReportError(
             "回测结果里没有持仓矩阵；请用 panelbt.Config(record_trades=True) 重跑"
         )
-    pos = np.asarray(result.positions, dtype=float)
+    if isinstance(result.positions, SparsePositions):
+        pos = result.positions
+        has_short = bool((pos.shares < 0).any())
+    else:
+        pos = np.asarray(result.positions, dtype=float)
+        has_short = bool((pos < 0).any())
     if pos.shape != (T, N):
         raise ReportError(f"持仓矩阵形状 {pos.shape} 与日期 × 证券 ({T}, {N}) 不一致")
     if getattr(market, "futures", None) is not None:
@@ -83,7 +88,7 @@ def _check_result(result, market, T, N):
             "回测含期货腿；报告暂不支持期货的保证金和名义敞口口径，无法给出正确的换手、"
             "行业权重和持仓指标"
         )
-    if (pos < 0).any() or (
+    if has_short or (
         result.short_value is not None and np.any(np.asarray(result.short_value) != 0)
     ):
         raise ReportError(
@@ -303,7 +308,8 @@ def build_tearsheet(
         br = None
 
     draw = m.drawdown(nav)
-    n_hold = (pos > 0).sum(axis=1)
+    is_sparse = isinstance(pos, SparsePositions)
+    n_hold = pos.row_counts() if is_sparse else (pos > 0).sum(axis=1)
     cash = _arr(result, "cash")
     cash_w = np.divide(cash, equity, out=np.ones_like(cash), where=equity > 0)
     turnover = 2 * np.asarray(result.turnover, dtype=float)  # 引擎是单边，这里用双边
@@ -515,7 +521,9 @@ def build_tearsheet(
         suspended = np.asarray(suspended, dtype=bool)
         if suspended.shape != (T, N):
             raise ReportError("停牌掩码形状与行情不一致")
-    active_cols = np.flatnonzero((pos > 0).any(axis=0))
+    active_cols = (
+        pos.active_columns() if is_sparse else np.flatnonzero((pos > 0).any(axis=0))
+    )
     mark = np.asarray(market.close)[:, active_cols].astype(float, copy=False)
     for i in range(1, T):  # 停牌、无行情日沿用上一个收盘价估值（仅用于行业权重分摊）
         bad = ~np.isfinite(mark[i])
@@ -549,7 +557,11 @@ def build_tearsheet(
         cols = tcols[tptr[k] : tptr[k + 1]]
         wts = tw[tptr[k] : tptr[k + 1]]
         tgt = set(cols[wts > 0].tolist())
-        held_before = set(np.flatnonzero(pos[d - 1] > 0).tolist())
+        held_before = set(
+            pos.row(d - 1)[0].tolist()
+            if is_sparse
+            else np.flatnonzero(pos[d - 1] > 0).tolist()
+        )
         new, dropped = tgt - held_before, held_before - tgt
         unfilled = []
         for c in sorted(new):
@@ -599,11 +611,17 @@ def build_tearsheet(
         )
 
     # ------------------------------------------------------------ 行业权重
-    def weights_at(d):
+    def _day_holdings(d):
+        if is_sparse:
+            return pos.row(d)
         held = np.flatnonzero(pos[d] > 0)
+        return held, pos[d, held]
+
+    def weights_at(d):
+        held, shares = _day_holdings(d)
         if len(held) == 0 or not equity[d] > 0:
             return held, np.zeros(len(held))
-        val = pos[d, held] * mark[d, np.searchsorted(active_cols, held)]
+        val = shares * mark[d, np.searchsorted(active_cols, held)]
         val = np.where(np.isfinite(val), val, 0.0)
         total = val.sum()
         lv = long_value[d] if long_value is not None else total
@@ -637,16 +655,17 @@ def build_tearsheet(
     # ------------------------------------------------------------ 最新持仓
     last = T - 1
     held, w = weights_at(last)
+    _, last_shares = _day_holdings(last)
     holdings_latest = sorted(
         (
             {
                 "symbol": symbols[c],
                 "name": names.get(symbols[c]),
                 "weight": rnd(wi, 6),
-                "shares": float(pos[last, c]),
+                "shares": float(sh),
                 "industry": label(industry[last, c]) if label is not None else None,
             }
-            for c, wi in zip(held, w, strict=True)
+            for c, wi, sh in zip(held, w, last_shares, strict=True)
         ),
         key=lambda x: (-x["weight"], x["symbol"]),
     )
@@ -967,6 +986,12 @@ def build_tearsheet(
     if label is not None:
         ids, labs = ex.industry_ids(industry[:, held_axis], label)
     out["concentration"] = ex.concentration(
-        pos[:, held_axis], mark, long_value, equity, ddates, ids, len(labs)
+        ex.dense_columns(pos, active_cols) if is_sparse else pos[:, held_axis],
+        mark,
+        long_value,
+        equity,
+        ddates,
+        ids,
+        len(labs),
     )
     return out

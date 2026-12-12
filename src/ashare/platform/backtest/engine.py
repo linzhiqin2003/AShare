@@ -242,6 +242,7 @@ def run_window(panel, alpha, settings, window, context):
     options = dict(
         initial_cash=settings["capital"] * 1e4,
         record_trades=True,
+        record_positions="sparse",
         carry_blocked=settings["carry_blocked"],
         dividend_tax_rate=settings["dividend_tax"],
     )

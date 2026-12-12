@@ -240,6 +240,42 @@ def test_tearsheet_sparse_matches_dense_json(panels, monkeypatch, extras):
         assert_bits(v, flows[k])
 
 
+@pytest.mark.parametrize("extras", [False, True])
+def test_tearsheet_sparse_positions_matches_dense_json(panels, monkeypatch, extras):
+    _, sparse = panels
+    engine.ensure_fields(sparse, {"trade_at": "open", "universe": "ALL"})
+    view = engine.WindowPanel(sparse, 2, 13)
+    market = panelbt.Market(**market_inputs(view, "open", sparse_actions=True))
+    targets = panelbt.Targets([1, 7], [0, 2, 4], [2, 7, 2, 10], [0.4, 0.5, 0.3, 0.6])
+    costs = panelbt.Costs(commission_rate=0.002, slippage=0.001)
+    dense_res = panelbt.run(
+        market,
+        targets,
+        costs,
+        panelbt.Config(initial_cash=1e5, record_trades=True, dividend_tax_rate=0.15),
+    )
+    sparse_res = panelbt.run(
+        market,
+        targets,
+        costs,
+        panelbt.Config(
+            initial_cash=1e5,
+            record_trades=True,
+            record_positions="sparse",
+            dividend_tax_rate=0.15,
+        ),
+    )
+    assert isinstance(sparse_res.positions, panelbt.SparsePositions)
+    args = (targets, view.dates, view.symbols)
+    kw = dict(industry=view["industry"], extras=extras)
+    expected = build_tearsheet(dense_res, market, *args, **kw)
+    monkeypatch.setattr(panelbt.SparsePositions, "todense", forbid_iteration)
+    monkeypatch.setattr(panelbt.CorporateActions, "_dense_column", forbid_iteration)
+    monkeypatch.setattr(panelbt.TradesTable, "__iter__", forbid_iteration)
+    actual = build_tearsheet(sparse_res, market, *args, **kw)
+    assert json.dumps(actual, allow_nan=False) == json.dumps(expected, allow_nan=False)
+
+
 def test_contributions_compact_columns_and_full_width_totals(monkeypatch):
     # 全宽与紧凑向量的成对求和分组不同；列 27 当天买卖，日终从未持仓。
     cols = [1, 2, 3, 6, 8, 21, 24, 26, 29]
