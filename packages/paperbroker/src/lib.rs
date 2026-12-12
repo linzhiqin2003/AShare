@@ -94,10 +94,10 @@ impl BrokerCore {
         self.engine.dump()
     }
     fn account(&self) -> String {
-        self.engine.account().to_string()
+        serde_json::to_string(&self.engine.account_snapshot()).expect("integer account")
     }
     fn events(&mut self) -> String {
-        serde_json::to_string(&self.engine.drain()).expect("integer events")
+        self.engine.drain_json()
     }
     #[staticmethod]
     fn restore(state: &str) -> PyResult<Self> {
