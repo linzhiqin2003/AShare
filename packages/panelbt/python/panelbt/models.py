@@ -524,7 +524,13 @@ class Market:
         return self.exec_price.shape  # type: ignore[union-attr]
 
 
-_TARGET_KINDS = {"weights": 0, "shares": 1, "delta_cash": 2, "delta_shares": 3}
+_TARGET_KINDS = {
+    "weight": 0,
+    "weights": 0,
+    "shares": 1,
+    "delta_cash": 2,
+    "delta_shares": 3,
+}
 
 
 def _target_kind(kind, limits=None):
@@ -744,6 +750,100 @@ class Rules:
 
 
 @dataclass(frozen=True)
+class PortfolioRules:
+    """Causal exposure policy for spot weight plans. See SPEC.md for the clock."""
+
+    drawdown_tiers: tuple[tuple[float, float], ...] = ()
+    drawdown_recover: float | None = None
+    de_risk_on_trigger: bool = True
+    portfolio_stop: float | None = None
+    portfolio_cooldown: int = 0
+    vol_target: float | None = None
+    vol_window: int = 20
+    vol_ewma_halflife: float | None = None
+    vol_periods_per_year: float = 252.0
+    vol_min_scale: float = 0.0
+    vol_max_scale: float = 1.0
+    vol_rebalance_only: bool = True
+
+    def __post_init__(self):
+        def number(name, x):
+            if isinstance(x, bool) or not isinstance(
+                x, (float, int, np.integer, np.floating)
+            ):
+                raise ValueError(f"{name}: expected a finite number")
+            try:
+                value = float(x)
+            except OverflowError as e:
+                raise ValueError(f"{name}: expected a finite number") from e
+            if not np.isfinite(value):
+                raise ValueError(f"{name}: expected a finite number")
+            return value
+
+        try:
+            tiers = tuple(
+                (number("threshold", t), number("scale", k))
+                for t, k in self.drawdown_tiers
+            )
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                "drawdown_tiers: expected finite (threshold, scale) pairs"
+            ) from e
+        previous, scale = 0.0, 1.0
+        for t, k in tiers:
+            if not previous < t < 1 or not 0 <= k <= scale:
+                raise ValueError(
+                    "drawdown_tiers: thresholds must increase in (0, 1) and scales must not increase in [0, 1]"
+                )
+            previous, scale = t, k
+        object.__setattr__(self, "drawdown_tiers", tiers)
+        for key in ("de_risk_on_trigger", "vol_rebalance_only"):
+            if not isinstance(getattr(self, key), bool):
+                raise ValueError(f"{key}: expected bool")
+        for key, minimum in (("portfolio_cooldown", -1), ("vol_window", 2)):
+            x = getattr(self, key)
+            if (
+                isinstance(x, bool)
+                or not isinstance(x, (int, np.integer))
+                or not minimum <= int(x) < 2**63
+            ):
+                raise ValueError(f"{key}: expected an integer >= {minimum}")
+            object.__setattr__(self, key, int(x))
+        for key in (
+            "drawdown_recover",
+            "portfolio_stop",
+            "vol_target",
+            "vol_ewma_halflife",
+            "vol_periods_per_year",
+            "vol_min_scale",
+            "vol_max_scale",
+        ):
+            x = getattr(self, key)
+            if x is not None or key in (
+                "vol_periods_per_year",
+                "vol_min_scale",
+                "vol_max_scale",
+            ):
+                object.__setattr__(self, key, number(key, x))
+        if self.drawdown_recover is not None and (
+            not tiers or not 0 <= self.drawdown_recover < tiers[0][0]
+        ):
+            raise ValueError(
+                "drawdown_recover: requires tiers and 0 <= recovery < first threshold"
+            )
+        if self.portfolio_stop is None and self.portfolio_cooldown:
+            raise ValueError("portfolio_cooldown requires portfolio_stop")
+        if self.portfolio_stop is not None and not 0 < self.portfolio_stop < 1:
+            raise ValueError("portfolio_stop: expected (0, 1)")
+        for key in ("vol_target", "vol_ewma_halflife", "vol_periods_per_year"):
+            x = getattr(self, key)
+            if x is not None and x <= 0:
+                raise ValueError(f"{key}: expected a positive number")
+        if not 0 <= self.vol_min_scale <= self.vol_max_scale:
+            raise ValueError("expected 0 <= vol_min_scale <= vol_max_scale")
+
+
+@dataclass(frozen=True)
 class Config:
     """Account settings and recording options.
 
@@ -767,6 +867,7 @@ class Config:
     rules: Rules | None = None
     reinvest_dividends: bool = False
     record_positions: bool | Literal["sparse"] | None = None
+    portfolio_rules: PortfolioRules | None = None
 
     def __post_init__(self):
         mode = self.record_positions
@@ -776,6 +877,10 @@ class Config:
             and not (isinstance(mode, str) and mode == "sparse")
         ):
             raise ValueError("record_positions: expected None, bool, or 'sparse'")
+        if self.portfolio_rules is not None and not isinstance(
+            self.portfolio_rules, PortfolioRules
+        ):
+            raise ValueError("portfolio_rules: expected PortfolioRules or None")
 
     @property
     def records_positions(self) -> bool:
@@ -795,6 +900,8 @@ class TradeReason(IntEnum):
     TRAILING_STOP = 3
     MAX_HOLD = 4
     LIMIT = 5
+    PORTFOLIO_DRAWDOWN = 6
+    PORTFOLIO_STOP = 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -1139,6 +1246,11 @@ CRYPTO_COUNTERS = (
     "futures_reopen",
 )
 # Present in `Result.diagnostics` only when `Config.rules` is set.
+PORTFOLIO_COUNTERS = (
+    "portfolio_dd_triggers",
+    "portfolio_stop_triggers",
+    "portfolio_vol_scales",
+)
 RULE_COUNTERS = (
     "stop_loss",
     "take_profit",

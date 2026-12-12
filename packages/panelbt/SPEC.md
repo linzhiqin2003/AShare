@@ -1285,3 +1285,151 @@ existing runs bitwise identical when unused.
      initial_cash=None, initial_fx=None, fx_spread=0.0, day_count=365.25)`
      computes home-currency daily equity, cash, cumulative invested capital,
      equity drawdown, and money-weighted summary including home-currency XIRR.
+
+## Portfolio exposure rules
+
+`Config(portfolio_rules=PortfolioRules(...))` enables a native policy in
+`run`, packed `run_batch`, streaming `run_batch_summary` and `Simulator`.
+It requires spot-only panels and weight targets (`"weight"` and the original
+`"weights"` are aliases). Signed spot targets require the usual margin
+settings. Shares, both delta kinds and futures are rejected. The original
+targets are validated before scaling. A volatility cap above one is allowed,
+and the normal account checks still constrain actual purchases.
+
+**Clock.** Unit NAV starts at 1. The policy picks the action for row d before
+execution, using only closes through d−1. At close d, take the maximum of
+each peak and the finalized unit NAV U, including all costs, interest and
+external-flow accounting. The tier peak never resets. The stop peak resets
+as specified below. Drawdown from a positive peak P is
+`clip(1 − U/P, 0, 1)`, zero for nonpositive P. The return observation is
+`U/previous_unit_nav − 1`, including the first row relative to 1. Omit an
+observation if the preceding unit NAV is nonpositive. Do not substitute the
+daily return before unit compounding, which can round differently.
+
+**Drawdown.** `drawdown_tiers` is an increasing sequence of thresholds in
+(0, 1) with non-increasing scales in [0, 1]. Use the last threshold reached
+(inclusive) or scale 1 before the first. With `drawdown_recover` set, keep
+the deepest reached tier until drawdown is at most that recovery level.
+The recovery level must be nonnegative and below the first threshold.
+
+**Volatility.** The scale starts at 1 and stays there during warm-up or
+when `vol_target=None`. For a positive target, annualize the observed
+standard deviation by multiplying by `sqrt(vol_periods_per_year)` (252
+periods by default). Divide target by annualized volatility and clamp
+to [`vol_min_scale`, `vol_max_scale`] (default [0, 1]). Use the upper
+bound for a zero estimate.
+
+- Rolling mode waits for a full window of W returns (`vol_window=20`,
+  W ≥ 2). Estimate sample variance as `max(M2, 0)/(W−1)`. Append x as
+  `delta = x−mean`, `mean += delta/n`, `M2 += delta*(x−mean)` with n
+  the new count. Remove the oldest x using the same operations with
+  subtraction and n = W−1. Rebuild in chronological order once per
+  complete revolution of the ring or when removal leaves less than
+  1e−12 of the prior M2. Storage is bounded by W.
+- For positive `vol_ewma_halflife=h`, ignore W. Set
+  `a = 1 − 0.5**(1/h)`. The first return initializes mean to that return
+  and variance to zero. Starting with the second return x, compute
+  `delta = x−mean`, `mean += a*delta`,
+  `variance = (1−a)*(variance + a*delta*delta)`. This is a population
+  estimate without bias correction. The first scale applies on row 2.
+
+**Order priority.**
+
+1. A drawdown at least `portfolio_stop` from the stop peak replaces the
+   row with an empty weight target (reason 7, `PORTFOLIO_STOP`). This
+   cancels pending entries and limits. Repeat that target through the next
+   `portfolio_cooldown=k` rows. Reset the stop peak to the close of the
+   last blocked row, including the trigger row for k=0. For k=−1 wait for
+   a strictly later scheduled row, reset to its preceding close and accept
+   that row. The tier peak, hysteresis and volatility history persist.
+2. Otherwise, scale every scheduled weight, including limit entries, by
+   `tier_scale * vol_scale`. Keep the original limits and signs. Ordinary
+   fills retain their usual reason.
+3. Between scheduled rows, `de_risk_on_trigger=True` reduces holdings when
+   the scale drops below the last applied positive scale. Compare tier
+   scales alone when `vol_rebalance_only=True` (default), otherwise compare
+   the product. The applied scale changes on scheduled rows and automatic
+   reductions. Recovery alone never buys or raises that baseline. Stops
+   clear the baseline until a new scheduled row. The decision fixes the
+   ratio `new/applied` before execution. For sizing only, use each signed
+   holding's weight at the ordinary execution marks (previous mark for
+   missing quotes) times that ratio. Zero ratio or nonpositive equity
+   requests a full exit. The synthetic row follows normal weight mechanics,
+   including lots, cash buffer, trade band, masks, costs and participation.
+   Its ordinary fills have reason 6, `PORTFOLIO_DRAWDOWN`.
+4. Otherwise there is no new row. Pending orders continue according to
+   `carry_blocked` and keep the reason of an automatic row until replaced.
+   Per-position `Rules` retain their intraday priority and fill reasons.
+   A blocked exit is an attempted reduction, not a guarantee of flatness.
+
+When enabled, `portfolio_dd_triggers` counts automatic proportional rows
+(including volatility-driven reductions), `portfolio_stop_triggers` counts
+stop episodes, and `portfolio_vol_scales` counts accepted scheduled rows
+with a non-unit volatility factor. These are decisions, independent of
+recording or fill success. The scalar oracle in `reference_portfolio_rules`
+submits explicit targets to a policy-free simulator.
+
+Enabled snapshots use `PBTSTEP5`, with the full settings fingerprint,
+previous unit NAV, both peaks, tier, cooldown, applied scale, volatility
+factor, ring, moment accumulators, carried reason and counters under CRC-32.
+The default keeps the existing spot `PBTSTEP3` and wallet `PBTSTEP4`
+encodings and the legacy reader. Disabled configurations retain the original
+dataclass field schema for persisted digests. Enabled ones are frozen
+`Config` instances with an additional keyword-only field. To enumerate all
+eight fill reasons use `TradeReason.__members__.values()`. Iterating the
+class retains the original six ordinary and per-position reasons.
+
+## Event-driven strategies
+
+`run_strategy(market, strategy, costs=None, config=None, *, dates=None,
+symbols=None, kind="weight")` runs a `StrategyRunner` and returns a normal
+`Result`. Use a `Strategy` instance. `on_start(ctx)` runs just before the
+first `on_bar(ctx)`. Both can place orders. One sparse row and optional
+net flow are submitted after each `on_bar`. `on_after_bar(ctx, record)`
+receives the finished row and a context already prepared for the next
+row. `on_end(ctx, result)` runs once at the end of `run()`. At completion
+`day == n_days` and `date` is None.
+
+`ctx.cash`, `equity`, `margin_call` and `bankrupt` use the Simulator
+boundary above. `nav` divides equity by positive initial cash, falling back
+to `unit_nav`. `peak_nav` is the running maximum of unit NAV including the
+initial 1, so `drawdown = 1 − unit_nav/peak_nav` excludes external flows.
+`history(field, window, asset=None)` borrows a read-only slice
+`[max(0,day-window):day]` of close, open, high, low, volume or exec_price.
+Missing panels raise ValueError. Single-asset histories are one-dimensional.
+`prev_close` returns NaN on day zero. Only `open_price`, `can_buy` and
+`can_sell` expose current-row fields. Supply masks known at decision time.
+
+`held_cols` copies the native sparse books. `position(asset)` does one
+indexed lookup. `positions` materializes immutable views lazily by symbol
+(or column without symbols). Spot value is signed shares times last mark,
+weight divides by positive prior equity (zero otherwise), and unrealized
+P&L is shares times mark minus cost per share, divided by absolute entry
+notional for the return. Futures report signed settlement notional and
+use settlement basis as both mark and cost after variation settlement.
+Only explicitly requested full-panel data and dense position recording
+require work proportional to universe size per row.
+
+- In weight mode `order_target_percent` and `close_position` carry untouched
+  positions at their marked weights. Execution gaps can change quantities.
+  `order_target_weights(mapping_or_pair)` replaces the row, including earlier
+  orders. Set `clear_others=False` to patch. `close_all()` replaces it with
+  an empty row. Portfolio scaling applies to the whole assembled row.
+- In shares mode untouched quantities persist. `order_target_shares` sets
+  a quantity and `order_shares` adds to the working target or current shares.
+  Both absolute modes support per-order limits with `Config.rules`.
+- In delta_shares mode `order_shares` accumulates deltas. Closing uses the
+  negative held quantity. In delta_cash mode `order_value` accumulates
+  currency amounts. An exact share close is unavailable in this mode.
+  Both delta modes reject limits.
+- No order means no new target. `deposit` and `withdraw` accept finite
+  nonnegative amounts and net into `step(flow=...)` with its existing
+  withdrawal limits and static-flow restrictions.
+
+Use `StrategyRunner.restore(blob, market, strategy, costs, config, ...)`
+with the same options and strategy type. Take snapshots between steps.
+The checksummed envelope includes the simulator snapshot, unit NAV and
+peak, hook completion, labels, and strategy state. Default `state_dict()`
+and `load_state_dict(state)` save instance attributes using non-executable
+JSON with tagged mappings, tuples, lists and ordinary numeric NumPy arrays.
+Override both methods to handle slots, external resources or custom types.

@@ -20,6 +20,7 @@ from .models import (
     Liquidation,
     MarginModel,
     Market,
+    PortfolioRules,
     Result,
     Rules,
     SparsePositions,
@@ -30,6 +31,7 @@ from .models import (
     TradesTable,
 )
 from .step import DayRecord, Simulator, State
+from .strategy import Context, PositionView, Strategy, StrategyRunner, run_strategy
 from .weights import GroupWeightTargets, WeightResult, run_weights, run_weights_batch
 
 _check_reduction_order()
@@ -37,6 +39,11 @@ del _check_reduction_order
 
 __all__ = [
     "Config",
+    "Context",
+    "PositionView",
+    "Strategy",
+    "StrategyRunner",
+    "run_strategy",
     "CorporateActions",
     "Costs",
     "DayRecord",
@@ -51,6 +58,7 @@ __all__ = [
     "GroupExposureCache",
     "WeightResult",
     "Market",
+    "PortfolioRules",
     "MarginModel",
     "Result",
     "Rules",

@@ -59,7 +59,7 @@ def _reports(events):
     grouped = defaultdict(list)
     reports = {}
     for item in events:
-        day = str(item["day"])
+        day = str(item["day"] if "day" in item else item["account"]["day"])
         if "events" in item:
             reports[day] = (
                 item
@@ -253,11 +253,15 @@ def reconcile_account(directory: Path, data_root, start=None, end=None):
     fill_ids = set()
     for path in selected:
         archived = read_json(path)
-        report = _compact(archived["day"], archived["account"], archived["events"])
+        account = archived["account"]
+        report = _compact(
+            archived.get("day", account["day"]), account, archived["events"]
+        )
         reports.append(report)
         fill_ids.update(e["symbol"] for e in archived["fills"])
-        for pos in report["account"]["positions"]:
-            names[pos["symbol_id"]] = pos["symbol"]
+        # v2 保留全表，以行号为证券 ID；v3 只保留非空持仓，显式给出 ID。
+        for index, pos in enumerate(account["positions"]):
+            names[pos.get("symbol_id", index)] = pos["symbol"]
             if pos["total"]:
                 wanted.add(pos["symbol"])
         weights = _executed(directory, path.stem)

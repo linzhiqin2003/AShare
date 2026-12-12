@@ -60,6 +60,12 @@ def create(
     capital: float | None = None,
     origin: dict | None = None,
     enabled: bool = True,
+    broker: str | None = None,
+    feed: str | None = None,
+    hooks: list[str] | None = None,
+    risk: dict | None = None,
+    broker_options: dict | None = None,
+    feed_options: dict | None = None,
 ) -> Strategy:
     """新建账户目录并写入策略定义；同名账户已存在时拒绝（409）。"""
     directory = account_dir(ctx, name)
@@ -88,6 +94,12 @@ def create(
             params={} if params is None else params,
             fields=[] if fields is None else fields,
             allow_empty=allow_empty,
+            broker=broker,
+            feed=feed,
+            hooks=[] if hooks is None else hooks,
+            risk={} if risk is None else risk,
+            broker_options={} if broker_options is None else broker_options,
+            feed_options={} if feed_options is None else feed_options,
         )
     except ValueError as error:
         raise AccountError(f"策略不能用于模拟账户：{error}") from None
@@ -122,6 +134,12 @@ def from_backtest(
     capital: float | None = None,
     display_name: str | None = None,
     enabled: bool = True,
+    broker: str | None = None,
+    feed: str | None = None,
+    hooks: list[str] | None = None,
+    risk: dict | None = None,
+    broker_options: dict | None = None,
+    feed_options: dict | None = None,
 ) -> Strategy:
     """按「回测记录」约定建账户：表达式、设置原样沿用，资金可另给（万元）。"""
     import re
@@ -146,6 +164,12 @@ def from_backtest(
             kind="backtest", id=record["id"], data_version=record.get("data_version")
         ),
         enabled=enabled,
+        broker=broker,
+        feed=feed,
+        hooks=hooks,
+        risk=risk,
+        broker_options=broker_options,
+        feed_options=feed_options,
     )
 
 

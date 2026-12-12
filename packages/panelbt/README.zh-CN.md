@@ -286,6 +286,58 @@ limit_result = bt.run(bars, bt.Targets.from_dense(weights, limits=limits), bt.Co
 
 规则平仓后，这一列要等到之后的目标行（`cooldown=None`，默认）或 `cooldown=k` 行之后才能重新开仓。`sell_lock=True`（对所有市场默认开启，对应 A 股 T+1；别的市场要设为 False）时当天买入的股份当天不会被规则卖出，平仓顺延到下一行。限价买单要当天最低价严格低于限价才成交（卖单对称）：最低价正好等于限价的日子，往往是挂在当天极值上没成交的单，算成交会明显高估低吸类策略。卖不出去（跌停、停牌）的平仓在之后各行按当天的 `exec_price` 重试。不用规则时结果与没有这项功能的版本逐位相同。市场里有期货列时，退出规则只作用于现货列（标量百分比只施加给现货列；每只证券或 T×N 的取值在期货列上必须是 NaN），限价目标直接拒绝。确切语义见 [SPEC.md](SPEC.md)（英文）。
 
+## 组合级仓位规则
+
+现货权重计划可以按上一行收盘的单位净值调整仓位。这个例子中，第二行收盘触及第一档回撤，第三行没有调仓计划，内核会在第三行按成交时的持仓权重减半。
+
+```python
+import numpy as np
+import panelbt as bt
+
+px = np.array([[10.], [8.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+policy = bt.PortfolioRules(
+    drawdown_tiers=((0.10, 0.5), (0.25, 0.0)), drawdown_recover=0.03,
+    portfolio_stop=0.30, portfolio_cooldown=5, vol_target=0.15, vol_window=20,
+)
+account = bt.Config(portfolio_rules=policy, record_trades=True,
+                    record_positions="sparse")
+plan = bt.Targets.from_dense([[0.9], [np.nan], [np.nan], [0.8]])
+managed = bt.run(bars, plan, config=account)
+assert managed.trades[1].reason == bt.TradeReason.PORTFOLIO_DRAWDOWN
+```
+
+组合止损会覆盖当日目标，并在随后的五行禁止开仓，第五行收盘时重置止损高点。设 `portfolio_cooldown=-1` 可以等到下一条目标行再恢复。波动率默认使用完整滚动窗口的样本标准差，也可指定 `vol_ewma_halflife` 改用指数加权估计。设 `vol_rebalance_only=False` 可在非调仓日因波动率上升减仓。组合规则可与个股退出规则、批量回测、流式摘要及快照恢复一起使用。详细约定见 [SPEC.md](SPEC.md#portfolio-exposure-rules)。
+
+## 事件驱动策略
+
+用 `bt.run_strategy(bars, strategy, ...)` 一次跑完，也可以用 `StrategyRunner` 逐行推进并中途恢复。历史数据只到决策行的上一行。下面的策略按前收盘价距历史高点的回撤决定入金和买入金额。
+
+```python
+import numpy as np
+import panelbt as bt
+
+class Ladder(bt.Strategy):
+    def on_bar(self, ctx):
+        past = ctx.history("close", 60, "ETF")
+        if past.size:
+            amount = 300 if ctx.prev_close("ETF") <= 0.8 * past.max() else 100
+            ctx.deposit(amount)
+            ctx.order_value("ETF", amount)
+
+px = np.array([[10.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+account = bt.Config(initial_cash=0, min_qty=0, qty_step=0)
+runner = bt.StrategyRunner(bars, Ladder(), config=account,
+                           symbols=["ETF"], kind="delta_cash")
+runner.step()
+resumed = bt.StrategyRunner.restore(runner.snapshot(), bars, Ladder(),
+                                    config=account, symbols=["ETF"], kind="delta_cash")
+np.testing.assert_array_equal(resumed.run().cash_flow, [0, 100, 300])
+```
+
+默认权重模式下，`order_target_percent` 和 `close_position` 对其他持仓沿用上次估值权重。`order_target_weights` 默认替换整行，传 `clear_others=False` 可以只更新指定列。股数模式保留未指定列的持仓数量，两种增量模式分别累加 `order_shares` 和 `order_value`。用 `ctx.position(asset)` 查询单只证券，或通过 `ctx.positions` 按需读取非零持仓。可选的 `on_after_bar` 回调收到刚完成的行记录，此时账户已准备好下一行。
+
 ## 输入检查
 
 `Market(...)` 与 `Targets(...)` 默认逐格检查（价格为正或 NaN、掩码取值、送转为正、分红非负、期货结算价与费率、调仓日递增、权重有限、同一行列号不重复），检查在 Rust 内核里多线程完成。传 `validate=False` 只跳过这些逐格的内容检查：

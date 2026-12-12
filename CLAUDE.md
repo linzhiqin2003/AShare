@@ -63,6 +63,10 @@ A 股量化研究框架。方案见 `docs/DESIGN.md`，改设计先改它，再�
   - **P-046（`ashare.data`）**：惰性 SQLite 清单前缀扫描 + `clonefile`/WAL 快照固定，`ad.open()` 峰值 RSS `294.4 → 90.5 MB`（−69.3%）、耗时 `208.1 → 15.2 ms`（13.7×）
   - **P-047（`ashare.risk`）**：零拷贝 mmap `PanelView` + `_CastView` + `int8/int16` 行业表 + 分块 `adjusted_returns`，600d 风险模型峰值 RSS `3,212.6 → 697.4 MB`（−78.3%，初始化 −91.9% / 22.5×）
   - **P-048（`ashare.platform` / `report`）**：零拷贝滞后 IC、256 行分块 Rust `ts_ffill`、窗口稀疏公司行为、向量化 `TradesTable` 与活跃列 `mark`/归因；4 变体研究峰值 `2,481.9 → 1,875.9 MB`（−24.4%，1.61×），`tearsheet_extras` `1,261.5 → 766.3 MB`（−39.3%，2.43×）
-  - **P-049（`panelbt`）**：批量未写日平面零字节标量广播（K=1000 缓冲 `930.8 → 377.7 MB` −59.4%）、`run_batch_summary` 单序列 `SummaryClose`（500k×1 K=32 增量峰值 19.8 MB）、可选 CSR `Config.record_positions="sparse"`（`SparsePositions` + v3 归档，接入 `report`/`platform`，19 年全市场持仓 `219.2 → 3.86 MB` −98.2% 且回测提速 2.76×）；尚未推送远程
-- 机器资源：派 Codex 一律 `nice -n 15 taskpolicy -b`，重任务最多同时 2 个，全量测试同一时间只跑一组；卡顿时跑 `~/.local/bin/calm-agents`
-- 下一步：P4 模拟盘常驻与实盘时段联调、公开因子库（Alpha158 / Alpha101 / 国泰君安 191）批量实盘数据复现
+  - **P-049（`panelbt`）**：批量未写日平面零字节标量广播（K=1000 缓冲 `930.8 → 377.7 MB` −59.4%）、`run_batch_summary` 单序列 `SummaryClose`（500k×1 K=32 增量峰值 19.8 MB）、可选 CSR `Config.record_positions="sparse"`（`SparsePositions` + v3 归档，接入 `report`/`platform`，19 年全市场持仓 `219.2 → 3.86 MB` −98.2% 且回测提速 2.76×）；已合入远程 PR #7 并通过 Linux `ci-local` 4/4（743 s）推送 `origin/main`（`98a8434`）
+- 2026-12-12 三路能力拓展（`gpt-6.3-astra` 三 worktree 并行 + 独立审计合入 `main`）：
+  - **券商/行情/钩子插件化（`ashare.broker` + `ashare.paper`，`docs/BROKER_PLUGINS.md`）**：9 态订单状态机、`entry_points` 四组严格发现（内置 `paper`/`tushare_rt`/`replay`/`minute`/`audit_log`）、前置 7 项风控 `RiskGuard`（实盘默认 `dry_run=True` + 崩溃幂等 + 人工全撤/暂停）、`python -m ashare.paper plugins list` 与外部券商插件 `daily reconcile` 影子对账（`unexplained_diff=0.0`），202/202 全绿
+  - **组合路径规则与轻量事件策略（`panelbt`，`SPEC.md`）**：Rust 单态零开销 `PortfolioRules`（回撤阶梯/滞回/组合止损冷却/滚动与 EWMA 目标波动率，贯穿 `run`/`run_batch`/`run_batch_summary`/`Simulator` `PBTSTEP5` 并与纯 Python 参考逐位对拍）+ 稀疏 $O(H)$ 事件接口 `Strategy`/`Context`/`run_strategy`/`StrategyRunner`（500d×2000 股 34.9 ms、严格因果不前视），41 Rust + 398 Python 全绿
+  - **可转债全生命周期回测（`cb_rules` + `ashare.backtest.cb`，`docs/CB_BACKTEST.md`）**：票息现金流与利息税（防到期重计）、回售 `PutEvent`、转股期掩码、三模式（`exit`/`redemption`/`convert` 经济转股 Decimal 折股 + T+1 卖股含两代印花税）、`cb_stock_market` 联合面板、`double_low_weights` 与 `discount_arb_backtest`（真实 2020–2024 1,212 日独立对账误差 `< 1e-6` 元），45/45 全绿；尚未推送远程
+- 机器资源：派 Codex 一律 `nice -n 15 taskpolicy -b`，优先 `gpt-6.3-astra`（复杂任务不再用 `gpt-6.2-astra`），全量测试同一时间只跑一组；卡顿时跑 `~/.local/bin/calm-agents`
+- 下一步：WorldQuant BRAIN 顾问本地灵感工坊（BRAIN 指标卡 + 本地撞车去重 + Tushare PIT 财报/研报预测/资金流补厚）、P4 模拟盘常驻与实盘时段联调

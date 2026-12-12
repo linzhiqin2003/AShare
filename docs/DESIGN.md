@@ -737,6 +737,20 @@ NumPy ufunc 批量计算，保留所用数学库的逐位结果，其余逐日�
 3. **稀疏 `CorporateActions` 与旁路索引（P-042）**：`panelbt.CorporateActions(days, cols, split, cash_div, shape)` 与 Rust `extract_actions` / `action_index` 替代全市场稠密 `np.where` 拷贝（4,846×5,929 从 460 MB 降至 1.7 MB），`Market.split`/`cash_div` 保留惰性兼容视图与旧版 `PBTSTEP2/3/4` 快照零物化兼容；`ashare.data.panel.build` 同步原子发布 `corporate_actions.npz` 旁路文件，`market_from_panel` 与 `Data.panel` 直接切片重映射、不加载稠密公司行为矩阵。
 4. **风险模型全量重建 Rust 管线（P-043..045）**：`crates/portopt-core` 新增批量滚动描述符 `RollingDescriptors`、批量风格暴露 `exposures_batch`、行主序增量特质矩 `SpecificMoments`、正交行业压缩 SVD 特质方差 `specific_variance` 与因子协方差 `factor_covariance`，结合 `ModelCache` 后台并行写入与零拷贝 `_prefix_chain`，端到端全历史 A 股风险模型重建由 ~150 s 级压进 ~20 s 级（机器精度一致）。
 
+### 4.22 组合级路径依赖声明式规则与轻量事件驱动策略接口（2026-12-12）
+
+在保持既有回测、快照与因子挖掘摘要逐位不变（默认关闭时零运行时开销、沿用 `PBTSTEP4`）的前提下，分两层补齐复杂路径依赖策略的表达力与运行效率：
+
+1. **Rust 声明式组合级动态规则（`Config.portfolio_rules: PortfolioRules | None = None`）**：
+   - 全部信号严格因果——只读截至 `day - 1` 收盘的 `unit_nav` 与日收益率，绝不前视 `day` 的价格。
+   - **组合回撤阶梯降仓（`drawdown_tiers`）**：按升序 `(drawdown_threshold, scale)` 档位将目标总仓位乘以对应系数，支持滞回恢复阈值（`drawdown_recover`）与非调仓日触发即刻按比例减仓（`de_risk_on_trigger=True`，成交原因记 `TradeReason.PORTFOLIO_DRAWDOWN`）。
+   - **组合移动回撤止损与冷却（`portfolio_stop` / `portfolio_cooldown`）**：组合自高点回撤触及止损线后次日全部平仓（`TradeReason.PORTFOLIO_STOP`），冷却期内禁止开新仓，冷却结束后重置高点水位。
+   - **目标波动率动态缩放（`vol_target`）**：基于历史窗口样本标准差（`vol_window`）或指数加权波动率（`vol_ewma_halflife`）计算年化实现波动率，将目标敞口按 `clip(vol_target / ann_vol, vol_min_scale, vol_max_scale)` 缩放。
+   - 统一贯穿 `run`、`run_batch`、`run_batch_summary` 与 `Simulator`（激活时写入 `PBTSTEP5` 快照并可精确恢复；未启用时保持 `PBTSTEP4` 逐字节兼容），并提供纯 Python 参考实现 `reference_portfolio_rules.py` 做随机逐位对拍。
+2. **轻量事件驱动策略封装（`panelbt.strategy`：`Strategy` / `Context` / `PositionView` / `run_strategy` / `StrategyRunner`）**：
+   - 构建在 Rust `Simulator` 之上，提供类 RQAlpha 的 `on_start(ctx)` / `on_bar(ctx)` / `on_after_bar(ctx, record)` / `on_end(ctx, result)` 钩子与 `order_target_percent`、`order_target_weights`、`order_target_shares`、`order_shares`、`order_value`、`close_position`、`close_all`、`deposit`、`withdraw` 下单原语。
+   - **严格因果与稀疏 $O(H)$ 性能**：`ctx.history(field, window)` 严格止于 `day - 1`（绝不暴露当日收盘价）；`ctx.positions` 仅惰性物化非零持仓，每步向 `Simulator.step` 递交稀疏 `(cols, values[, limits])`，大股票池不退化为 $O(N)$。支持 `StrategyRunner.snapshot()` / `restore()`。
+
 ## 5. panelops：因子算子
 
 
@@ -1170,6 +1184,17 @@ REFERENCES = {"my_range": my_range}
    - 解除 `build_tearsheet` 对 `cash_flow != 0` 和 `initial_cash == 0` 的报错限制：存在资金进出时，时间加权指标改用 `result.unit_nav`，同时写入 `cashflow` 区块（投入本金、期末权益、净收益、收益倍数、XIRR、实盘权益最大回撤、账面最大浮亏、逐日权益与累计本金序列，以及可选的本币换算、参照序列、事件标注与同口径对照曲线）。无资金流的现有 A 股报告逐位不变；`tearsheet.html` 仅在出现 `D.cashflow` 时追加展示资金流摘要与权益/本金图，不改动现有 A 股报告版式。
    - 为任意 `Tearsheet` 增加一行出图 `ts.save_png(path)`（`ashare.report.plot`）：有资金流时自动画「市值 vs 累计本金 + 对照曲线 + 参照指数回撤/加仓落点 + 持仓水下回撤」三联图；无资金流时画「策略净值 vs 基准 + 水下回撤」双联图。每次回测完直接出图与离线 HTML 报告，不再手写绘图脚本。
 
+### 6.15 可转债全生命周期回测升级（2026-12-12）
+
+在保留 6.1.4 既有 `cb_panel` 与 `cb_rules.cb_market` 默认口径完全向后兼容的前提下，补齐可转债真实交易与事件生命周期（详见 `docs/CB_BACKTEST.md`）：
+
+1. **票息现金流与利息税（`cb_rules.coupon_cashflows` / `cb_market(..., include_coupons=True)`）**：按 `value_date` 周年与 `coupon_rate` 生成除息日每张现金票息接入 `Market.cash_div`，通过 `Config.dividend_tax_rate` 支持 20% 个人税 / 0% 机构税；强制防重复计息（到期赎回价已含最后一期利息时跳过到期当日票息，摘牌后不记息）。
+2. **转股期掩码与三模式赎回/转股/回售（`ashare.backtest.cb`）**：
+   - `in_conversion_period` 由 `conversion_start` / `conversion_end` 精确生成 `(T, N)` 转股期掩码。
+   - `redemption_mode` 在 `"exit"`（提前清仓）、`"redemption"`（持有至赎回价下界）之外新增 **`"convert"`（经济转股了结）**：处于转股期且转股价值高于赎回价时，按 `floor(100 * qty / conversion_price)` 折算正股股数 + 零头现金，次交易日（T+1）按正股成交价扣除 A 股卖出佣金、印花税与过户费结算（并尊重正股停牌/跌停约束）。
+   - 支持回售条款 `PutEvent` 行权结算与沪深交易所细化费用档案。
+3. **转债 + 正股双腿联合回测与经典策略工具**：`cb_stock_market` 构造对齐的转债（T+0、10 张整手、0 印花税、±20%）与正股（T+1、分板块整手、印花税、±10%/±20%）联合面板；提供基于 `Simulator` 的原子债转股驱动（支持负溢价折价转股套利 `discount_arb_backtest`）、双低轮动权重构造器 `double_low_weights` 与三模式赎回对比 `compare_redemption_modes`。
+
 ## 7. 实施步骤
 
 回测引擎、模拟盘、数据层、因子算子库、风险与组合都由 Codex 实现，每条线一个独立的工作区（`.worktrees/`）和分支，可以并行。每条线交付后由 Claude 做独立审查（读改动、跑测试、在副本里做试验和变异检查、复测基准），问题退回原会话返工，通过后由 Claude 提交并合入主干。
@@ -1292,14 +1317,16 @@ REFERENCES = {"my_range": my_range}
 
 策略这一侧（每天的目标组合 → 订单 → 跟踪成交 → 对账）不应该知道对面是模拟盘还是真实券商。定一个统一的券商接口，模拟盘和 miniQMT 各写一个适配器，上层代码只面向接口。这样研究里验证过的下单逻辑搬到实盘时不用改。
 
-### 9.2 接口（`ashare.broker`）
+### 9.2 接口与插件化体系（`ashare.broker`，2026-12-12 落地）
 
-- `connect()`、`close()`、`status()`：连接状态是显式的，断开不会自动恢复（miniQMT 的 `connect()` 是一次性的），由上层的监督循环重连。
-- `submit(order) → 本地单号`：本地单号由我们生成（不超过 24 个 ASCII 字符，写进券商的备注字段），重复提交同一个本地单号不会下两次单。
-- `cancel(本地单号)`：返回只代表撤单请求已发出，是否撤掉以订单状态为准。
-- `orders()`、`trades()`、`positions()`、`cash()`：查询当前状态。查询失败和结果为空必须区分（miniQMT 两种情况都返回 `None`，适配器里要处理）。
-- `events()`：订单状态变化、成交、连接状态的事件流，事件类型与 `paperbroker` 的输出事件一致。
-- 订单状态统一成一个状态机：待报、已报、部成、已成、待撤、已撤、部撤、废单、未知；miniQMT 的状态码 48–57、255 映射到它。
+将券商执行、行情源与生命周期钩子抽成可插拔的 Mod 架构（沿用 `ashare.factor.formula.plugins` 的 Python `entry_points` 严格发现机制：导入失败、注册报错或重名一律立即报错，绝不静默跳过）：
+
+- **入口点组**：`ashare.brokers`（券商适配器）、`ashare.feeds`（行情源适配器）、`ashare.hooks`（生命周期钩子）与 `ashare.mods`（组合注册整套券商/行情/钩子）；由 `PluginHub` 统一登记，`discover()` / `create_broker()` / `create_feed()` / `create_hook()` / `list_plugins()` 提供发现与实例化。
+- **内置默认插件**：券商 `"paper"` / `"paperbroker"`（`PaperBrokerAdapter`，包装现有 `paperbroker.Broker` 作为参考实现）、行情 `"tushare_rt"` / `"replay"` / `"minute"`、钩子 `"audit_log"`；外部实盘适配器（miniQMT / CTP / IBKR / Binance）放在独立包中通过 `entry_points` 挂载，零污染主库依赖与许可证。
+- **`BrokerAdapter` 契约**：`connect()`、`close()`、`status()`（显式连接态、断线不自动重连）、幂等 `submit(order) -> client_order_id`（≤ 24 ASCII 字符，重放不重复下单）、`cancel(client_order_id)`、`orders()`、`trades()`、`positions()`、`cash()`（`BrokerQueryError` 严格区分查询失败与空结果）、`events()`，以及统一 9 态订单状态机（`PENDING / SUBMITTED / PARTIAL / FILLED / CANCELING / CANCELED / PARTIAL_CANCELED / REJECTED / UNKNOWN`）。
+- **`FeedAdapter` 与 `HookPlugin` 契约**：`FeedAdapter` 统一 `connect/close/status/subscribe/poll`；`HookPlugin` 提供 `on_before_order / on_after_order / on_fill / on_day_settled / on_error` 生命周期扩展点。
+- **预交易风控与合规门（`RiskGuard`，位于适配器之前）**：外部券商默认 `dry_run=True`（只记审计日志不发真实委托，必须人工显式关闭）；内置单笔金额、单股权重、单日笔数、每秒速率、价格偏离、可卖数量与禁买名单 7 项检查，以及 `pause()` / `resume()` / `cancel_all()` 人工干预开关。
+- **与 `ashare.paper.ops` 集成**：`strategy.json` 保持 v1 100% 向后兼容（缺省仍走内置 `paper` + `tushare_rt`），可选声明 `broker`、`feed`、`hooks`、`risk`；命令行新增 `python -m ashare.paper plugins list`；任何合规插件产出的标准化日报均可直接走 `daily reconcile` 与 `panelbt` 影子对账。
 
 原则：**以查询为准，推送只用来触发查询**。回调线程里只做入队，不做业务处理，不发同步查询（miniQMT 在回调里同步查询会卡死）。
 

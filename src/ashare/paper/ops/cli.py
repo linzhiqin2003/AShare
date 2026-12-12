@@ -22,6 +22,10 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="python -m ashare.paper", description=__doc__)
     sub = root.add_subparsers(dest="group", required=True)
 
+    plugins = sub.add_parser("plugins", help="查看券商、行情和钩子插件")
+    listing = plugins.add_subparsers(dest="action", required=True).add_parser("list")
+    listing.add_argument("--json", action="store_true", help="输出 JSON")
+
     daily = sub.add_parser("daily", help="每日流水线的各个阶段")
     stages = daily.add_subparsers(dest="stage", required=True)
     p = stages.add_parser("after-close", help="增量同步、重建面板、数据校验")
@@ -76,6 +80,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--settings", default="{}", help="回测页设置的 JSON（白名单见文档）")
     p.add_argument("--capital", type=float, help="初始资金（万元），缺省用设置里的")
     p.add_argument("--title", help="展示名，缺省同账户名或回测名")
+    p.add_argument("--broker", help="券商插件名")
+    p.add_argument("--feed", help="行情插件名")
+    p.add_argument("--hook", action="append", help="钩子插件名，可重复")
     p.add_argument("--disabled", action="store_true", help="建好后先停用")
     for name in ("enable", "disable", "show"):
         p = actions.add_parser(name)
@@ -124,6 +131,17 @@ def _print(result: StageResult) -> int:
 
 def main(argv: list[str]) -> int:
     args = parser().parse_args(argv)
+    if args.group == "plugins":
+        from ashare.broker import list_plugins
+
+        plugins = list_plugins()
+        if args.json:
+            print(json.dumps(plugins, ensure_ascii=False, indent=2))
+        else:
+            for group, specs in plugins.items():
+                for name, spec in specs.items():
+                    print(group, name, spec["description"], spec["origin"], sep="\t")
+        return 0
     ctx = Context.create(
         getattr(args, "data_dir", None), getattr(args, "paper_dir", None)
     )
@@ -233,6 +251,9 @@ def _account(ctx: Context, args) -> int:
                     capital=args.capital,
                     display_name=args.title,
                     enabled=not args.disabled,
+                    broker=args.broker,
+                    feed=args.feed,
+                    hooks=args.hook,
                 )
             else:
                 source = (
@@ -254,6 +275,9 @@ def _account(ctx: Context, args) -> int:
                     display_name=args.title,
                     capital=args.capital,
                     enabled=not args.disabled,
+                    broker=args.broker,
+                    feed=args.feed,
+                    hooks=args.hook,
                 )
             print(json.dumps(strategy.to_dict(), ensure_ascii=False, indent=2))
         elif args.action in ("enable", "disable"):
