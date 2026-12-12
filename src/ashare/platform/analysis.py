@@ -10,7 +10,6 @@ import numpy as np
 import panelops
 
 from ashare.factor import Evaluator, groupbt
-from ashare.factor.groupbt.api import _adjusted, _forward_return
 
 from .config import THRESHOLDS as GATES
 from .holdings import mean_days
@@ -73,7 +72,7 @@ _IC_LOCK = threading.Lock()
 
 
 def _ic_inputs(panel, cut, universe, start, trade_at):
-    """覆盖率和 IC 里与信号无关的部分：股票池、前移一天的股票池、未来收益。
+    """覆盖率和 IC 里与信号无关的部分：股票池、未来收益。
 
     平台的面板缓存（`PanelCache.diagnostics`，每个任务开始时清空）里按截断和设置只算一次，
     同一任务的其他信号直接复用；只读，防止被下游改写。没有缓存的面板照常现算。
@@ -95,12 +94,31 @@ def _ic_inputs(panel, cut, universe, start, trade_at):
 
 def _compute_ic_inputs(cut, universe, start, trade_at):
     pool = groupbt.universe_mask(cut, universe, start)
-    shifted_pool = np.zeros_like(pool)
-    shifted_pool[1:] = pool[:-1]
-    forward = _forward_return(_adjusted(cut, trade_at))
-    for array in (pool, shifted_pool, forward):
-        array.flags.writeable = False
-    return pool, shifted_pool, forward
+    price, factor = cut[trade_at], cut["adj_factor"]
+    forward = np.empty(pool.shape, dtype=np.float64)
+    previous = np.full(pool.shape[1], np.nan)
+    # 与 groupbt 的复权、前填和未来收益同口径；只保留相邻两行复权价。
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for day in range(len(price)):
+            current = np.multiply(price[day], factor[day], dtype=np.float64)
+            np.copyto(current, previous, where=~(np.isfinite(current) & (current > 0)))
+            if day:
+                np.divide(current, previous, out=forward[day - 1])
+                forward[day - 1] -= 1.0
+            previous = current
+    forward[-1:] = np.nan
+    pool.flags.writeable = forward.flags.writeable = False
+    return pool, forward
+
+
+def _lagged_ic(alpha, forward, pool):
+    """上一日信号和股票池对应当日的未来收益，首日没有可比较的信号。"""
+    ic = np.full(len(alpha), np.nan)
+    if len(ic) > 1:
+        ic[1:] = panelops.rank_ic(
+            np.ascontiguousarray(alpha[:-1]), forward[1:], mask=pool[:-1]
+        )
+    return ic
 
 
 def run_variant(
@@ -149,7 +167,7 @@ def run_variant(
         if diagnostics is not None and part in diagnostics:
             coverage, ic = diagnostics[part]
         else:
-            pool, shifted_pool, forward = _ic_inputs(
+            pool, forward = _ic_inputs(
                 panel, cut, settings["universe"], window[0], settings["trade_at"]
             )
             count = pool.sum(axis=1)
@@ -157,9 +175,7 @@ def run_variant(
             coverage = np.divide(
                 covered, count, out=np.full(len(count), np.nan), where=count > 0
             )
-            shifted = np.full_like(alpha, np.nan)
-            shifted[1:] = alpha[:-1]
-            ic = panelops.rank_ic(shifted, forward, mask=shifted_pool)
+            ic = _lagged_ic(alpha, forward, pool)
             if diagnostics is not None:
                 diagnostics[part] = coverage, ic
         summary["ic"] = finite(np.nanmean(ic[keep]))

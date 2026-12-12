@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from panelbt import TradesTable
 
 from . import extras as ex
 from . import metrics as m
@@ -510,12 +511,12 @@ def build_tearsheet(
     can_buy = np.asarray(market.can_buy)
     can_sell = np.asarray(market.can_sell)
     exec_px = np.asarray(market.exec_price)
-    close = np.asarray(market.close, dtype=float)
     if suspended is not None:
         suspended = np.asarray(suspended, dtype=bool)
         if suspended.shape != (T, N):
             raise ReportError("停牌掩码形状与行情不一致")
-    mark = close.copy()
+    active_cols = np.flatnonzero((pos > 0).any(axis=0))
+    mark = np.asarray(market.close)[:, active_cols].astype(float, copy=False)
     for i in range(1, T):  # 停牌、无行情日沿用上一个收盘价估值（仅用于行业权重分摊）
         bad = ~np.isfinite(mark[i])
         if bad.any():
@@ -523,12 +524,11 @@ def build_tearsheet(
     long_value = _arr(result, "long_value")
     blocked_buy = np.asarray(result.n_blocked_buy, dtype=np.int64)
     blocked_sell = np.asarray(result.n_blocked_sell, dtype=np.int64)
-    trade_cols_by_day: dict[int, set[int]] = {}
-    buy_cols: dict[int, set[int]] = {}
-    sell_cols: dict[int, set[int]] = {}
-    for tr in result.trades or []:
-        trade_cols_by_day.setdefault(tr.day, set()).add(tr.col)
-        (buy_cols if tr.qty > 0 else sell_cols).setdefault(tr.day, set()).add(tr.col)
+    trades = TradesTable.from_trades(result.trades or ())
+    trade_days, trade_cols, buys = trades.day, trades.col, trades.qty > 0
+    if np.any(trade_days[1:] < trade_days[:-1]):
+        order = np.argsort(trade_days)
+        trade_days, trade_cols, buys = trade_days[order], trade_cols[order], buys[order]
 
     def reason(day, col, side):
         if (suspended is not None and suspended[day, col]) or not np.isfinite(
@@ -566,9 +566,9 @@ def build_tearsheet(
                         "reason": reason(d, c, "sell"),
                     }
                 )
-        later = set()
-        for dd in range(d + 1, nxt):
-            later |= trade_cols_by_day.get(dd, set())
+        lo, hi, end_trade = np.searchsorted(trade_days, (d, d + 1, nxt))
+        today, is_buy = trade_cols[lo:hi], buys[lo:hi]
+        later = set(trade_cols[hi:end_trade].tolist()) if unfilled else set()
         idx = {s: i for i, s in enumerate(symbols)} if unfilled else {}
         counts = {"limit_up": 0, "limit_down": 0, "suspended": 0}
         for u in unfilled:
@@ -577,8 +577,8 @@ def build_tearsheet(
             {
                 "date": ddates[d],
                 "targets": len(tgt),
-                "buys": len(buy_cols.get(d, ())),
-                "sells": len(sell_cols.get(d, ())),
+                "buys": len(np.unique(today[is_buy])),
+                "sells": len(np.unique(today[~is_buy])),
                 "new_names": len(new),
                 "dropped_names": len(dropped),
                 "turnover": rnd(turnover[d], 6),
@@ -603,7 +603,7 @@ def build_tearsheet(
         held = np.flatnonzero(pos[d] > 0)
         if len(held) == 0 or not equity[d] > 0:
             return held, np.zeros(len(held))
-        val = pos[d, held] * mark[d, held]
+        val = pos[d, held] * mark[d, np.searchsorted(active_cols, held)]
         val = np.where(np.isfinite(val), val, 0.0)
         total = val.sum()
         lv = long_value[d] if long_value is not None else total
@@ -963,9 +963,10 @@ def build_tearsheet(
             bm_all.append(bnav[last_] / bnav[prev_] - 1 if prev_ >= bstart else None)
     out["tails"] = ex.tails(r, br, ddates, month_list, month_r, bm_all)
     ids, labs = (None, [])
+    held_axis = slice(None) if len(active_cols) == N else active_cols
     if label is not None:
-        ids, labs = ex.industry_ids(industry, label)
+        ids, labs = ex.industry_ids(industry[:, held_axis], label)
     out["concentration"] = ex.concentration(
-        pos, mark, long_value, equity, ddates, ids, len(labs)
+        pos[:, held_axis], mark, long_value, equity, ddates, ids, len(labs)
     )
     return out
