@@ -78,7 +78,7 @@ class Data:
             raise ValueError(
                 f"Data 只读 A 股；{market} 请用 ashare.data.open(root, market={market!r})"
             )
-        self._store = Store(root, market, readonly=True).snapshot()
+        self._store = Store.open_reader(root, market)
         current = self._store.root / "panel/current.json"
         self._path = None
         self._meta = None
