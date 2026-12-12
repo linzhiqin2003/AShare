@@ -24,6 +24,8 @@ targets = po.targets(score, k=1)
 
 收益与分数由调用方对齐，评估和目标权重均不做日期移位。稀疏目标为 days、indptr、cols、weights 四个数组，支持空目标行；不依赖回测包。
 
+线程池按线程数复用。连续 16 次请求未复用的池会被回收。每个扩展的缓存合计最多保留 64 个工作线程；若单个请求需要更多线程，单独保留该池。已在执行的任务继续持有自己的引用。
+
 性能表见 `docs/PANELOPS_BENCHMARKS.md`，输出以外的增量内存、实际参与运算的线程数及环境元数据在 `bench/panelops/results/`。基准对比 NumPy、bottleneck、pandas、polars 宽表/长表、Rust 单线程/默认线程；当前机器有其他任务并行，应在空闲时用 `make panelops-bench` 重测。没有对应算子的库标为不可用；pandas rolling.apply 回调单独注明。仓库只保留一份紧凑冻结结果，运行输出写到被忽略的 `.cache/panelops/`。`make panelops-bench` 重跑代表配置并比较；完整矩阵用 `bench/panelops/run.py --full`。
 
 `panelops.build_id` 在构建时对 Rust 内核和 Python 源码求 SHA-256，不靠手工版本号识别实现变更。

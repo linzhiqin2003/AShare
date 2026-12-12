@@ -356,3 +356,24 @@ def test_row_boundaries():
     x = np.arange(257 * 3, dtype=float).reshape(257, 3)
     expected = np.tile([1.0, 2.0, 3.0], (257, 1))
     compare(panelops.cs_rank(x), expected)
+
+
+def test_thread_width_changes_preserve_target_bits():
+
+    previous = panelops.get_num_threads()
+    x = np.random.default_rng(12).normal(size=(33, 128))
+    x[:, ::17] = np.nan
+    try:
+        expected = None
+        for width in [1, 2, 3, 4] + [1] * 16 + [2, 3, 4]:
+            panelops.set_num_threads(width)
+            result = panelops.targets(x, k=10, backend="rust")
+            actual = tuple(
+                v.tobytes()
+                for v in (result.days, result.indptr, result.cols, result.weights)
+            )
+            if expected is None:
+                expected = actual
+            assert actual == expected
+    finally:
+        panelops.set_num_threads(previous)
