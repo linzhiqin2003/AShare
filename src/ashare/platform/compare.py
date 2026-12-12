@@ -70,7 +70,7 @@ def compare(store, ids, *, validation=False):
     if missing:
         raise HTTPException(404, "没有找到这个因子")
     parts = ("is", "validation") if validation else ("is",)
-    items, pnl = [], {}
+    items, pnl, sample = [], {}, {}
     for entry in ids:
         row = found[entry]
         summary = json.loads(row["summary"]) if row["summary"] else None
@@ -102,15 +102,16 @@ def compare(store, ids, *, validation=False):
         ) as file:
             series = {}
             for part in parts:
-                if f"{part}.dates" not in file:
+                if part != "is" and f"{part}.dates" not in file:
                     continue
-                for date, value in zip(
-                    file[f"{part}.dates"].tolist(),
-                    file[f"{part}.pnl.long_short"].tolist(),
-                    strict=True,
-                ):
+                dates, values = file[f"{part}.dates"], file[f"{part}.pnl.long_short"]
+                if part == "is":
+                    sample[entry] = dates, values
+                for date, value in zip(dates.tolist(), values.tolist(), strict=True):
                     series[str(date)] = value
             pnl[entry] = series
+    matrix = store.correlation_matrix(ids, series=sample)["matrix"]
+    del sample
     dates = sorted({date for series in pnl.values() for date in series})
     LOG.debug("对比 %d 个因子 validation=%s 日期 %d", len(ids), validation, len(dates))
     return {
@@ -122,7 +123,7 @@ def compare(store, ids, *, validation=False):
             )
             for entry, series in pnl.items()
         },
-        "correlation": store.correlation_matrix(ids)["matrix"],
+        "correlation": matrix,
     }
 
 
