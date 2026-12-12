@@ -1119,6 +1119,7 @@ REFERENCES = {"my_range": my_range}
 - **指针文件，不用软链接**：数据集搬走后，原位置只留 `data/<名字>/LOCATION.json`（`{"path": 外置盘绝对路径, "moved_at": …, "files": 文件数, "bytes": 字节数}`），`data/` 不入库，所以本机路径不会进仓库。
 - **统一入口** `ashare.paths.dataset_dir(name)`：显式传入的路径 > 环境变量 `ASHARE_DATA_DIR`（沿用现有约定：整根替换 `data/`）> 根下 `<name>/LOCATION.json` 指向的位置 > 根下 `<name>/`。指针指向的目录不存在（外置盘没挂）时抛 `DataLocationError`，写明数据集名和期望路径，**不退回内置盘的空目录**。`src/` 和 `bench/` 里所有数据路径（含命令行参数默认值、`CRYPTO_DATA_ROOT` 之类的旧变量）都改走这个入口；静态测试守住：`ashare.paths` 以外不再出现 `"data/<名字>"` 字面路径（测试夹具除外）。
 - **搬迁工具** `python -m ashare.paths status | move <名字> <目标目录>`：`status` 列出每个数据集的位置、大小、是否可读；`move` 复制 → 逐文件核对大小和 SHA-256 → 原子写指针 → 默认保留原目录，加 `--delete-source` 才删。热数据集（`cn`、`live`、`paper`）拒绝搬迁，除非 `--force`。
+- **云端共享同步（`python -m ashare.data.oss_sync`，2026-12-12）**：基于官方 `ossutil` v2 在本地与对象存储之间同步**白名单内的公开行情数据**（`panels` 默认含 `cn/panel`、`cn/fund_panel/{cb,fund}`、`cn/futures_panel`、`us_etf`；`full` 另含 `cn/raw` 与经 `sqlite3.backup()` 生成的无 WAL 一致性 `manifest.sqlite3` 快照），严禁触碰 `mining`、`paper`、`platform`、`research`、`live` 与 `account.json`。版本化面板始终先同步 `<version>/`、最后原子更新 `current.json`，并发拉取只见完整版本；桶名与凭据仅走 `--bucket` / `ASHARE_OSS_BUCKET` 与本地 `~/.ossutilconfig`，不入库。详见 `docs/OSS_SYNC.md`。
 
 ### 6.12 数据源规范（D2，2026-11-15 用户定）
 
