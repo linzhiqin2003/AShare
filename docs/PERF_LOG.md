@@ -269,6 +269,8 @@ P-053 仅在显式选择 `compact=True` 且存在引擎只读零广播时生成 
 
 ### P-055　研究平台
 
+后续 [P-058 按需读取研究平台序列](perf_log.d/P-058-series-reads.md)（`bc5b496`）覆盖图表、对比和任务收尾。6 场景各 9 对，耗时中位数下降 33.6%～53.0%，可追踪分配峰值下降 1.1%～69.4%，序列化输出一致。
+
 以两版各自的包路径运行相同的 `python -m bench.platform.worker_retention --columns 1200`，再用 240 列复测。设 `ASHARE_PLATFORM_OPS_THREADS=2`、`RAYON_NUM_THREADS=4`、`POLARS_MAX_THREADS=4`、`OPENBLAS_NUM_THREADS=1`、`OMP_NUM_THREADS=1`。400 日合成面板，两个股票池 × 开收盘价 × 两种分组数，共 8 组，计算并发 2。每个进程先测线程模式再测子进程模式。计时取 worker 的单任务 elapsed，包含求值和汇总；接收端只算数组指纹和记录弱引用，不含平台 SQLite、HTTP 和外部队列传输。空闲 RSS 在等待下一条消息、垃圾回收后取协调进程当前值。日志中的 peak_rss 是进程累计高水位，不能当作子进程峰值之和。
 
 | 证券数 / 模式 | 耗时 ms | 耗时减少 | 耗时更低的对数 | 空闲 RSS MiB |
