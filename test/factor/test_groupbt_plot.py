@@ -523,7 +523,11 @@ def test_rank_ic_chart():
     root = parse(plot.rank_ic_chart(series, dates, title="A & <B>"))
     lines = [e for e in polylines(root) if e.get("data-kind") == "rank_ic"]
     assert len(lines) == 2
-    assert {e.get("data-name") for e in lines} == set(series)
+    by_name = {e.get("data-name"): e for e in lines}
+    assert set(by_name) == set(series)
+    # 与 PnL 图配色一致：L/S 橙色、Top 10% 绿色
+    assert by_name["L/S 多空 RankIC"].get("stroke") == "#d94801"
+    assert by_name["Top 10% 多头 RankIC"].get("stroke") == "#2a9d5c"
     texts = [e.text for e in root.findall(f".//{NS}text")]
     assert "A & <B>" in texts
     tick_texts = [

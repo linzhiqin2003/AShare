@@ -161,9 +161,8 @@ class GroupBacktest:
     by: str = "year"
     subs: dict = field(default_factory=dict)
     holdings: dict | None = None
-    rank_ic: dict | None = (
-        None  # 名字 → 逐日 RankIC：long_short（全池）、top（top 1/10 组内）
-    )
+    # 名字 → 逐日 RankIC：long_short（全池）、top（top 1/10 组内）
+    rank_ic: dict | None = None
 
     def table(self, name="long_short", by=None):
         """绩效表：行是年份或季度加全历史，列是 return、sharpe、turnover、maxdrawdown、margin。"""
@@ -264,7 +263,7 @@ class GroupBacktest:
         if mean_ic:
             lines += ["", "rank_ic (mean)"]
             lines += [
-                f"  {k:<12}{('—' if v is None else f'{v:>10.4f}')}"
+                f"  {k:<12}{('—' if v is None else f'{v:.4f}'):>10}"
                 for k, v in mean_ic.items()
             ]
         for sub in self.subs.values():
@@ -523,15 +522,22 @@ def _prepare(
         options["decay"],
     )
 
+    def make_ic_forward():
+        ret = _forward_return(_adjusted(history, trade_at))
+        ret.flags.writeable = False
+        return ret
+
+    ic_forward = (
+        reuse(("rank-ic-forward", window_key, trade_at), make_ic_forward)
+        if rank_ic
+        else None
+    )
+
     def finish(runs):
         ic_series = {}
         if rank_ic:
-            ic_price = history[trade_at]
-            ic_adjustment = history["adj_factor"]
             for name, mask in zip(names, masks, strict=True):
-                ic_series[name] = _rank_ic_series(
-                    x, mask, ic_price, ic_adjustment, first
-                )
+                ic_series[name] = _rank_ic_series(x, mask, ic_forward, first)
         results = []
         for name, out in zip(names, runs, strict=True):
             if out["bad_rows"]:

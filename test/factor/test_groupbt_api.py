@@ -327,6 +327,20 @@ def test_rank_ic_and_long_only_chart():
     assert set(data["rank_ic_mean"]) == {"long_short", "top"}
     assert "rank_ic" in res.text()
 
+    # run_many(rank_ic=True) 与单次 run 逐位一致
+    many = groupbt.run_many(
+        [factor], panel, [dict(universe="ALL", n_groups=10, rank_ic=True, window=EARLY)]
+    )[0]
+    for key in ("long_short", "top"):
+        np.testing.assert_allclose(
+            many.rank_ic[key], res.rank_ic[key], rtol=0, atol=0, equal_nan=True
+        )
+
+    # 均值为 None 时 text() 中 "—" 与数值列同宽右对齐
+    res.rank_ic["top"] = np.full(len(res.dates), np.nan)
+    assert res.rank_ic_mean()["top"] is None
+    assert f"  {'top':<12}{'—':>10}" in res.text()
+
 
 def test_top1800_starts_in_2015():
     """涉及 TOP1800 的回测从 2015-01-01 起：之前即使有中证1000 的成分也不出结果。"""

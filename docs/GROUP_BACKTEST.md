@@ -149,16 +149,21 @@ IS、VALIDATION 和显式传入的其他窗口各自重新起算，不继承前�
 
 `run(..., rank_ic=True)` 额外算两条逐日 RankIC 序列，存到 `res.rank_ic`；默认不算是为了
 不给平台的大批量回测增加开销。口径与盈亏一致：信号行（因子第 t-1 行）对成交行 t 到
-下一行的收益，价格用复权价并沿用停牌前值，和 `_adjusted` / `_forward_return` 同一套规则。
+下一行的收益，复权价与前向收益直接沿用 `api._adjusted` / `api._forward_return`，
+秩相关直接调用 `panelops.rank_ic`（并列取平均秩；因子或收益截面为常数时为 NaN）。
 
 - `long_short`：全池 RankIC，池内所有有因子值的股票与未来收益的 Spearman 相关；
 - `top`：池内按因子从高到低排序（并列按面板列顺序）取前 1/10，组内再做 Spearman 相关。
-  10 分组时这就是第 1 组内部，用来看因子在多头端的判别力。
+  10 分组时对应多头端内部的判别力。
+
+RankIC 基于传入的原始因子 `x` 计算；如果开启了 `group_neutralize` 或 `vector_neut`，
+分组会按中性化后的信号排序，此时 `top` 组内 RankIC 选出的是原始因子前 1/10，不一定与
+中性化后的第 1 组完全重合。如需与中性化后的分组严格对应，请先做中性化再传入因子。
 
 有效股票数不够（全池 20 只、top 组 10 只）或没有未来收益的日期是 NaN；窗口第一行之前没有
 因子行、最后一行没有未来收益，也是 NaN。`res.rank_ic_mean()` 给出两条序列的全历史均值，
-`res.rank_ic_chart()` 画累计 RankIC（绿色 `L/S 多空 RankIC`、橙色 `Top 10% 多头 RankIC`），
-`res.to_dict()` 多一个 `rank_ic_mean` 键，`res.text()` 多一段 `rank_ic (mean)`。
+`res.rank_ic_chart()` 画累计 RankIC（橙色 `L/S 多空 RankIC`、绿色 `Top 10% 多头 RankIC`，
+与盈亏图配色一致），`res.to_dict()` 多一个 `rank_ic_mean` 键，`res.text()` 多一段 `rank_ic (mean)`。
 
 ## 已知局限
 

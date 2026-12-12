@@ -360,7 +360,7 @@ def _num_label(value):
     return text.rstrip("0").rstrip(".")
 
 
-_RANK_IC_COLORS = (_LONG_ONLY, _LONG_SHORT, "#6a51a3", _EXTRA, "#807dba")
+_RANK_IC_COLORS = (_LONG_SHORT, _LONG_ONLY, "#6a51a3", _EXTRA, "#807dba")
 
 
 def rank_ic_chart(series, dates, *, title="", width=960, height=520):
