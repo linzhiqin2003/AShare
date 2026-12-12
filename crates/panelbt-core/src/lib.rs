@@ -91,8 +91,12 @@ pub struct Settings<'a> {
     pub rules: Option<rules::Rules<'a>>,
 }
 impl Settings<'_> {
-    fn record_positions(&self) -> bool {
+    fn record_dense_positions(&self) -> bool {
         self.flags.get(9).copied().unwrap_or(self.flags[1])
+    }
+
+    fn record_sparse_positions(&self) -> bool {
+        self.flags.get(10) == Some(&true)
     }
 
     #[inline]
@@ -122,11 +126,52 @@ pub type Trade = (usize, usize, f64, f64, f64, f64, f64, f64, f64);
 pub type DelistEvent = (usize, usize, f64, f64, f64);
 pub type LiquidationEvent = (usize, usize, f64);
 pub type ExpiryEvent = (usize, usize, f64, f64, f64);
+/// Nonzero closing quantities in compressed sparse row order.
+#[derive(Clone, Default)]
+pub struct SparsePositions {
+    pub indptr: Vec<i64>,
+    pub cols: Vec<i64>,
+    pub shares: Vec<f64>,
+}
+
+impl SparsePositions {
+    fn new(t: usize) -> Self {
+        let mut indptr = Vec::with_capacity(t + 1);
+        indptr.push(0);
+        Self {
+            indptr,
+            ..Self::default()
+        }
+    }
+
+    fn push_row(&mut self, st: &State<'_>, futures: &[usize]) {
+        let start = self.cols.len();
+        self.cols.extend(
+            st.held
+                .iter()
+                .chain(futures)
+                .copied()
+                .filter(|&i| st.shares[i] != 0.0)
+                .map(|i| i as i64),
+        );
+        let row = &mut self.cols[start..];
+        // Both books are sorted at close, but their columns can interleave.
+        if !st.held.is_empty() && !futures.is_empty() {
+            row.sort_unstable();
+        }
+        self.shares
+            .extend(row.iter().map(|&i| st.shares[i as usize]));
+        self.indptr.push(self.cols.len() as i64);
+    }
+}
+
 #[derive(Clone)]
 pub struct Output {
     pub wallet: Option<wallets::Ledger>,
     pub daily: Vec<f64>,
     pub written_daily: u64,
+    summary: Option<Box<SummaryClose>>,
+    pub sparse_positions: Option<SparsePositions>,
     pub positions: Option<Vec<f64>>,
     pub trades: Option<Vec<Trade>>,
     pub events: Vec<DelistEvent>,
@@ -143,9 +188,11 @@ pub struct Output {
 }
 
 impl Output {
-    fn record_holdings(&mut self, base: usize, shares: &[f64]) {
+    fn record_holdings(&mut self, base: usize, st: &State<'_>, futures: &[usize]) {
         if let Some(positions) = self.positions.as_mut() {
-            positions[base..base + shares.len()].copy_from_slice(shares);
+            positions[base..base + st.shares.len()].copy_from_slice(st.shares);
+        } else if let Some(sparse) = &mut self.sparse_positions {
+            sparse.push_row(st, futures);
         }
     }
 
@@ -154,7 +201,11 @@ impl Output {
     #[inline(always)]
     pub(crate) fn set_daily(&mut self, k: usize, t: usize, day: usize, v: f64) {
         if v.to_bits() != 0 {
-            self.daily[k * t + day] = v;
+            if let Some(summary) = &mut self.summary {
+                summary.row[k] = v;
+            } else {
+                self.daily[k * t + day] = v;
+            }
             self.written_daily |= 1u64 << k;
         }
     }
@@ -164,8 +215,26 @@ impl Output {
     #[inline(always)]
     pub(crate) fn add_daily(&mut self, k: usize, t: usize, day: usize, v: f64) {
         if v != 0.0 {
-            self.daily[k * t + day] += v;
+            if let Some(summary) = &mut self.summary {
+                summary.row[k] += v;
+            } else {
+                self.daily[k * t + day] += v;
+            }
             self.written_daily |= 1u64 << k;
+        }
+    }
+    fn close_day(&mut self, t: usize, day: usize, value: f64, cash: f64, unit: f64) {
+        let normalized = |raw: f64| if value > 0.0 { raw * 0.5 / value } else { 0.0 };
+        if let Some(summary) = &mut self.summary {
+            if summary.row[2] != 0.0 {
+                summary.row[2] = normalized(summary.row[2]);
+            }
+            summary.observe(cash, unit);
+        } else if self.written_daily & (1 << 2) != 0 {
+            let raw = &mut self.daily[2 * t + day];
+            if *raw != 0.0 {
+                *raw = normalized(*raw);
+            }
         }
     }
 }
@@ -670,20 +739,33 @@ struct SummaryClose {
     peak: f64,
     max_drawdown: f64,
     return_sum: f64,
+    returns: Vec<f64>,
+    // Reduce completed rows so multiple fills on a day keep their original grouping.
+    row: [f64; DAILY],
+    totals: [f64; 9],
 }
 
 impl SummaryClose {
-    fn new(initial_cash: f64) -> Self {
+    fn new(initial_cash: f64, returns: Vec<f64>) -> Self {
         Self {
             cash: initial_cash,
             peak: 1.0,
             max_drawdown: 0.0,
             return_sum: std::iter::empty::<f64>().sum(),
+            returns,
+            row: [0.0; DAILY],
+            totals: [0.0; 9],
         }
     }
 
     #[inline]
-    fn observe(&mut self, cash: f64, unit: f64, ret: f64) {
+    fn observe(&mut self, cash: f64, unit: f64) {
+        let ret = self.row[15];
+        self.returns.push(ret);
+        for (total, plane) in self.totals.iter_mut().zip([2, 3, 4, 5, 6, 9, 30, 31, 32]) {
+            *total += self.row[plane];
+        }
+        self.row.fill(0.0);
         self.cash = cash;
         self.return_sum += ret;
         if unit > self.peak {
@@ -708,9 +790,8 @@ fn nav(equity: f64, initial_cash: f64, unit: f64) -> f64 {
 
 pub fn run(m: &Market<'_>, targets: &Targets<'_>, s: &Settings<'_>) -> Output {
     let track = s.rules.is_some() || !targets.limits.is_empty();
-    let fut = m.futures.is_some();
-    let mut sc = RunScratch::new(m, s, track, fut, s.flags[6] && !fut);
-    if s.record_positions() {
+    let mut sc = RunScratch::new(m, s, track, false);
+    if s.record_dense_positions() {
         sc.core.out.positions = Some(vec![0.0; m.t * m.n]);
     }
     run_into_scratch(m, targets, s, &mut sc, None);
@@ -1116,7 +1197,6 @@ pub struct Row<'a> {
 #[derive(Clone)]
 pub struct Core {
     pub out: Output,
-    summary: Option<SummaryClose>,
     pending: Vec<(usize, f64)>,
     commands: Vec<(usize, f64)>,
     orders: Vec<(usize, f64, Quote)>,
@@ -1137,31 +1217,37 @@ pub struct Core {
 impl Core {
     /// `track` allocates the rule state (stepping interface, rules).
     pub fn new(m: &Market<'_>, s: &Settings<'_>, track: bool) -> Core {
-        Self::new_inner(m, s, track, true, s.record_positions())
+        let mut core = Self::new_inner(m, s, track, true, s.record_dense_positions(), false);
+        core.out.sparse_positions = s
+            .record_sparse_positions()
+            .then(|| SparsePositions::new(m.t));
+        core
     }
-    /// Lightweight constructor for `run_impl` (skips unused stepper buffers).
-    fn new_run(m: &Market<'_>, s: &Settings<'_>, track: bool, classic_spot: bool) -> Core {
-        Self::new_inner(m, s, track, !classic_spot, false)
-    }
+
     fn new_inner(
         m: &Market<'_>,
         s: &Settings<'_>,
         track: bool,
         alloc_extra: bool,
         record_positions: bool,
+        summary_only: bool,
     ) -> Core {
         Core {
-            summary: None,
             out: Output {
+                summary: summary_only
+                    .then(|| Box::new(SummaryClose::new(s.scalars[5], Vec::with_capacity(m.t)))),
+                sparse_positions: None,
                 wallet: m
                     .futures
                     .as_ref()
                     .and_then(|f| f.crypto.as_ref())
-                    .filter(|c| c.liquidation())
+                    .filter(|c| !summary_only && c.liquidation())
                     .map(|_| wallets::Ledger::new(s.scalars[5], m.t, m.n)),
                 daily: vec![
                     0.0;
-                    if m.futures.as_ref().is_some_and(|f| f.crypto.is_some()) {
+                    if summary_only {
+                        0
+                    } else if m.futures.as_ref().is_some_and(|f| f.crypto.is_some()) {
                         DAILY * m.t
                     } else {
                         30 * m.t
@@ -1255,8 +1341,7 @@ impl Core {
                     a.own_cash(s.flags[4]).max(0.0)
                 }
             };
-            // 两个零之间取大时 Rust 不规定结果的零号（x86 会给 -0.0，ARM 给 +0.0）：归一成 +0.0，
-            // 输出在各平台逐位相同（2026-11-14 第一次在 Linux CI 上跑，8 个逐位测试因此失败）。
+            // Normalize signed zero: max(+0.0, -0.0) can differ across architectures.
             let f = requested.max(-available);
             *flow = if f == 0.0 { 0.0 } else { f };
             st.cash += *flow;
@@ -2197,9 +2282,7 @@ impl Core {
             }
         }
         out.set_daily(15, m.t, day, ret);
-        if let Some(summary) = &mut self.summary {
-            summary.observe(st.cash, *unit, ret);
-        } else {
+        if out.summary.is_none() {
             for (k, v) in [
                 (0, nav(equity, s.scalars[5], *unit)),
                 (1, st.cash),
@@ -2227,25 +2310,22 @@ impl Core {
                 out.set_daily(27, m.t, day, closing_fm);
             }
         }
-        if (out.written_daily & (1u64 << 2)) != 0 {
-            let raw_turn = out.daily[2 * m.t + day];
-            if raw_turn != 0.0 {
-                out.daily[2 * m.t + day] = if value > 0.0 {
-                    raw_turn * 0.5 / value
-                } else {
-                    0.0
-                };
-            }
-        }
+        out.close_day(m.t, day, value, st.cash, *unit);
         *previous = equity;
-        out.record_holdings(base, st.shares);
+        out.record_holdings(base, st, &book.held);
     }
     fn reset(&mut self, m: &Market<'_>, s: &Settings<'_>, track: bool) {
-        let mut mask = self.out.written_daily;
-        while mask != 0 {
-            let k = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            self.out.daily[k * m.t..(k + 1) * m.t].fill(0.0);
+        if let Some(summary) = &mut self.out.summary {
+            let mut returns = std::mem::take(&mut summary.returns);
+            returns.clear();
+            **summary = SummaryClose::new(s.scalars[5], returns);
+        } else {
+            let mut mask = self.out.written_daily;
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.out.daily[k * m.t..(k + 1) * m.t].fill(0.0);
+            }
         }
         self.out.written_daily = 0;
         self.out.contribution.fill(0.0);
@@ -2354,8 +2434,9 @@ struct RunScratch {
 }
 
 impl RunScratch {
-    fn new(m: &Market<'_>, s: &Settings<'_>, track: bool, fut: bool, classic_spot: bool) -> Self {
-        let core = Core::new_run(m, s, track, classic_spot);
+    fn new(m: &Market<'_>, s: &Settings<'_>, track: bool, summary_only: bool) -> Self {
+        let fut = m.futures.is_some();
+        let core = Core::new_inner(m, s, track, !s.flags[6] || fut, false, summary_only);
         Self {
             shares: vec![0.0; m.n],
             last: vec![0.0; m.n],
@@ -2457,6 +2538,9 @@ fn run_into_scratch(
     sc: &mut RunScratch,
     pos_dst: Option<&mut [f64]>,
 ) {
+    sc.core.out.sparse_positions = s
+        .record_sparse_positions()
+        .then(|| SparsePositions::new(m.t));
     let crypto = m.futures.as_ref().is_some_and(|f| f.crypto.is_some());
     let track = s.rules.is_some() || !targets.limits.is_empty();
     match (s.flags[6], m.futures.is_some(), track, crypto) {
@@ -2537,15 +2621,16 @@ pub struct BatchOutput {
     pub has_rules: bool,
     pub n_f64: usize,
     pub count_len: usize,
-    pub daily_f64: Vec<f64>,
-    pub daily_i64: Vec<i64>,
-    pub margin_call: Vec<bool>,
+    pub daily_f64: Vec<Option<Vec<f64>>>,
+    pub daily_i64: Vec<Option<Vec<i64>>>,
+    pub margin_call: Option<Vec<bool>>,
     pub contribution: Vec<f64>,
     pub counts: Vec<i64>,
     pub rule_counts: Option<Vec<i64>>,
     pub wallet_balance: Option<Vec<f64>>,
     pub unrealized: Option<Vec<f64>>,
     pub positions: Option<Vec<f64>>,
+    pub sparse_positions: Option<Vec<SparsePositions>>,
     pub trades: Option<Vec<Vec<Trade>>>,
     pub events: Vec<Vec<DelistEvent>>,
     pub liquidations: Vec<Vec<LiquidationEvent>>,
@@ -2658,8 +2743,6 @@ pub fn run_batch_summary(
     if k > 0 {
         let has_rules = s.rules.is_some();
         let any_track = has_rules || targets.iter().any(|p| !p.limits.is_empty());
-        let fut = m.futures.is_some();
-        let classic_spot = s.flags[6] && !fut;
         // Disable per-fill trade and position recording in summary mode.
         let mut flags_no_record = s.flags.to_vec();
         flags_no_record[1] = false;
@@ -2677,21 +2760,13 @@ pub fn run_batch_summary(
         let summarize_one =
             |sc: &mut RunScratch, idx: usize| -> Result<([f64; 16], Vec<i64>), String> {
                 sc.reset(m, &s_summary, any_track);
-                sc.core.summary = Some(SummaryClose::new(s.scalars[5]));
                 run_into_scratch(m, &targets[idx], &s_summary, sc, None);
                 let o = &mut sc.core.out;
                 if let Some(err) = o.error.take() {
                     return Err(err);
                 }
                 let w = o.written_daily;
-                let plane_sum = |plane: usize| -> f64 {
-                    if (w & (1u64 << plane)) == 0 {
-                        0.0
-                    } else {
-                        o.daily[plane * t..(plane + 1) * t].iter().sum()
-                    }
-                };
-                let close = sc.core.summary.as_ref().unwrap();
+                let close = o.summary.as_ref().unwrap();
                 let has_returns = (w & (1u64 << 15)) != 0;
                 let mean = if has_returns {
                     close.return_sum / t as f64
@@ -2699,15 +2774,13 @@ pub fn run_batch_summary(
                     0.0
                 };
                 let std = if has_returns && t > 1 {
-                    let var: f64 = o.daily[15 * t..16 * t]
-                        .iter()
-                        .map(|&r| (r - mean) * (r - mean))
-                        .sum();
+                    let var: f64 = close.returns.iter().map(|&r| (r - mean) * (r - mean)).sum();
                     (var / (t - 1) as f64).sqrt()
                 } else {
                     0.0
                 };
-                let vals = [
+                let mut vals = [0.0; 16];
+                vals[..7].copy_from_slice(&[
                     nav(sc.core.previous, s.scalars[5], sc.core.unit),
                     sc.core.unit,
                     sc.core.previous,
@@ -2715,30 +2788,22 @@ pub fn run_batch_summary(
                     close.max_drawdown,
                     mean,
                     std,
-                    plane_sum(2),
-                    plane_sum(3),
-                    plane_sum(4),
-                    plane_sum(5),
-                    plane_sum(6),
-                    plane_sum(9),
-                    if crypto { plane_sum(30) } else { 0.0 },
-                    if crypto { plane_sum(31) } else { 0.0 },
-                    if crypto { plane_sum(32) } else { 0.0 },
-                ];
+                ]);
+                vals[7..].copy_from_slice(&close.totals);
                 let cnt: Vec<i64> = o.counts[..count_len].iter().map(|&c| c as i64).collect();
                 Ok((vals, cnt))
             };
 
         type StrategySummary = ([f64; 16], Vec<i64>);
         let results: Vec<Result<StrategySummary, String>> = if threads == 1 || k == 1 {
-            let mut sc = RunScratch::new(m, &s_summary, any_track, fut, classic_spot);
+            let mut sc = RunScratch::new(m, &s_summary, any_track, true);
             (0..k).map(|idx| summarize_one(&mut sc, idx)).collect()
         } else {
             with_pool(threads, k, || {
                 (0..k)
                     .into_par_iter()
                     .map_init(
-                        || RunScratch::new(m, &s_summary, any_track, fut, classic_spot),
+                        || RunScratch::new(m, &s_summary, any_track, true),
                         |sc, idx| summarize_one(sc, idx),
                     )
                     .collect()
@@ -2824,15 +2889,19 @@ pub fn run_batch_packed(
     let n_f64 = f64_idx.len();
     let count_len = if crypto { COUNTS } else { 39 };
 
-    let mut daily_f64 = vec![0.0f64; n_f64 * k * t];
-    let mut daily_i64 = vec![0i64; I64_DAILY.len() * k * t];
+    let mut daily_f64: Vec<_> = (0..n_f64).map(|_| vec![0.0; k * t]).collect();
+    let mut daily_i64 = I64_DAILY.map(|_| vec![0i64; k * t]);
     let mut margin_call = vec![false; k * t];
     let mut contribution = vec![0.0f64; k * n];
     let mut counts = vec![0i64; k * count_len];
     let mut rule_counts = has_rules.then(|| vec![0i64; k * rules::RULE_COUNTS]);
     let mut wallet_balance = has_wallet.then(|| vec![0.0f64; k * t]);
     let mut unrealized = has_wallet.then(|| vec![0.0f64; k * t]);
-    let mut positions = s.record_positions().then(|| vec![0.0f64; k * t * n]);
+    let mut positions = s.record_dense_positions().then(|| vec![0.0f64; k * t * n]);
+    let mut sparse_positions = s
+        .record_sparse_positions()
+        .then(|| vec![SparsePositions::default(); k]);
+    let mut any_written = 0u64;
     let mut trades = record.then(|| vec![Vec::new(); k]);
     let mut events: Vec<Vec<DelistEvent>> = vec![Vec::new(); k];
     let mut liquidations: Vec<Vec<LiquidationEvent>> = vec![Vec::new(); k];
@@ -2843,11 +2912,11 @@ pub fn run_batch_packed(
 
     if k > 0 {
         let any_track = has_rules || targets.iter().any(|p| !p.limits.is_empty());
-        let fut = m.futures.is_some();
-        let classic_spot = s.flags[6] && !fut;
 
         struct Slot<'a> {
             target: &'a Targets<'a>,
+            written: u64,
+            sparse_slot: Option<&'a mut SparsePositions>,
             f64_rows: Vec<&'a mut [f64]>,
             i64_rows: Vec<&'a mut [i64]>,
             margin_row: &'a mut [bool],
@@ -2868,7 +2937,7 @@ pub fn run_batch_packed(
 
         let mut f64_per_k: Vec<Vec<&mut [f64]>> =
             (0..k).map(|_| Vec::with_capacity(n_f64)).collect();
-        for plane in daily_f64.chunks_exact_mut(k * t) {
+        for plane in &mut daily_f64 {
             for (dst, row) in f64_per_k.iter_mut().zip(plane.chunks_exact_mut(t)) {
                 dst.push(row);
             }
@@ -2876,7 +2945,7 @@ pub fn run_batch_packed(
         let mut i64_per_k: Vec<Vec<&mut [i64]>> = (0..k)
             .map(|_| Vec::with_capacity(I64_DAILY.len()))
             .collect();
-        for plane in daily_i64.chunks_exact_mut(k * t) {
+        for plane in &mut daily_i64 {
             for (dst, row) in i64_per_k.iter_mut().zip(plane.chunks_exact_mut(t)) {
                 dst.push(row);
             }
@@ -2890,6 +2959,7 @@ pub fn run_batch_packed(
         let mut wb_iter = wallet_balance.as_mut().map(|v| v.chunks_exact_mut(t));
         let mut unr_iter = unrealized.as_mut().map(|v| v.chunks_exact_mut(t));
         let mut pos_iter = positions.as_mut().map(|v| v.chunks_exact_mut(t * n));
+        let mut sparse_iter = sparse_positions.as_mut().map(|v| v.iter_mut());
         let mut trades_iter = trades.as_mut().map(|v| v.iter_mut());
         let mut events_iter = events.iter_mut();
         let mut liq_iter = liquidations.iter_mut();
@@ -2903,6 +2973,8 @@ pub fn run_batch_packed(
             .zip(i64_per_k)
             .map(|((idx, f64_rows), i64_rows)| Slot {
                 target: &targets[idx],
+                written: 0,
+                sparse_slot: sparse_iter.as_mut().and_then(|it| it.next()),
                 f64_rows,
                 i64_rows,
                 margin_row: margin_iter.next().unwrap(),
@@ -2931,6 +3003,10 @@ pub fn run_batch_packed(
                 return;
             }
             let written = o.written_daily;
+            slot.written = written;
+            if let Some(dst) = slot.sparse_slot.as_deref_mut() {
+                *dst = o.sparse_positions.take().unwrap();
+            }
             for (dst, &src_idx) in slot.f64_rows.iter_mut().zip(f64_idx) {
                 if (written & (1u64 << src_idx)) != 0 {
                     dst.copy_from_slice(&o.daily[src_idx * t..(src_idx + 1) * t]);
@@ -2981,20 +3057,21 @@ pub fn run_batch_packed(
         };
 
         if threads == 1 || k <= 1 {
-            let mut sc = RunScratch::new(m, s, any_track, fut, classic_spot);
+            let mut sc = RunScratch::new(m, s, any_track, false);
             for slot in &mut slots {
                 exec_slot(&mut sc, slot);
             }
         } else {
             with_pool(threads, k, || {
-                slots.par_iter_mut().for_each_init(
-                    || RunScratch::new(m, s, any_track, fut, classic_spot),
-                    exec_slot,
-                );
+                slots
+                    .par_iter_mut()
+                    .for_each_init(|| RunScratch::new(m, s, any_track, false), exec_slot);
             })?;
         }
+        any_written = slots.iter().fold(0, |mask, slot| mask | slot.written);
     }
 
+    let written = |idx: usize| any_written & (1 << idx) != 0;
     let error = errors.into_iter().find_map(|e| e);
     Ok(BatchOutput {
         crypto,
@@ -3002,9 +3079,18 @@ pub fn run_batch_packed(
         has_rules,
         n_f64,
         count_len,
-        daily_f64,
-        daily_i64,
-        margin_call,
+        daily_f64: daily_f64
+            .into_iter()
+            .zip(f64_idx)
+            .map(|(v, &idx)| written(idx).then_some(v))
+            .collect(),
+        daily_i64: daily_i64
+            .into_iter()
+            .zip(I64_DAILY)
+            .map(|(v, idx)| written(idx).then_some(v))
+            .collect(),
+        margin_call: written(BOOL_DAILY).then_some(margin_call),
+        sparse_positions,
         contribution,
         counts,
         rule_counts,
@@ -3061,8 +3147,9 @@ impl Stepper {
     pub fn new_empty() -> Stepper {
         Stepper {
             core: Core {
-                summary: None,
                 out: Output {
+                    summary: None,
+                    sparse_positions: None,
                     wallet: None,
                     daily: Vec::new(),
                     written_daily: 0,
@@ -3348,6 +3435,11 @@ impl Stepper {
         if let Some(wallet) = &o.wallet {
             wallet.put(&mut w);
         }
+        if let Some(p) = &o.sparse_positions {
+            p.indptr.put(&mut w);
+            p.cols.put(&mut w);
+            p.shares.put(&mut w);
+        }
         let crc = codec::crc32(&w);
         w.extend_from_slice(&crc.to_le_bytes());
         w
@@ -3496,6 +3588,31 @@ impl Stepper {
         } else {
             None
         };
+        let sparse_positions = if self.core.out.sparse_positions.is_some() {
+            let p = SparsePositions {
+                indptr: Codec::take(&mut r)?,
+                cols: Codec::take(&mut r)?,
+                shares: Codec::take(&mut r)?,
+            };
+            if day.checked_add(1) != Some(p.indptr.len())
+                || p.indptr.first() != Some(&0)
+                || p.indptr.last() != Some(&(p.cols.len() as i64))
+                || p.indptr.windows(2).any(|w| w[0] > w[1])
+                || p.shares.len() != p.cols.len()
+                || p.cols.iter().any(|&i| i < 0 || i as usize >= n0)
+                || p.shares.contains(&0.0)
+                || p.indptr.windows(2).any(|w| {
+                    p.cols[w[0] as usize..w[1] as usize]
+                        .windows(2)
+                        .any(|c| c[0] >= c[1])
+                })
+            {
+                return Err("snapshot: invalid sparse positions".into());
+            }
+            Some(p)
+        } else {
+            None
+        };
         if !r.is_empty() {
             return Err("snapshot: trailing bytes".into());
         }
@@ -3523,6 +3640,8 @@ impl Stepper {
             return Err("snapshot: inconsistent sizes".into());
         }
         self.core.out = Output {
+            sparse_positions,
+            summary: None,
             wallet,
             daily,
             written_daily: u64::MAX,
@@ -3588,5 +3707,63 @@ fn step_day<const CLASSIC: bool, const FUT: bool, const C: bool>(
     c.trade::<CLASSIC, FUT, true, C>(day, row, kind, m, s, st, book, trk);
     if day + 1 < m.t {
         c.open::<CLASSIC, FUT, true>(day + 1, m, s, st, book, trk);
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn summary_reuses_one_time_series_per_worker() {
+        let t = 128;
+        let m = Market {
+            t,
+            n: 1,
+            price: &[1.0; 128],
+            close: &[1.0; 128],
+            buy: &[1; 128],
+            sell: &[1; 128],
+            can_short: &[0; 128],
+            volume: &[],
+            first_delist: &[128],
+            first_close: &[0],
+            action_indptr: &[0; 129],
+            action_cols: &[],
+            action_split: &[],
+            action_div: &[],
+            futures: None,
+        };
+        let s = Settings {
+            vectors: [&[0.0]; 16],
+            scalars: &[1.0; 10],
+            flags: &[false, false, false, false, false, false, true],
+            slippage: &[0.0],
+            impact: &[],
+            borrow: &[0.0],
+            rules: None,
+        };
+        let mut sc = RunScratch::new(&m, &s, false, true);
+        let buffer = sc.core.out.summary.as_ref().unwrap().returns.as_ptr();
+        for _ in 0..2 {
+            sc.reset(&m, &s, false);
+            let out = &mut sc.core.out;
+            for day in 0..t {
+                out.set_daily(15, t, day, -0.0);
+                out.add_daily(3, t, day, 4.0);
+                out.close_day(t, day, 1.0, 1.0, 1.0);
+            }
+            assert_eq!(out.daily.capacity(), 0);
+            let summary = out.summary.as_ref().unwrap();
+            assert_eq!(summary.returns.capacity(), t);
+            assert_eq!(summary.returns.as_ptr(), buffer);
+            assert!(
+                summary
+                    .returns
+                    .iter()
+                    .all(|r| r.to_bits() == (-0.0f64).to_bits())
+            );
+            assert_eq!(summary.totals[1], 4.0 * t as f64);
+        }
     }
 }

@@ -24,6 +24,7 @@ from .models import (
     Market,
     Result,
     Rules,
+    SparsePositions,
     SummaryBatchResult,
     Targets,
     TradesTable,
@@ -317,7 +318,9 @@ def _prepare(
     ]
     if not isinstance(config.reinvest_dividends, bool):
         raise ValueError("reinvest_dividends: expected bool")
-    if config.records_positions != config.record_trades:
+    if config.record_positions == "sparse":
+        flags.extend((market.crypto_spot, config.reinvest_dividends, False, True))
+    elif config.records_positions != config.record_trades:
         flags.extend(
             (market.crypto_spot, config.reinvest_dividends, config.records_positions)
         )
@@ -433,7 +436,11 @@ def _result(
         **values,
         wallet_balance=raw.get("wallet_balance"),
         unrealized=raw.get("unrealized"),
-        positions=raw["positions"],
+        positions=SparsePositions(
+            (raw["daily"].shape[1], len(raw["contribution"])), *raw["positions"]
+        )
+        if isinstance(raw["positions"], tuple)
+        else raw["positions"],
         trades=TradesTable(*raw["trades"]) if raw["trades"] is not None else None,
         delist_events=[DelistEvent(*x) for x in raw["events"]],
         diagnostics=_diagnostics(raw),
@@ -490,7 +497,11 @@ def run_batch(
     config: Config | None = None,
     threads: int = 0,
 ) -> Result:
-    """Share one market across K strategies; threads=0 uses available CPUs."""
+    """Share one market across K strategies. Zero threads uses the available CPUs.
+
+    Index the returned Result by strategy. Unwritten daily metrics are read-only
+    broadcast arrays. Sparse recording returns one SparsePositions per strategy.
+    """
     if not isinstance(threads, int) or isinstance(threads, bool) or threads < 0:
         raise ValueError("threads: expected nonnegative integer")
     config = config or Config()
@@ -507,7 +518,7 @@ def run_batch(
         bool(market.futures and market.futures.has_crypto),
         bool(market.futures and market.futures.liquidation),
         config.initial_cash,
-        record_positions=config.records_positions,
+        record_positions=config.record_positions,
     )
 
 
@@ -518,7 +529,7 @@ def run_batch_summary(
     config: Config | None = None,
     threads: int = 0,
 ) -> SummaryBatchResult:
-    """Run K strategies in constant memory and return per-strategy scalar summaries.
+    """Return per-strategy scalars, keeping one return series per worker.
 
     Executes the exact same kernel as `run_batch` without allocating (K, T) daily
     arrays, ideal for large parameter sweeps on long intraday panels (e.g. 5m crypto).
@@ -558,6 +569,12 @@ def run_batch_summary(
     )
 
 
+# Immutable scalar buffers are shared by every omitted plane, including across batches.
+_ZERO_F64 = np.frombuffer(bytes(8), dtype=np.float64).reshape(())
+_ZERO_I64 = np.frombuffer(bytes(8), dtype=np.int64).reshape(())
+_ZERO_BOOL = np.frombuffer(bytes(1), dtype=np.bool_).reshape(())
+
+
 def _batch_result(
     raw,
     t,
@@ -574,13 +591,23 @@ def _batch_result(
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
     if isinstance(raw, dict) and raw.get("packed"):
         f64_keys = _F64_METRICS_CRYPTO if crypto else _F64_METRICS_BASE
-        daily_f64 = raw["daily_f64"]
-        daily_i64 = raw["daily_i64"]
-        daily = {key: daily_f64[i] for i, key in enumerate(f64_keys)}
-        for i, key in enumerate(_I64_METRICS):
-            daily[key] = daily_i64[i]
-        daily["margin_call"] = raw["margin_call"]
         counts = raw["counts"]
+        shape = (counts.shape[0], t)
+
+        def plane(value, zero):
+            return np.broadcast_to(zero, shape) if value is None else value
+
+        daily = {
+            k: plane(v, _ZERO_F64)
+            for k, v in zip(f64_keys, raw["daily_f64"], strict=True)
+        }
+        daily.update(
+            {
+                k: plane(v, _ZERO_I64)
+                for k, v in zip(_I64_METRICS, raw["daily_i64"], strict=True)
+            }
+        )
+        daily["margin_call"] = plane(raw["margin_call"], _ZERO_BOOL)
         rule_counts = raw["rule_counts"]
         return Result(
             **daily,
@@ -590,7 +617,9 @@ def _batch_result(
             unrealized=raw.get("unrealized")
             if "unrealized" in raw
             else (np.empty((0, t)) if wallet else None),
-            positions=raw["positions"],
+            positions=[SparsePositions((t, n), *row) for row in raw["positions"]]
+            if isinstance(raw["positions"], list)
+            else raw["positions"],
             trades=[TradesTable(*row) for row in raw["trades"]]
             if raw["trades"] is not None
             else None,
@@ -690,7 +719,9 @@ def _batch_result(
     }
     return Result(
         **daily,
-        positions=(
+        positions=[x.positions for x in results]
+        if record_positions == "sparse"
+        else (
             np.stack([x.positions for x in results]) if results else np.empty((0, t, n))
         )
         if record_positions
