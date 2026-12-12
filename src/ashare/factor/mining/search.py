@@ -899,6 +899,10 @@ def _obj_digest(obj):
                                 f.name == "record_positions"
                                 and x.record_positions is None
                             )
+                            or (
+                                f.name == "portfolio_rules"
+                                and x.portfolio_rules is None
+                            )
                         )
                     )
                 },

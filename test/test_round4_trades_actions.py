@@ -472,7 +472,7 @@ def test_lazy_trade_columns_and_slices():
         for i, reason in enumerate(bt.TradeReason)
     ]
     t = bt.TradesTable.from_trades(trades)
-    assert len(t) == 6 and t and "6" in repr(t)
+    assert len(t) == len(trades) and t and str(len(trades)) in repr(t)
     assert t == trades and tuple(trades) == t and list(t) == t.to_list() == trades
     assert t[-1] == trades[-1] and t[np.int64(1)] == trades[1]
     assert isinstance(t[-1].reason, bt.TradeReason)
