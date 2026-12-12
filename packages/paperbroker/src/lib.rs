@@ -45,28 +45,14 @@ impl BrokerCore {
             return Err(PyValueError::new_err("quotes must have 18 columns"));
         }
         let rows = quotes.as_slice()?;
-        // No accounting is performed without open orders; avoid cloning a whole
-        // market universe on the common observation-only path.
-        let before = self
-            .engine
-            .state
-            .orders
-            .iter()
-            .any(|o| o.status == "open")
-            .then(|| self.engine.clone());
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.engine.feed_at(rows, received_at)
-        })) {
-            Ok(result) => result.map_err(PyValueError::new_err),
-            Err(_) => {
-                if let Some(before) = before {
-                    self.engine = before;
+        self.engine
+            .feed_atomic(rows, received_at)
+            .map_err(|error| match error {
+                paperbroker_core::FeedError::Invalid(message) => PyValueError::new_err(message),
+                paperbroker_core::FeedError::Overflow => {
+                    PyOverflowError::new_err("accounting overflow; input not applied")
                 }
-                Err(PyOverflowError::new_err(
-                    "accounting overflow; input not applied",
-                ))
-            }
-        }
+            })
     }
     #[staticmethod]
     fn validate_quotes(quotes: PyReadonlyArray2<'_, i64>, symbols: usize) -> PyResult<()> {

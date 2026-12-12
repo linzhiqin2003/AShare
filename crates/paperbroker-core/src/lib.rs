@@ -10,6 +10,9 @@ const MAX_PRICE: i64 = 1_000_000_000;
 const MAX_QTY: i64 = 1_000_000_000;
 const MAX_CASH: i64 = 1_000_000_000_000_000_000;
 
+mod feed_undo;
+pub use feed_undo::FeedError;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -848,10 +851,20 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     }
     /// Receipt time orders inputs; exchange timestamps only describe quote freshness.
     pub fn feed_at(&mut self, rows: &[i64], received_at: Option<i64>) -> Result<(), String> {
+        self.validate_feed(rows, received_at)?;
+        self.apply_quotes(rows, received_at);
+        Ok(())
+    }
+
+    fn validate_feed(&self, rows: &[i64], received_at: Option<i64>) -> Result<(), String> {
         Self::validate_quotes(rows, self.state.config.symbols)?;
         if received_at.is_some_and(|t| t < self.state.time) {
             return Err("receipt time precedes engine time".into());
         }
+        Ok(())
+    }
+
+    fn apply_quotes(&mut self, rows: &[i64], received_at: Option<i64>) {
         for row in rows.chunks_exact(WIDTH) {
             let q: [i64; WIDTH] = row.try_into().expect("validated width");
             let s = q[0] as usize;
@@ -889,7 +902,6 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         if let Some(t) = received_at {
             self.state.time = t;
         }
-        Ok(())
     }
     fn match_quote(&mut self, s: usize, q: &[i64; WIDTH], volume: i64, auction: bool) {
         if q[15] != 0 || self.active[s].is_empty() {
