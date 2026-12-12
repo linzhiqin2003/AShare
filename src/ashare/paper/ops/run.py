@@ -105,7 +105,18 @@ class Plan:
         self.manifest = directory / "manifest.json"
         path = directory / "ops" / "targets" / f"{today}.json"
         self.target_path = path if path.is_file() else None
-        self.started = self.manifest.is_file()
+        s = self.strategy
+        self.local = s.broker in (None, "paper", "paperbroker")
+        self.plugins = (
+            not self.local
+            or s.feed not in (None, "tushare_rt")
+            or bool(s.hooks or s.risk or s.broker_options or s.feed_options)
+        )
+        self.started = (
+            self.manifest.is_file()
+            if self.local
+            else (directory / "latest.json").is_file()
+        )
         self.settled = (directory / "days" / f"{today}.json").is_file()
 
     def targets(self) -> dict | None:
@@ -152,7 +163,8 @@ def _run(ctx, names, until, dry_run, poll_seconds, client_factory, lock, calenda
         elif not plan.started and plan.target_path is None:
             skipped[name] = "等待首个目标"
         elif (
-            not plan.started
+            plan.local
+            and not plan.started
             and plan.strategy.allow_empty
             and not plan.targets()["weights"]
         ):
@@ -252,7 +264,14 @@ def _open(plan: Plan, stack: ExitStack, dry_run: bool):
         config = configuration(symbols, settings=plan.strategy.settings)
     store = None if dry_run else ParquetStore(plan.directory / "quotes")
     broker = stack.enter_context(
-        Broker(symbols, cash, config, journal=journal, quote_store=store)
+        Broker(
+            symbols,
+            cash,
+            config,
+            journal=journal,
+            quote_store=store,
+            **plan.strategy.broker_options,
+        )
     )
     return broker, store, targets
 
@@ -263,7 +282,93 @@ def _ignored(plan: Plan, directory: str, names: list[str]) -> list[str]:
     return [n for n in names if n in _NOT_JOURNAL]
 
 
+def _open_plugins(plan, stack, client, schedule, clock, today, poll_seconds, dry_run):
+    from ashare.broker import (
+        RiskConfig,
+        RiskGuard,
+        create_broker,
+        create_feed,
+        create_hook,
+    )
+    from ashare.broker.risk import query
+
+    from ..profiles import configuration
+    from ..runner import PluginRunner
+
+    s = plan.strategy
+    store = None
+    if plan.local:
+        engine, store, targets = _open(plan, stack, dry_run)
+        adapter = create_broker(s.broker or "paper", broker=engine)
+    else:
+        targets = plan.targets()
+        adapter = create_broker(s.broker, **s.broker_options)
+    stack.callback(adapter.close)
+    adapter.connect()
+    positions = query(adapter.positions)
+    held = [p.symbol for p in positions if p.quantity]
+    wanted = (targets or {}).get("weights", {})
+    if plan.local:
+        symbols, config = engine.symbols, engine.config
+    else:
+        latest = read_json(plan.directory / "latest.json", {})
+        previous = [p["symbol"] for p in latest.get("account", {}).get("positions", [])]
+        symbols = list(dict.fromkeys([*previous, *wanted, *held]))
+        config = configuration(symbols, settings=s.settings)
+    subscribed = [name for name in symbols if name in wanted or name in held] or symbols
+    options = dict(s.feed_options)
+    if s.feed in (None, "tushare_rt"):
+        options.setdefault("interval", poll_seconds)
+        options.update(client=client, symbols=symbols)
+    elif s.feed == "replay":
+        options.setdefault("day", today)
+    source = create_feed(s.feed or "tushare_rt", **options)
+    stack.callback(source.close)
+    source.connect()
+    source.subscribe(subscribed)
+    audit_dir = plan.directory / "ops" / "audit"
+    hooks = [
+        create_hook(name, path=audit_dir / f"{today}-hooks.jsonl")
+        if name == "audit_log" and not dry_run
+        else create_hook(name)
+        for name in s.hooks
+    ]
+    risk = dict(s.risk)
+    if dry_run and not plan.local:
+        risk["dry_run"] = True
+    guard = RiskGuard(
+        adapter,
+        RiskConfig(**risk),
+        hooks,
+        clock=clock,
+        audit_path=None if dry_run else audit_dir / f"{today}.jsonl",
+        context=dict(account=plan.name, day=today),
+    )
+    runner = PluginRunner(
+        guard,
+        source,
+        schedule,
+        clock,
+        day=today,
+        symbols=symbols,
+        subscribed=subscribed,
+        targets=targets,
+        config=config,
+        initial_cash=s.initial_cash,
+        directory=None if dry_run else plan.directory,
+        store=store,
+    )
+    return runner
+
+
 def _holdings(broker, report) -> dict[str, int]:
+    from ..runner import PluginRunner
+
+    if isinstance(broker, PluginRunner):
+        return {
+            p["symbol"]: int(p["total"])
+            for p in broker.daily_report()["account"]["positions"]
+        }
     positions = report(broker, [])["account"]["positions"]
     return {p["symbol"]: int(p["total"]) for p in positions}
 
@@ -279,37 +384,52 @@ def _drive(
     schedule = Schedule(calendar.rows())
     outcomes, failed, runners, opening = {}, [], {}, {}
     with ExitStack() as stack:
-        client = stack.enter_context(client_factory(lock, clock))
+        client = None
+        if any(p.strategy.feed in (None, "tushare_rt") for p in plans):
+            client = stack.enter_context(client_factory(lock, clock))
         for plan in plans:
             try:
-                broker, store, targets = _open(plan, stack, dry_run)
-                wanted = (targets or {}).get("weights", {})
-                watchlist = [
-                    s
-                    for s, pos in zip(
-                        broker.symbols, broker.account()["positions"], strict=True
-                    )
-                    if pos["total"] > 0 or s in wanted
-                ]
-                source = LiveSource(
-                    client,
-                    list(broker.symbols),
-                    watchlist=watchlist or list(broker.symbols),
-                    interval=poll_seconds,
-                )
-                runners[plan.name] = (
-                    plan,
-                    broker,
-                    LiveRunner(
-                        broker,
-                        source,
+                if plan.plugins:
+                    broker = _open_plugins(
+                        plan,
+                        stack,
+                        client,
                         schedule,
                         clock,
-                        store,
-                        targets,
-                        None if dry_run else plan.directory / "reports",
-                    ),
-                )
+                        today,
+                        poll_seconds,
+                        dry_run,
+                    )
+                    runners[plan.name] = (plan, broker, broker)
+                else:
+                    broker, store, targets = _open(plan, stack, dry_run)
+                    wanted = (targets or {}).get("weights", {})
+                    watchlist = [
+                        s
+                        for s, pos in zip(
+                            broker.symbols, broker.account()["positions"], strict=True
+                        )
+                        if pos["total"] > 0 or s in wanted
+                    ]
+                    source = LiveSource(
+                        client,
+                        list(broker.symbols),
+                        watchlist=watchlist or list(broker.symbols),
+                        interval=poll_seconds,
+                    )
+                    runners[plan.name] = (
+                        plan,
+                        broker,
+                        LiveRunner(
+                            broker,
+                            source,
+                            schedule,
+                            clock,
+                            store,
+                            targets,
+                            None if dry_run else plan.directory / "reports",
+                        ),
+                    )
                 if dry_run:
                     opening[plan.name] = _holdings(broker, report)
                 if not dry_run:
@@ -323,8 +443,12 @@ def _drive(
                         ),
                     )
             except Exception as error:  # noqa: BLE001
-                logging.getLogger("ashare.paper.ops").exception(
-                    "run_open_failed account=%s", plan.name
+                runners.pop(plan.name, None)
+                event(
+                    "run_open_failed",
+                    logging.ERROR,
+                    account=plan.name,
+                    error=type(error).__name__,
                 )
                 outcomes[plan.name] = f"打开失败：{type(error).__name__}"
                 failed.append(plan.name)
@@ -344,11 +468,16 @@ def _drive(
                         "runner_source_failure",
                         logging.ERROR,
                         account=name,
-                        reason=str(exc),
+                        reason=type(exc).__name__
+                        if runners[name][0].plugins
+                        else str(exc),
                     )
                 except Exception as error:  # noqa: BLE001
-                    logging.getLogger("ashare.paper.ops").exception(
-                        "runner_failed account=%s", name
+                    event(
+                        "runner_failed",
+                        logging.ERROR,
+                        account=name,
+                        error=type(error).__name__,
                     )
                     outcomes[name] = f"运行出错：{type(error).__name__}"
                     failed.append(name)
@@ -409,9 +538,14 @@ def _finish(ctx, entry, today, dry_run, report, error=None) -> str:
     settled = runner.settled_day == today
     residual = {}
     try:
-        if broker.journal:
-            broker.checkpoint()
-        result = report(broker, runner.events)
+        if plan.plugins:
+            if runner.paper and runner.paper.journal:
+                runner.paper.checkpoint()
+            result = runner.daily_report()
+        else:
+            if broker.journal:
+                broker.checkpoint()
+            result = report(broker, runner.events)
         if not dry_run:
             from paperbroker.journal import canonical, durable_write
 
@@ -424,10 +558,15 @@ def _finish(ctx, entry, today, dry_run, report, error=None) -> str:
                 residual = _residuals(
                     broker, result["account"], runner.targets["weights"]
                 )
-    except Exception:  # noqa: BLE001
-        logging.getLogger("ashare.paper.ops").exception(
-            "run_finish_failed account=%s", plan.name
+    except Exception as exc:
+        event(
+            "run_finish_failed",
+            logging.ERROR,
+            account=plan.name,
+            error=type(exc).__name__,
         )
+        if error is None:
+            raise
     if not dry_run:
         marker = _marker(plan, today)
         write_json(

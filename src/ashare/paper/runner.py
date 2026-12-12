@@ -78,6 +78,7 @@ class LiveRunner:
         output: Path | None = None,
         settlement_deadline: time = time(15, 3),
         status_interval: float = 30,
+        order_handler=None,
     ):
         self.broker, self.source, self.schedule, self.clock, self.store = (
             broker,
@@ -87,6 +88,7 @@ class LiveRunner:
             store,
         )
         self.targets, self.output = targets, output
+        self.order_handler = order_handler
         if settlement_deadline < schedule.table.close:
             raise ValueError("结算截止时间不能早于收盘")
         self.settlement_deadline = settlement_deadline
@@ -461,6 +463,10 @@ class LiveRunner:
         if self.clock.monotonic() - self.last_target < interval:
             return
         self.last_target = self.clock.monotonic()
+        if self.order_handler is not None:
+            self.order_handler(json.loads(self.broker.dump())["quotes"])
+            self._drain()
+            return
         results = self.broker.target_weights(
             timestamp(now),
             self.targets["weights"],
@@ -586,3 +592,425 @@ class LiveRunner:
 
 def t_after_close(now: datetime, schedule: Schedule) -> bool:
     return now.time().replace(tzinfo=None) >= schedule.table.close
+
+
+def _external_report(adapter, day, symbols, initial_cash, marks, settled):
+    """从当日查询快照重建 v2。现金与权益独立取自柜台，不能用回测差额倒推收益。"""
+    from paperbroker import SCALE, money
+
+    from ashare.broker.risk import query
+
+    positions = {p.symbol: p for p in query(adapter.positions)}
+    orders = query(adapter.orders)
+    trades = query(adapter.trades)
+    balance = query(adapter.cash)
+    ids = {s: i for i, s in enumerate(symbols)}
+    for name in [*positions, *(o.symbol for o in orders), *(f.symbol for f in trades)]:
+        ids.setdefault(name, len(ids))
+    rows = []
+    for name in ids:
+        p = positions.get(name)
+        qty = p.quantity if p else 0
+        mark = (
+            money(p.mark or p.market_value / qty)
+            if qty and (p.mark or p.market_value)
+            else marks.get(name, 0)
+        )
+        value = money(p.market_value) if p and p.market_value else qty * mark
+        rows.append(
+            dict(
+                symbol=name,
+                total=qty,
+                sellable=p.sellable if p else 0,
+                frozen=p.frozen if p else 0,
+                mark=mark,
+                market_value=value,
+                cost=money(p.cost_price * qty) if p else 0,
+                cost_price=money(p.cost_price) if p else 0,
+            )
+        )
+    fees = dict(commission=0, tax=0, other=0)
+    fills = []
+    for f in trades:
+        parts = dict(
+            commission=money(f.commission), tax=money(f.tax), other=money(f.other_fee)
+        )
+        for key, amount in parts.items():
+            fees[key] += amount
+        fills.append(
+            dict(
+                type="fill",
+                day=int(day),
+                seq=len(fills) + 1,
+                time=f.timestamp,
+                symbol=ids[f.symbol],
+                id=f.client_order_id,
+                side=f.side.value,
+                qty=f.quantity,
+                price=money(f.price),
+                fees=parts,
+            )
+        )
+    account = dict(
+        day=int(day),
+        phase="closed" if settled else "continuous",
+        positions=rows,
+        cash=money(balance.available),
+        frozen=money(balance.frozen),
+        equity=money(balance.equity),
+        market_value=sum(p["market_value"] for p in rows)
+        if balance.market_value is None
+        else money(balance.market_value),
+        flows=money(initial_cash if balance.flows is None else balance.flows),
+        day_fees=fees,
+        fees=fees,
+    )
+    events = list(fills)
+    if balance.dividend:
+        events.append(
+            dict(type="corporate", day=int(day), dividend=money(balance.dividend))
+        )
+    if balance.interest:
+        for deduction in (money(balance.interest), 0):
+            events.append(
+                dict(
+                    type="account",
+                    day=int(day),
+                    cash=account["cash"] - deduction,
+                    frozen=account["frozen"],
+                )
+            )
+    if settled:
+        events.append(dict(type="settled", day=int(day), account=account))
+    return dict(
+        version=2,
+        money_scale=SCALE,
+        account=account,
+        fills=fills,
+        events=events,
+        orders=[
+            dict(
+                id=o.client_order_id,
+                symbol=ids[o.symbol],
+                side=o.side.value,
+                kind=o.order_type.value,
+                qty=o.quantity,
+                price=money(o.limit_price or 0),
+                remaining=o.remaining,
+                time=o.timestamp,
+                status=o.status.value,
+            )
+            for o in orders
+        ],
+    )
+
+
+class PluginRunner:
+    """沿用每日调度与账户目标。只有本地模拟盘需要驱动撮合内核。"""
+
+    def __init__(
+        self,
+        guard,
+        source,
+        schedule,
+        clock,
+        *,
+        day,
+        symbols,
+        subscribed,
+        targets,
+        config,
+        initial_cash,
+        directory=None,
+        store=None,
+    ):
+        from paperbroker.api import native_config
+
+        from ashare.broker import PaperBrokerAdapter
+        from ashare.broker.builtin import SourceFeed
+
+        self.guard, self.adapter = guard, guard.adapter
+        self.source, self.schedule, self.clock = source, schedule, clock
+        self.day, self.symbols, self.targets = day, symbols, targets
+        self.subscribed = subscribed
+        self.config, self.initial_cash = config, initial_cash
+        self.directory, self.store = directory, store
+        self.settled_day = ""
+        self.last_target = float("-inf")
+        self.last_target_shares = {}
+        self.marks = {}
+        self.result = None
+        self._next_poll = float("-inf")
+        self._pending = None
+        self._fees = (
+            BrokerCore(json.dumps(native_config(config, symbols, initial_cash)))
+            if symbols
+            else None
+        )
+        self.paper = (
+            self.adapter.broker
+            if isinstance(self.adapter, PaperBrokerAdapter)
+            else None
+        )
+        self.live = None
+        if isinstance(source, SourceFeed) and source.name == "tushare_rt":
+            if self.paper:
+                self.live = LiveRunner(
+                    self.paper,
+                    source.source,
+                    schedule,
+                    clock,
+                    store,
+                    targets,
+                    order_handler=self._rebalance,
+                )
+            else:
+                self._metadata_ready = False
+
+    def _rebalance(self, quotes):
+        """卖出先行，未结束委托等待确认。买入按可用现金同比缩减，费用由 tradecore 计算。"""
+        from dataclasses import replace
+        from hashlib import blake2s
+
+        from paperbroker import SCALE, money
+
+        from ashare.broker import (
+            BrokerQueryError,
+            OrderRequest,
+            OrderSide,
+            OrderStatus,
+            RiskRejectedError,
+        )
+        from ashare.broker.risk import query
+
+        weights = self.targets["weights"]
+        ticks = int(self.targets.get("protection_ticks", 2))
+        if ticks < 0:
+            raise ValueError("保护价跳数不能为负")
+        balance = query(self.adapter.cash)
+        positions = {p.symbol: p for p in query(self.adapter.positions)}
+        orders = query(self.adapter.orders)
+        if any(o.status == OrderStatus.UNKNOWN for o in orders):
+            raise BrokerQueryError("存在状态未知的委托，停止申报")
+        equity, cash = money(balance.equity), money(balance.available)
+        buys, sells = [], []
+        for i, (symbol, row) in enumerate(zip(self.symbols, quotes, strict=True)):
+            if row is None or row[15] or row[2] <= 0:
+                continue
+            previous = [o for o in orders if o.symbol == symbol]
+            if any(o.status.is_active() for o in previous):
+                continue
+            profile = self.config.instruments[symbol]
+            step, minimum = (
+                profile.lots.step,
+                max(profile.lots.minimum, profile.lots.step),
+            )
+            last = int(row[2])
+            shares = Decimal(str(weights.get(symbol, 0))) * equity / last
+            self.last_target_shares[symbol] = shares
+            pos = positions.get(symbol)
+            delta = int(shares) // step * step - (pos.quantity if pos else 0)
+            if delta > 0:
+                qty = delta // step * step
+                if qty < minimum:
+                    continue
+                side = OrderSide.BUY
+            else:
+                if not pos or not delta:
+                    continue
+                qty = min(pos.sellable, -delta)
+                if qty != pos.sellable:
+                    qty = qty // step * step
+                    if qty < minimum:
+                        continue
+                if not qty:
+                    continue
+                side = OrderSide.SELL
+            tick = profile.tick
+            touch = int(row[9 if delta > 0 else 11])
+            price = touch if touch > 0 else last
+            price = (
+                ((price + tick - 1) // tick + ticks) * tick
+                if delta > 0
+                else (price // tick - ticks) * tick
+            )
+            price = max(int(row[14]), min(price, int(row[13]) or price))
+            if price <= 0:
+                continue
+            # 按账户、交易日、证券与查询到的委托轮次固定编号，回报未到时禁止换号重发。
+            key = (self.guard.context.get("account"), self.day, symbol, len(previous))
+            cid = "as" + blake2s(repr(key).encode(), digest_size=11).hexdigest()
+            request = OrderRequest(
+                symbol,
+                side,
+                qty,
+                limit_price=price / SCALE,
+                reference_price=last / SCALE,
+                client_order_id=cid,
+            )
+            (buys if delta > 0 else sells).append((i, request, price, step, minimum))
+
+        def required(index, qty, price):
+            value = price * qty
+            return value + self._fees.buy_fees(index, value)
+
+        remaining = cash
+        need = sum(required(i, o.quantity, p) for i, o, p, _, _ in buys)
+        for i, order, price, step, minimum in sells + buys:
+            if order.side == OrderSide.BUY:
+                qty = order.quantity
+                if need > cash:
+                    qty = qty * cash // need // step * step
+                # 最低佣金不会随股数同比缩减，缩量后再次校验。
+                while qty >= minimum and required(i, qty, price) > remaining:
+                    qty -= step
+                if qty < minimum:
+                    continue
+                order = replace(order, quantity=qty)
+            try:
+                cid = self.guard.submit(order)
+                if cid and order.side == OrderSide.BUY:
+                    remaining -= required(i, order.quantity, price)
+            except RiskRejectedError as exc:
+                log("order_rejected", level=30, symbol=order.symbol, rule=exc.rule)
+                if exc.rule in ("paused", "max_orders_per_second", "max_daily_orders"):
+                    break
+
+    def _consume(self, batch, now, phase):
+        import numpy as np
+
+        names = batch.symbols or self.subscribed
+        ids = {s: i for i, s in enumerate(self.symbols)}
+        rows = [None] * len(ids)
+        for raw in batch.quotes:
+            index = int(raw[0])
+            if not 0 <= index < len(names):
+                raise ValueError("行情的证券序号超出订阅范围")
+            name = names[index]
+            if name not in ids:
+                continue
+            at = datetime.fromtimestamp(int(raw[1]) / 1000, TZ)
+            if at.strftime("%Y%m%d") != self.day or at > now:
+                continue
+            row = raw.copy()
+            row[0] = ids[name]
+            rows[ids[name]] = row
+            self.marks[name] = int(row[2])
+        if self.paper:
+            if self.store:
+                self.store.received_at = batch.received_at
+                self.store.sent_at = batch.sent_at or batch.received_at
+                self.store.source = batch.source
+            self.paper.feed(
+                np.asarray([r for r in rows if r is not None], dtype=np.int64).reshape(
+                    -1, 18
+                ),
+                received_at=timestamp(now),
+            )
+        if not self.targets or phase not in ("continuous", "open_auction"):
+            return
+        local = now.time()
+        interval = max(1, float(self.targets.get("rebalance_seconds", 30)))
+        if (
+            time.fromisoformat(self.targets["at"])
+            <= local
+            < time.fromisoformat(self.targets.get("until", "14:56:50"))
+            and (phase != "open_auction" or local < time(9, 25))
+            and self.clock.monotonic() - self.last_target >= interval
+        ):
+            self._rebalance(rows)
+            self.last_target = self.clock.monotonic()
+
+    def _advance(self, now):
+        phase = self.schedule.phase(now)
+        if self.paper:
+            state = self.paper.account()
+            if state["day"] != int(self.day) or state["phase"] != phase:
+                if not self.paper.session(timestamp(now), int(self.day), phase)[
+                    "accepted"
+                ]:
+                    raise ValueError("模拟盘时段切换失败")
+        if phase == "closed":
+            if (
+                self.paper
+                and not self.paper.settle(timestamp(now), int(self.day))["accepted"]
+            ):
+                raise ValueError("模拟盘结算失败")
+            return True
+        if phase not in ("continuous", "open_auction", "close_auction"):
+            return False
+        if getattr(self, "_metadata_ready", True) is False:
+            src = self.source.source
+            limits = src.client.call("stk_limit", {"trade_date": self.day})
+            src.limits = {
+                r["ts_code"]: (r["up_limit"], r["down_limit"]) for r in limits
+            }
+            src.suspended, src.suspension_intervals = suspension_rules(
+                src.client.call("suspend_d", {"trade_date": self.day})
+            )
+            src.day = self.day
+            self._metadata_ready = True
+        batch = self._pending or self.source.poll()
+        now = self.clock.now().astimezone(TZ)
+        if batch is not None:
+            if batch.received_at > timestamp(now):
+                self._pending = batch
+            elif now.strftime("%Y%m%d") == self.day:
+                self._pending = None
+                self._consume(batch, now, self.schedule.phase(now))
+        return False
+
+    def step(self):
+        try:
+            self._step()
+        except Exception as error:
+            self.guard.notify_error("step", error)
+            raise
+
+    def _step(self):
+        from ashare.broker import BrokerConnectionError, ConnectionStatus
+
+        now = self.clock.now().astimezone(TZ)
+        if (
+            self.settled_day
+            or now.strftime("%Y%m%d") != self.day
+            or now.time() < self.schedule.table.preopen
+            or self.clock.monotonic() < self._next_poll
+        ):
+            return
+        self._next_poll = self.clock.monotonic() + self.source.interval
+        if (
+            self.adapter.status() != ConnectionStatus.CONNECTED
+            or self.source.status() != ConnectionStatus.CONNECTED
+        ):
+            raise BrokerConnectionError("券商或行情已断开")
+        if self.live:
+            self.live.step()
+            settled = self.live.settled_day == self.day
+        else:
+            settled = self._advance(now)
+        self.guard.poll_events()
+        if settled:
+            self.settled_day = self.day
+            self.result = self.daily_report()
+            if self.directory:
+                for folder in ("days", "reports"):
+                    durable_write(
+                        self.directory / folder / f"{self.day}.json",
+                        canonical(self.result),
+                    )
+            self.guard.notify_settled(self.day, self.result)
+
+    def daily_report(self):
+        if self.result:
+            return self.result
+        if self.paper:
+            return self.adapter.daily_report()
+        return _external_report(
+            self.adapter,
+            self.day,
+            self.symbols,
+            self.initial_cash,
+            self.marks,
+            bool(self.settled_day),
+        )

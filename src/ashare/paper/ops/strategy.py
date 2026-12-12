@@ -38,6 +38,24 @@ import numpy as np
 
 from ashare.platform.backtest import settings as contract
 
+PLUGIN_FIELDS = ("broker", "broker_options", "feed", "feed_options", "hooks", "risk")
+
+
+def _options(options):
+    if isinstance(options, list):
+        for value in options:
+            _options(value)
+    elif isinstance(options, dict):
+        for key, value in options.items():
+            if not isinstance(key, str) or re.search(
+                r"token|password|passwd|secret|api[_-]?key|private[_-]?key|authorization",
+                key,
+                re.I,
+            ):
+                raise ValueError("插件选项须用字符串键，凭据只能从环境变量读取")
+            _options(value)
+
+
 NAME = re.compile(r"\w[\w.-]{0,63}")
 VERSION = 1
 UNTIL = "14:56:50"
@@ -62,7 +80,37 @@ class Strategy:
     fields: list[str] = field(default_factory=list)
     allow_empty: bool = False
 
+    broker: str | None = None
+    broker_options: dict = field(default_factory=dict)
+    feed: str | None = None
+    feed_options: dict = field(default_factory=dict)
+    hooks: list[str] = field(default_factory=list)
+    risk: dict = field(default_factory=dict)
+
     def __post_init__(self):
+        from ashare.broker.plugins import valid_name
+        from ashare.broker.risk import RiskConfig
+
+        if any(v is not None and not valid_name(v) for v in (self.broker, self.feed)):
+            raise ValueError("券商和行情插件名须为标识符")
+        if (
+            not isinstance(self.hooks, list)
+            or not all(map(valid_name, self.hooks))
+            or len(set(self.hooks)) != len(self.hooks)
+        ):
+            raise ValueError("hooks 须为无重复的插件名列表")
+        for options in (self.broker_options, self.feed_options, self.risk):
+            if not isinstance(options, dict):
+                raise ValueError("插件选项与风控配置须为对象")
+            _options(options)
+            try:
+                json.dumps(options, allow_nan=False)
+            except (ValueError, TypeError):
+                raise ValueError("插件配置须可序列化为 JSON") from None
+        try:
+            RiskConfig(**self.risk)
+        except TypeError:
+            raise ValueError("风控配置项无效") from None
         if self.callable is None:
             if (
                 self.origin.get("kind") == "callable"
@@ -92,6 +140,7 @@ class Strategy:
             enabled=self.enabled,
             created_at=self.created_at,
             origin=self.origin,
+            **{key: getattr(self, key) for key in PLUGIN_FIELDS if getattr(self, key)},
             **(
                 dict(
                     callable=self.callable,
@@ -109,6 +158,7 @@ class Strategy:
         if not isinstance(raw, dict) or raw.get("version") != VERSION:
             raise ValueError("策略定义版本不受支持")
         known = {
+            *PLUGIN_FIELDS,
             "version",
             "name",
             "source",
@@ -141,6 +191,7 @@ class Strategy:
             enabled=raw["enabled"],
             created_at=str(raw["created_at"]),
             origin=dict(raw["origin"]),
+            **{key: raw[key] for key in PLUGIN_FIELDS if key in raw},
         )
 
     def expression(self):
