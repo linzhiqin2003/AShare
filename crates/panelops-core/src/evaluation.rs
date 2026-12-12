@@ -440,3 +440,125 @@ pub fn rank_ic_ordered(scores: &[f64], returns: &ReturnOrder) -> Vec<f64> {
         })
         .collect()
 }
+
+/// A conservative, vectorizable check for NumPy-compatible warning handling.
+/// Within these bounds products are in [2^-480, 2^480] and positive quotients
+/// in [2^-960, 2^960]. Quiet NaNs propagate. Zero times infinity and signaling
+/// NaNs must take the caller's original exception path, even on masked rows.
+pub fn bounded_scales(values: &[f64], scales: &[f64]) -> bool {
+    const LO: u64 = (1023 - 240) << 52;
+    const HI: u64 = (1023 + 240) << 52;
+    const INF: u64 = f64::INFINITY.to_bits();
+    const QUIET: u64 = 0x7ff8_0000_0000_0000;
+    let safe = |bits: u64, other: u64| {
+        (bits.wrapping_sub(LO) <= HI - LO)
+            | (bits >= QUIET)
+            | (bits == INF)
+            | ((bits == 0) & (other != INF))
+    };
+    let mut bad = 0;
+    for (value, scale) in values.iter().zip(scales) {
+        let a = value.abs().to_bits();
+        let b = scale.abs().to_bits();
+        bad |= u64::from(!(safe(a, b) & safe(b, a)));
+    }
+    bad == 0
+}
+
+/// Below this many pairs, one worker scans less data than scheduling a pool costs.
+pub const PARALLEL_CHANGES: usize = 16_384;
+
+/// Relative changes between aligned rows of two scaled panels. Extra rows in the
+/// second panel extend each search by the same amount. The mask spans the full
+/// timeline, with the first panel aligned to its start and the second to its end.
+pub fn forward_changes(
+    start: (&[f64], &[f64]),
+    finish: (&[f64], &[f64]),
+    mask: &[u8],
+    eligible: &[u8],
+    n: usize,
+) -> (Vec<f64>, Vec<i32>) {
+    if start.0.is_empty() {
+        return (vec![f64::NAN; mask.len()], vec![-1; mask.len()]);
+    }
+    let rows = start.0.len() / n;
+    let extra = finish.0.len() / n - rows;
+    let offset = (mask.len() - finish.0.len()) / n;
+    let mut changes = vec![0.0; mask.len()];
+    let mut ends = vec![0; mask.len()];
+    let fill_from = if extra == 0 { start.0.len() } else { 0 };
+    changes[fill_from..].fill(f64::NAN);
+    ends[fill_from..].fill(-1);
+    let scan = |first: usize, out: &mut [f64], days: &mut [i32]| {
+        let last = first + out.len() / n;
+        if extra == 0 {
+            // Write each lane exactly once. A missing exit mask is equivalent
+            // to applying the signal mask twice. Avoid branches on sparse rows.
+            let exits = if eligible.is_empty() { mask } else { eligible };
+            for (row, (out, days)) in out.chunks_mut(n).zip(days.chunks_mut(n)).enumerate() {
+                let i = (first + row) * n;
+                let day = (first + row + offset) as i32;
+                let (x, a) = (&start.0[i..i + n], &start.1[i..i + n]);
+                let (y, b) = (&finish.0[i..i + n], &finish.1[i..i + n]);
+                let (left, right) = (&mask[i..i + n], &exits[i..i + n]);
+                for col in 0..n {
+                    let base = x[col] * a[col];
+                    let price = y[col] * b[col];
+                    let valid = (left[col] != 0)
+                        & (right[col] != 0)
+                        & (base > 0.0)
+                        & base.is_finite()
+                        & (price > 0.0)
+                        & price.is_finite();
+                    let value = if valid { price } else { f64::NAN };
+                    let change = value / (if valid { base } else { 1.0 }) - 1.0;
+                    out[col] = change;
+                    days[col] = if change.is_finite() { day } else { -1 };
+                }
+            }
+            return;
+        }
+        let mut next = vec![(f64::NAN, last + extra); n];
+        for row in (first..last + extra).rev() {
+            for (col, &end_value) in finish.0[row * n..(row + 1) * n].iter().enumerate() {
+                let i = row * n + col;
+                let value = end_value * finish.1[i];
+                let valid =
+                    (eligible.is_empty() || eligible[i] != 0) && value > 0.0 && value.is_finite();
+                if valid {
+                    next[col] = (value, row);
+                }
+                let (price, day) = next[col];
+                if row >= last || day > row + extra {
+                    continue;
+                }
+                if mask[i] == 0 {
+                    continue;
+                }
+                let base = start.0[i] * start.1[i];
+                if base > 0.0 && base.is_finite() {
+                    let change = price / base - 1.0;
+                    let j = i - first * n;
+                    out[j] = change;
+                    if change.is_finite() {
+                        days[j] = (offset + day) as i32;
+                    }
+                }
+            }
+        }
+    };
+    let out = &mut changes[..start.0.len()];
+    let days = &mut ends[..start.0.len()];
+    if start.0.len() < PARALLEL_CHANGES {
+        scan(0, out, days);
+    } else {
+        // Each worker reads a trailing overlap. Keep it no larger than a block
+        // even for long searches, so total scanning is linear in input size.
+        let block = rows.div_ceil(rayon::current_num_threads()).max(extra);
+        out.par_chunks_mut(block * n)
+            .zip(days.par_chunks_mut(block * n))
+            .enumerate()
+            .for_each(|(part, (out, days))| scan(part * block, out, days));
+    }
+    (changes, ends)
+}

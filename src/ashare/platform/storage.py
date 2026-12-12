@@ -18,6 +18,7 @@ from .analysis import checks
 from .holdings import archive_arrays, write_archive
 
 LOG = logging.getLogger(__name__)
+EVENT_PAGE = 128
 _HOLDINGS_BYTES = 64 << 20  # 包括写入中的持仓数组。单个超大档案只允许独占。
 
 
@@ -219,15 +220,23 @@ class Store:
         with self.connect() as db:
             self._event(db, job, payload)
 
-    def events(self, job, after):
+    def poll_events(self, job, after):
+        """用同一个 SQLite 读视图取任务状态和事件，空页也能区分运行中和已结束。"""
+        status, batch = None, []
         with self.connect() as db:
-            return [
-                {"id": r["seq"], **json.loads(r["payload"])}
-                for r in db.execute(
-                    "SELECT seq,payload FROM events WHERE job=? AND seq>? ORDER BY seq LIMIT 128",
-                    (job, after),
-                )
-            ]
+            for row in db.execute(
+                """SELECT j.status,e.seq,e.payload FROM jobs j
+                   LEFT JOIN events e ON e.job=j.id AND e.seq>?
+                   WHERE j.id=? ORDER BY e.seq LIMIT ?""",
+                (after, job, EVENT_PAGE),
+            ):
+                status = row["status"]
+                if row["seq"] is not None:
+                    batch.append({"id": row["seq"], **json.loads(row["payload"])})
+        return status, batch
+
+    def events(self, job, after):
+        return self.poll_events(job, after)[1]
 
     def trials(self):
         with self.connect() as db:

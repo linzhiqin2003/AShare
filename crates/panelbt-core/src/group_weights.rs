@@ -2,6 +2,7 @@
 use crate::weights::{Engine, Market, RowTarget};
 use panelops_core::numpy_exact::RowOps;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -92,6 +93,64 @@ pub struct Holdings {
     pub offsets: Vec<usize>,
     pub columns: Vec<u32>,
     pub weights: Vec<f64>,
+}
+
+/// Sum of observed holding days and number of entries for each side.
+/// Snapshot stamps start at one. Repeated entries on the same side in one
+/// snapshot count once, even if the columns arrive in an arbitrary order.
+pub fn holding_intervals(
+    days: &[usize],
+    offsets: &[usize],
+    columns: &[u32],
+    weights: &[f64],
+    stop: usize,
+) -> Result<[(u128, usize); 2], &'static str> {
+    if offsets.len() != days.len() + 1
+        || offsets.first() != Some(&0)
+        || offsets.last() != Some(&columns.len())
+        || columns.len() != weights.len()
+        || offsets.windows(2).any(|pair| pair[0] > pair[1])
+    {
+        return Err("invalid holdings offsets or column lengths");
+    }
+    // A sparse high identifier must never force an allocation up to that ID.
+    let width = columns.iter().copied().max().map_or(0, |col| {
+        (col as usize)
+            .saturating_add(1)
+            .min(columns.len().clamp(128, 65_536))
+    });
+    let mut dense = vec![[0usize; 2]; width];
+    let mut sparse = HashMap::<u32, [usize; 2]>::new();
+    let mut counts = [(0u128, 0usize); 2];
+    for (i, &day) in days.iter().enumerate() {
+        let end = days.get(i + 1).copied().unwrap_or(stop);
+        let duration = end.checked_sub(day).ok_or("invalid holdings timeline")? as u128;
+        for j in offsets[i]..offsets[i + 1] {
+            let w = weights[j];
+            let side = if w > 0.0 {
+                0
+            } else if w < 0.0 {
+                1
+            } else {
+                continue;
+            };
+            let col = columns[j];
+            let stamps = if let Some(pair) = dense.get_mut(col as usize) {
+                pair
+            } else {
+                sparse.entry(col).or_default()
+            };
+            let last = stamps[side];
+            if last != i + 1 {
+                counts[side].0 += duration;
+                if last == 0 || last != i {
+                    counts[side].1 += 1;
+                }
+                stamps[side] = i + 1;
+            }
+        }
+    }
+    Ok(counts)
 }
 
 #[derive(Clone)]

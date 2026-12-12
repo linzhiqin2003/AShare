@@ -273,6 +273,76 @@ fn ic<'py>(
         .detach(|| pool.install(|| panelops_core::ic(pan, rank)))
         .into_pyarray(py))
 }
+
+#[pyfunction]
+fn bounded_scales(
+    py: Python<'_>,
+    values: PyReadonlyArray2<'_, f64>,
+    scales: PyReadonlyArray2<'_, f64>,
+) -> PyResult<bool> {
+    check(values.shape(), scales.shape(), false)?;
+    if !values.is_c_contiguous() || !scales.is_c_contiguous() {
+        return Err(PyValueError::new_err("panels must be C-contiguous"));
+    }
+    let (values, scales) = (values.as_slice()?, scales.as_slice()?);
+    Ok(py.detach(|| panelops_core::evaluation::bounded_scales(values, scales)))
+}
+
+type Changes<'py> = (
+    Bound<'py, numpy::PyArray2<f64>>,
+    Bound<'py, numpy::PyArray2<i32>>,
+);
+
+/// Internal paired-window evaluation. Byte masks use NumPy truth semantics.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn forward_changes<'py>(
+    py: Python<'py>,
+    start: PyReadonlyArray2<'py, f64>,
+    start_scale: PyReadonlyArray2<'py, f64>,
+    finish: PyReadonlyArray2<'py, f64>,
+    finish_scale: PyReadonlyArray2<'py, f64>,
+    mask: PyReadonlyArray2<'py, u8>,
+    eligible: PyReadonlyArray2<'py, u8>,
+    threads: usize,
+) -> PyResult<Changes<'py>> {
+    check(start.shape(), start_scale.shape(), false)?;
+    check(finish.shape(), finish_scale.shape(), false)?;
+    check(finish.shape(), eligible.shape(), eligible.is_empty())?;
+    let (t, n) = (mask.shape()[0], mask.shape()[1]);
+    if start.shape()[1] != n
+        || finish.shape()[1] != n
+        || start.shape()[0] > finish.shape()[0]
+        || finish.shape()[0] > t
+        || t > i32::MAX as usize
+    {
+        return Err(PyValueError::new_err("invalid aligned panel shapes"));
+    }
+    if !start.is_c_contiguous()
+        || !start_scale.is_c_contiguous()
+        || !finish.is_c_contiguous()
+        || !finish_scale.is_c_contiguous()
+        || !mask.is_c_contiguous()
+        || !eligible.is_c_contiguous()
+    {
+        return Err(PyValueError::new_err("panels must be C-contiguous"));
+    }
+    let left = (start.as_slice()?, start_scale.as_slice()?);
+    let right = (finish.as_slice()?, finish_scale.as_slice()?);
+    let mask = mask.as_slice()?;
+    let eligible = eligible.as_slice()?;
+    let run = || panelops_core::evaluation::forward_changes(left, right, mask, eligible, n);
+    let (changes, ends) = if left.0.len() < panelops_core::evaluation::PARALLEL_CHANGES {
+        py.detach(run)
+    } else {
+        let pool = pool(threads)?;
+        py.detach(|| pool.install(run))
+    };
+    let days =
+        Array2::from_shape_vec((t, n), ends).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((matrix(py, changes, t, n)?, days.into_pyarray(py)))
+}
+
 /// Returns ranked once per day, reusable across many score panels.
 #[pyclass(frozen, name = "ReturnOrder", module = "panelops._core")]
 struct ReturnOrderHandle(panelops_core::evaluation::CachedReturnOrder);
@@ -503,6 +573,8 @@ fn panelops_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ts, m)?)?;
     m.add_function(wrap_pyfunction!(cs, m)?)?;
     m.add_function(wrap_pyfunction!(ic, m)?)?;
+    m.add_function(wrap_pyfunction!(bounded_scales, m)?)?;
+    m.add_function(wrap_pyfunction!(forward_changes, m)?)?;
     m.add_function(wrap_pyfunction!(return_order, m)?)?;
     m.add_function(wrap_pyfunction!(rank_ic_ordered, m)?)?;
     m.add_class::<ReturnOrderHandle>()?;
