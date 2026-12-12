@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import uuid
 
 from ashare.paths import dataset_dir
 
@@ -36,17 +37,22 @@ class RawStore:
         path = self.root / "objects" / sha
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() or digest(path.read_bytes()) != sha:
-            tmp = path.with_suffix(".part")
-            tmp.write_bytes(payload)
-            tmp.replace(path)
-        previous = self.manifest.read().get(key, {})
-        revisions = previous.get("revisions", [])
+            tmp = path.with_suffix(f".{uuid.uuid4().hex}.part")
+            try:
+                tmp.write_bytes(payload)
+                tmp.replace(path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         entry = dict(sha256=sha, bytes=len(payload), **meta)
-        if entry not in revisions:
-            revisions = [*revisions, entry]
-        return self.manifest.put(
-            key, dict(**entry, status="complete", revisions=revisions)
-        )
+
+        def append_revision(previous):
+            revisions = previous.get("revisions", [])
+            if entry not in revisions:
+                revisions = [*revisions, entry]
+            return dict(**entry, status="complete", revisions=revisions)
+
+        return self.manifest.put(key, append_revision)
 
     def get(self, key, *, sha=None):
         entry = self.manifest.read()[key]

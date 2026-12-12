@@ -254,6 +254,7 @@ class Manifest:
             )
 
     def put(self, key, changes):
+        """changes 为字段映射，或在写事务中根据最新记录计算字段映射的函数。"""
         if self.readonly:
             raise PermissionError("只读数据句柄不能修改清单")
         with self.guard:
@@ -264,7 +265,12 @@ class Manifest:
                 row = self.db.execute(
                     "SELECT rowid, body FROM partitions WHERE key=?", (key,)
                 ).fetchone()
-                entry = {**(json.loads(row[1]) if row else {}), **changes}
+                previous = json.loads(row[1]) if row else {}
+                if callable(changes):
+                    # 事务中读出当前记录再替换，沿用先读后写的本地键序。
+                    old_epoch = self.epoch
+                    changes = changes(previous)
+                entry = {**previous, **changes}
                 self.db.execute(
                     "INSERT OR REPLACE INTO partitions VALUES (?, ?)",
                     (key, json.dumps(entry, ensure_ascii=False)),
