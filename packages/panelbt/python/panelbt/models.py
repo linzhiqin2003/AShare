@@ -1179,6 +1179,24 @@ CRYPTO_METRICS = (
     "clearance_fee",
     "bankruptcy_deficit",
 )
+# Immutable scalar buffers are shared by every omitted plane, including across batches.
+_ZERO_F64 = np.frombuffer(bytes(8), dtype=np.float64).reshape(())
+_ZERO_I64 = np.frombuffer(bytes(8), dtype=np.int64).reshape(())
+_ZERO_BOOL = np.frombuffer(bytes(1), dtype=np.bool_).reshape(())
+
+
+# The NAV array anchors the batch shape in a compact archive.
+_DAILY_ZEROS = {
+    key: _ZERO_BOOL
+    if key == "margin_call"
+    else _ZERO_I64
+    if key.startswith("n_")
+    else _ZERO_F64
+    for key in (*METRICS, *CRYPTO_METRICS)
+    if key != "nav"
+}
+
+
 # The original counters stay separate so the unchanged long-only generator
 # continues to assert that every original branch was actually exercised.
 COUNTERS = (
@@ -1331,8 +1349,8 @@ class Result:
             values[f.name] = value
         return Result(**values)
 
-    def to_npz(self, path) -> None:
-        """Save arrays and JSON metadata without pickle or executable payloads."""
+    def to_npz(self, path, *, compact: bool = False) -> None:
+        """Save a pickle-free archive. Compact batches may require a v4 reader."""
         import json
         from dataclasses import asdict
 
@@ -1349,6 +1367,26 @@ class Result:
 
         meta = {k: v for k, v in vars(self).items() if k not in arrays}
         sparse = isinstance(self.positions, (SparsePositions, list))
+        version = 3 if sparse else 2
+        if compact and self.nav.ndim == 2:
+            # Only omit the engine's immutable scalar broadcasts. Independent
+            # arrays, including negative zeros, must retain their exact bits.
+            omitted = [
+                key
+                for key, zero in _DAILY_ZEROS.items()
+                if (v := arrays.get(key)) is not None
+                and v.shape == self.nav.shape
+                and v.dtype == zero.dtype
+                and v.strides == (0, 0)
+                and not v.flags.writeable
+                and np.shares_memory(v, zero)
+            ]
+            if omitted:
+                version = 4
+                meta["zero_daily"] = omitted
+                meta["sparse_positions"] = sparse
+                for key in omitted:
+                    del arrays[key]
         if sparse:
             positions = meta.pop("positions")
             rows = positions if isinstance(positions, list) else [positions]
@@ -1372,7 +1410,7 @@ class Result:
                 }
             arrays.update({f"trades__{k}": v for k, v in columns.items()})
         arrays["metadata"] = np.array(json.dumps(meta, default=encode))
-        arrays["format_version"] = np.array(3 if sparse else 2)
+        arrays["format_version"] = np.array(version)
         np.savez_compressed(path, **arrays)
 
     @classmethod
@@ -1382,7 +1420,7 @@ class Result:
 
         with np.load(path, allow_pickle=False) as archive:
             version = archive["format_version"].item()
-            if version not in (1, 2, 3):
+            if version not in (1, 2, 3, 4):
                 raise ValueError("unsupported Result archive version")
             values = json.loads(archive["metadata"].item())
             values.update(
@@ -1393,7 +1431,28 @@ class Result:
                     and not k.startswith(("trades__", "positions__"))
                 }
             )
-            if version == 3:
+            sparse = version == 3
+            if version == 4:
+                nav = values.get("nav")
+                omitted = values.pop("zero_daily", None)
+                sparse = values.pop("sparse_positions", None)
+                if (
+                    not isinstance(nav, np.ndarray)
+                    or nav.ndim != 2
+                    or not isinstance(sparse, bool)
+                    or sparse != ("positions" not in values)
+                    or not isinstance(omitted, list)
+                    or not omitted
+                    or any(
+                        not isinstance(k, str) or k not in _DAILY_ZEROS or k in values
+                        for k in omitted
+                    )
+                    or len(set(omitted)) != len(omitted)
+                ):
+                    raise ValueError("zero_daily: invalid compact batch metadata")
+                for key in omitted:
+                    values[key] = np.broadcast_to(_DAILY_ZEROS[key], nav.shape)
+            if sparse:
                 nav = values["nav"]
                 shape = (nav.shape[-1], values["contribution"].shape[-1])
                 positions = [
@@ -1455,11 +1514,13 @@ class Result:
             "futures_margin",
             "delivery_fee",
         ):
-            values.setdefault(key, np.zeros_like(values["nav"]))
+            if key not in values:
+                values[key] = np.zeros_like(values["nav"])
         # Missing opt-in fields mean disabled, not an enabled all-zero panel.
         for key in CRYPTO_METRICS:
             values.setdefault(key, None)
-        values.setdefault("n_expired_target", np.zeros_like(values["n_blocked_buy"]))
+        if "n_expired_target" not in values:
+            values["n_expired_target"] = np.zeros_like(values["n_blocked_buy"])
         for key in ("diagnostics", "coverage"):
             values[key] = {
                 k: np.asarray(v, dtype=np.int64) if isinstance(v, list) else v

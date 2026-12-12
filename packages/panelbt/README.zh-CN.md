@@ -184,8 +184,9 @@ A 股监管担保物/负债公式与模型不同，`markets.ashare_margin` 要�
 `panelbt.metrics.summarize(result)` 用 NumPy 计算绩效，年交易期数可以指定。
 
 `result.to_npz(path)` / `Result.from_npz(path)` 存取版本化数组和 JSON，不使用 pickle。
+默认写 v2（普通结果）或 v3（稀疏持仓）。批量结果可用 `result.to_npz(path, compact=True)` 省略引擎共享的只读零值平面。仅在确有省略时生成 v4，需要支持 v4 的读端。读回后仍是只读广播，未启用的指标仍为 `None`。新版可读 v1 至 v4。
 `result.to_frame(index=dates)` 仅在调用时导入可选 pandas。
-`run_batch(..., threads=0)` 使用全部可用 CPU，批量共享行情；同一环境下，线程数不改变单策略浮点执行顺序。
+批量回测共享行情。`run_batch(..., threads=0)` 复用当前 Rayon 线程池（通常为全局池），1 表示串行。显式并行线程数以批次大小为上限，最多缓存最近使用的四个专用池。同一环境下，线程数不改变单策略浮点执行顺序。
 默认 `record_positions=None` 跟随 `record_trades`。仅需成交流水时，设置 `record_trades=True, record_positions=False` 可省去 T×N（批量 K×T×N）的持仓数组。仅需持仓时，设置 `record_positions=True` 即可。
 成交表 `TradesTable` 提供只读 NumPy 列，例如 `result.trades.qty`。按行索引得到 `Trade`，切片得到共享列内存的视图。批量结果为每个策略保存一张表。NPZ 直接保存各列，也能读取旧版 JSON 流水。
 

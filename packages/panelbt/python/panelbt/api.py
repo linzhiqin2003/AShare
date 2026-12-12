@@ -10,6 +10,9 @@ import numpy as np
 from . import _core
 from .models import (
     _TARGET_KINDS,
+    _ZERO_BOOL,
+    _ZERO_F64,
+    _ZERO_I64,
     COUNTERS,
     CRYPTO_COUNTERS,
     CRYPTO_METRICS,
@@ -612,12 +615,6 @@ def run_batch_summary(
         coverage={k: counts[:, len(COUNTERS) + i] for i, k in enumerate(counters)},
         inputs_validated=_validated(market, targets),
     )
-
-
-# Immutable scalar buffers are shared by every omitted plane, including across batches.
-_ZERO_F64 = np.frombuffer(bytes(8), dtype=np.float64).reshape(())
-_ZERO_I64 = np.frombuffer(bytes(8), dtype=np.int64).reshape(())
-_ZERO_BOOL = np.frombuffer(bytes(1), dtype=np.bool_).reshape(())
 
 
 def _batch_result(
