@@ -74,7 +74,9 @@ def measure(name, fn, repeat):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("panel", type=Path, help="data/cn/panel 下的版本目录")
+    parser.add_argument(
+        "panel", type=Path, help="包含 metadata.json 的只读面板版本目录"
+    )
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument(
         "--mode", choices=["window", "targets", "shift", "dense"], default="window"
