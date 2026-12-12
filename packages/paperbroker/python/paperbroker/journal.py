@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -111,40 +112,35 @@ class Journal:
             self.handle.close()
             raise
 
-    def _entries(self):
-        self.handle.seek(0)
+    def _entries(self, offset: int = 0):
+        self.handle.seek(offset)
         for line in self.handle:
             if not line.endswith(b"\n"):
                 break
             yield json.loads(line)
 
-    def _recover(self) -> None:
-        # Stream the immutable chain: startup memory is independent of WAL age.
+    def _repair_tail(self) -> None:
+        size = self.handle.seek(0, os.SEEK_END)
+        if not size:
+            return
+        self.handle.seek(-1, os.SEEK_END)
+        if self.handle.read(1) == b"\n":
+            return
         self.handle.seek(0)
         end = 0
         for line in self.handle:
             if not line.endswith(b"\n"):
                 break
             end += len(line)
-        self.handle.seek(0, os.SEEK_END)
-        if end != self.handle.tell() and not self.read_only:
-            self.handle.truncate(end)
-            self.handle.flush()
-            sync_file(self.handle.fileno())
-        snapshots = []
-        for path in sorted(self.directory.glob("state-*.json"), reverse=True):
-            try:
-                snap = json.loads(path.read_bytes())
-                payload = snap["payload"]
-                if (
-                    payload.get("version") == 3
-                    and hashlib.sha256(canonical(payload)).hexdigest() == snap["sha256"]
-                ):
-                    snapshots.append(payload)
-            except (ValueError, KeyError, TypeError, FileNotFoundError):
-                continue
-        heads = {0: ""}
-        wanted = {p["seq"] for p in snapshots}
+        self.handle.truncate(end)
+        self.handle.flush()
+        sync_file(self.handle.fileno())
+
+    def _validate_chain(
+        self, wanted: set[int]
+    ) -> tuple[int, str, dict[int, tuple[str, int]]]:
+        # Retain only the requested anchors, never an index of the entire WAL.
+        heads = {0: ("", 0)}
         digest, count = "", 0
         for index, entry in enumerate(self._entries(), 1):
             body = entry["body"]
@@ -157,7 +153,49 @@ class Journal:
                 raise ValueError("journal checksum/sequence mismatch")
             digest, count = actual, index
             if index in wanted:
-                heads[index] = actual
+                heads[index] = actual, self.handle.tell()
+        return count, digest, heads
+
+    def _restore_snapshot(
+        self, path: Path, floor: int, count: int, heads: dict[int, tuple[str, int]]
+    ) -> tuple[int, int] | None:
+        snap = json.loads(path.read_bytes())
+        payload = snap["payload"]
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != 3
+            or hashlib.sha256(canonical(payload)).hexdigest() != snap["sha256"]
+        ):
+            return None
+        seq = payload["seq"]
+        if type(seq) is not int or not floor <= seq <= count:
+            return None
+        if seq not in heads:
+            # Renamed backups can still be valid. Never trust a filename as proof
+            # of the sequence or allow it to establish the replay offset.
+            _, _, heads = self._validate_chain({seq})
+        head, offset = heads[seq]
+        if payload["head"] != head:
+            return None
+        engine = BrokerCore.restore(payload["state"])
+        daily = payload["daily_states"]
+        outputs = payload["outputs"]
+        request_id = payload["request_id"]
+        if (
+            not isinstance(daily, dict)
+            or not isinstance(outputs, list)
+            or type(request_id) is not int
+            or request_id < 0
+        ):
+            return None
+        # Nothing from a rejected snapshot may survive into fallback replay.
+        self.broker._core = engine
+        self.broker.daily_states = daily
+        self.broker.history = outputs
+        self.broker.request_id = request_id
+        return seq, offset
+
+    def _check_manifest(self, count: int) -> None:
         manifest = self.directory / "manifest.json"
         identity = {
             "version": 3,
@@ -171,38 +209,41 @@ class Journal:
             if count or self.read_only:
                 raise ValueError("missing journal manifest")
             durable_write(manifest, canonical(identity))
+
+    def _recover(self) -> None:
+        if not self.read_only:
+            self._repair_tail()
+        paths = sorted(self.directory.glob("state-*.json"), reverse=True)
+        wanted = {
+            int(suffix)
+            for path in paths
+            if (suffix := path.stem.removeprefix("state-")).isdecimal()
+        }
+        count, digest, heads = self._validate_chain(wanted)
+        self._check_manifest(count)
         floor_path = self.directory / "gc.json"
         floor = (
             json.loads(floor_path.read_bytes())["recovery_floor"]
             if floor_path.exists()
             else 0
         )
-        skip = 0
-        for payload in snapshots:
-            seq = payload["seq"]
-            if not floor <= seq <= count or payload["head"] != heads.get(seq):
-                continue
+        skip, offset = 0, 0
+        for path in paths:
             try:
-                engine = BrokerCore.restore(payload["state"])
-                self.broker._core = engine
-                self.broker.daily_states = payload["daily_states"]
-                self.broker.history = payload["outputs"]
-                self.broker._pending = list(payload["outputs"])
-                self.broker.request_id = payload["request_id"]
-                skip = seq
-                break
+                anchor = self._restore_snapshot(path, floor, count, heads)
             except (ValueError, KeyError, TypeError, FileNotFoundError):
                 continue
+            if anchor is not None:
+                skip, offset = anchor
+                break
         if skip < floor:
             raise ValueError(
                 "retained quotes require a valid post-GC snapshot; restore an archive"
             )
-        for entry in self._entries():
+        # In read-only mode a writer may already have appended more records.
+        # Replay exactly the suffix of the chain we verified.
+        for entry in islice(self._entries(offset), count - skip):
             body = entry["body"]
-            if body["seq"] > count:
-                break
-            if body["seq"] <= skip:
-                continue
             if body["kind"] == "quote":
                 self.broker._core.feed(
                     self.store.get(body["reference"]), body["received_at"]
@@ -210,7 +251,10 @@ class Journal:
             else:
                 self.broker._core.apply(body["event"])
                 self.broker.request_id += 1
-            self.broker._capture()
+            self.broker._capture(replaying=True)
+        # At-least-once delivery includes all of today's outputs, even when the
+        # last snapshot is exactly at the head and there is nothing to replay.
+        self.broker._pending = list(self.broker.history)
         # A crash may have occurred after snapshot publication but before archive publication.
         if not self.read_only:
             for summary in self.broker.daily_states.values():
