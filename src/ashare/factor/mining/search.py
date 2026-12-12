@@ -23,8 +23,10 @@ print(result.text())
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
+from binascii import hexlify
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -140,20 +142,59 @@ def fingerprint(scores, rows):
     """因子在若干行上的截面排名（居中、缺失记 0、每行单位长度），float16。
 
     两个指纹逐行内积的平均 ≈ 平均日截面秩相关（缺失按中位数处理的近似）。"""
+    return _fingerprint(scores, rows, None)
+
+
+def _fingerprint(scores, rows, universe):
     import panelops
 
-    sub = np.ascontiguousarray(np.asarray(scores, dtype=np.float64)[rows])
-    r = panelops.cs_rank(sub, normalize=True)
-    r = np.where(np.isfinite(r), r - 0.5, 0.0)
-    norm = np.sqrt((r * r).sum(axis=1, keepdims=True))
-    r = np.where(norm > 0, r / np.where(norm > 0, norm, 1), 0.0)
+    x = np.asarray(scores)
+    if universe is not None and x.shape != universe.shape:
+        raise ValueError(f"因子面板形状 {x.shape} 与面板 {universe.shape} 不一致")
+    # 求值器返回双精度面板。只对抽样的行做遮罩，避免已有因子和补算指纹
+    # 各自生成一整张临时分数表。截面排名本身会排除非有限值。
+    sub = np.ascontiguousarray(np.asarray(x, dtype=np.float64)[rows])
+    mask = None if universe is None else np.ascontiguousarray(universe[rows])
+    r = panelops.cs_rank(sub, normalize=True, mask=mask)
+    r -= 0.5
+    r[~np.isfinite(r)] = 0.0
+    # 整数行索引已经产生独立副本，可作平方的工作区。切片可能借用调用方输入。
+    scratch = sub if sub.flags.owndata and sub is not x else None
+    squares = np.multiply(r, r, out=scratch)
+    norm = np.sqrt(squares.sum(axis=1, keepdims=True))
+    # 只有整行全为零时范数才是零，保留这一行原值。
+    norm[norm == 0] = 1.0
+    r /= norm
     return r.astype(np.float16)
 
 
 def fingerprint_corr(a, b):
+    a, b = np.asarray(a), np.asarray(b)
+    if (
+        a.dtype == b.dtype == np.float16
+        and a.size >= 8192
+        and a.shape == b.shape
+        and a.flags.c_contiguous
+        and b.flags.c_contiguous
+    ):
+        # 有限 binary16 的乘积最多 22 位有效数字，非零绝对值在
+        # [2**-48, 2**32) 内。binary32 可精确容纳，求和前仍转回 binary64。
+        with np.errstate(invalid="ignore"):
+            products = np.multiply(a, b, dtype=np.float32)
+        if np.isfinite(products).all():
+            return float(products.astype(np.float64).sum(axis=1).mean())
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
     return float((a * b).sum(axis=1).mean())
+
+
+def _correlations(fp, others):
+    """同一候选与多个指纹比较时，仅展开一次候选。乘积仍为双精度，保持逐行求和次序。"""
+    if not others:
+        return
+    ref = np.asarray(fp, dtype=np.float64)
+    for name, other in others:
+        yield name, float((ref * other).sum(axis=1).mean())
 
 
 # ---- 搜索 -------------------------------------------------------------------------
@@ -466,8 +507,8 @@ def mine(
         "groups": fe.groups,
         "top": fe.top,
         "top_fraction": fe.top_fraction,
-        "universe": digest(np.packbits(fe.universe).tobytes().hex()),
-        "benchmark": digest(np.nan_to_num(fe.benchmark, nan=-9.0).tobytes().hex()),
+        "universe": _array_digest(np.packbits(fe.universe)),
+        "benchmark": _array_digest(np.nan_to_num(fe.benchmark, nan=-9.0)),
         "costs": _obj_digest(fe.costs),
         "config": _obj_digest(fe.config),
         "split": [a, v, h],
@@ -505,7 +546,7 @@ def mine(
 
     rows = {}  # 去重键 → 本次搜索的结果行
     exprs = {}
-    distinct = []  # (键或已有因子名, 指纹)
+    distinct = {}  # 去重键或已有因子名 → 本次实际使用的指纹，保持插入次序
     counters = {
         "proposed": 0,
         "cache_hits": 0,
@@ -516,9 +557,8 @@ def mine(
 
     if existing:
         for name, e in existing.items():
-            values = ev.evaluate(e, view)
-            distinct.append(
-                (f"existing:{name}", fingerprint(fe._scores(values), fp_rows))
+            distinct[f"existing:{name}"] = _fingerprint(
+                ev.evaluate(e, view), fp_rows, fe.universe
             )
 
     def passes(train):
@@ -527,13 +567,12 @@ def mine(
 
     def dedup(key, fp):
         best, corr = None, -math.inf
-        for other, ofp in distinct:
-            c = fingerprint_corr(fp, ofp)
+        for other, c in _correlations(fp, distinct.items()):
             if c > corr:
                 best, corr = other, c
         if best is not None and corr >= dedup_threshold:
             return best, corr
-        distinct.append((key, fp))
+        distinct[key] = fp
         return None, corr
 
     def finalize(
@@ -605,13 +644,21 @@ def mine(
 
     def load_fp(tid, key):
         path = fp_dir / f"{tid}.npy"
-        if path.exists():
-            try:
-                return np.load(path, allow_pickle=False)
-            except (OSError, ValueError):
-                pass
-        values = ev.evaluate(exprs[key], view)
-        fp = fingerprint(fe._scores(values), fp_rows)
+        # 试验编号只描述回测，不包含指纹采样行数。相同切分下采样行
+        # 由去重后的行数唯一确定，改变行数时只需重建指纹。
+        try:
+            with path.open("rb") as f:
+                stored = np.lib.format.read_array(f, allow_pickle=False)
+            if (
+                stored.shape == (len(fp_rows), fe.shape[1])
+                and stored.dtype == np.float16
+                and np.isfinite(stored).all()
+            ):
+                return stored
+            del stored
+        except (OSError, ValueError, EOFError):
+            pass
+        fp = _fingerprint(ev.evaluate(exprs[key], view), fp_rows, fe.universe)
         _save(path, fp)
         return fp
 
@@ -783,6 +830,15 @@ def mine(
         sr_var,
         autocorr,
     )
+    references = (
+        [
+            (name.removeprefix("existing:"), fp)
+            for name, fp in distinct.items()
+            if name.startswith("existing:")
+        ]
+        if existing
+        else []
+    )
     summary.update(
         search_id=search_id,
         strategy=strategy.describe(),
@@ -795,10 +851,7 @@ def mine(
         per_second=counters["evaluated"] / elapsed if elapsed > 0 else None,
         evaluator_batches=counters["eval_batches"],
         existing_correlation={
-            row["key"]: {
-                name[len("existing:"):]: fingerprint_corr(load_fp(row["trial_id"], row["key"]), fp)
-                for name, fp in distinct if name.startswith("existing:")
-            }
+            row["key"]: dict(_correlations(distinct[row["key"]], references))
             for row in selected
         } if existing else {},
     )  # fmt: skip
@@ -876,6 +929,19 @@ def _truncate_market(market, rows, exec="open"):
     )
 
 
+def _array_digest(x):
+    """历史试验键对十六进制字符串的 JSON 编码求摘要，保留两端引号。"""
+    if x.dtype.hasobject or not x.flags.c_contiguous:
+        return digest(x.tobytes().hex())
+    data = memoryview(np.asarray(x).reshape(-1).view(np.uint8))
+    hasher = hashlib.sha256(b'"')
+    block = 128 * 1024
+    for start in range(0, len(data), block):
+        hasher.update(hexlify(data[start : start + block]))
+    hasher.update(b'"')
+    return hasher.hexdigest()
+
+
 def _obj_digest(obj):
     """费用、账户这类数据类的内容摘要（数组按字节）。"""
     from dataclasses import fields, is_dataclass
@@ -908,7 +974,7 @@ def _obj_digest(obj):
                 },
             ]
         if isinstance(x, np.ndarray):
-            return ["array", str(x.dtype), list(x.shape), digest(x.tobytes().hex())]
+            return ["array", str(x.dtype), list(x.shape), _array_digest(x)]
         if isinstance(x, (list, tuple)):
             return [enc(v) for v in x]
         if isinstance(x, float) and not math.isfinite(x):
