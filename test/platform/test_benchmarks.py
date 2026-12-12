@@ -107,8 +107,11 @@ def test_empty_local_directory():
 
 
 def test_excess_return_and_information_ratio_use_first_long_group():
+    from contextlib import contextmanager
+
     class FakeStore:
-        def series(self, run):
+        @contextmanager
+        def open_series(self, run):
             arrays = {}
             for part in ("is", "validation"):
                 arrays.update(
@@ -119,7 +122,7 @@ def test_excess_return_and_information_ratio_use_first_long_group():
                         ),
                     }
                 )
-            return arrays
+            yield arrays
 
     benchmarks = Benchmarks(data=Data(1))
     benchmarks.daily = lambda symbol, trade_at: {
