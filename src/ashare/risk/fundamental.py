@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import portopt
 
+from .data import _listing_ages
 from .engine import ew_covariance, ew_variance, factor_covariance
 from .kernels import psd
 from .window import WindowVariances
@@ -284,8 +285,33 @@ def _log_excess(source, returns, start, end):
     return np.log1p(np.maximum(excess + rf, -0.999999999)) - np.log1p(rf)
 
 
+@dataclass
+class _ExposureBatch:
+    designs: np.ndarray
+    names: tuple
+    estimation: np.ndarray
+    cap: np.ndarray
+
+    @classmethod
+    def from_rows(cls, rows):
+        designs, names, estimation, cap = zip(*rows, strict=True)
+        return cls(np.stack(designs), names, np.stack(estimation), np.stack(cap))
+
+    def __getitem__(self, i):
+        return self.designs[i], self.names[i], self.estimation[i], self.cap[i]
+
+
 def exposures_batch(
-    source, days, c, external, external_names, listing_ages, descriptors, threads
+    source,
+    days,
+    c,
+    external,
+    external_names,
+    listing_ages,
+    descriptors,
+    threads,
+    *,
+    as_arrays=False,
 ):
     """同一批连续交易日共用滚动结果，每个截面的排序和浮点归约顺序固定。"""
     rows = slice(days[0], days[-1] + 1)
@@ -304,7 +330,7 @@ def exposures_batch(
         for code in c.industry_codes
     ):
         # 自定义数据源可用大整数或字符串行业编码，保留原始比较语义。
-        return [
+        rows = [
             _exposures_reference(
                 source,
                 day,
@@ -316,6 +342,7 @@ def exposures_batch(
             )
             for j, day in enumerate(days)
         ]
+        return _ExposureBatch.from_rows(rows) if as_arrays else rows
     b, est, cap = portopt.exposures_batch(
         source["total_mv"][rows],
         source["is_listed"][rows],
@@ -332,7 +359,8 @@ def exposures_batch(
         winsor_mad=c.winsor_mad,
         threads=threads,
     )
-    return [(b[j], names, est[j], cap[j]) for j in range(len(days))]
+    batch = _ExposureBatch(b, (names,) * len(days), est, cap)
+    return batch if as_arrays else list(batch)
 
 
 def exposures_at(
@@ -350,9 +378,7 @@ def exposures_at(
     from .rolling import RollingDescriptors
 
     if listing_ages is None:
-        listing_ages = np.cumsum(
-            np.asarray(source["is_listed"][: day + 1], bool), axis=0, dtype=np.int32
-        )
+        listing_ages = _listing_ages(source, day + 1)
     if rolling is None:
         rolling = RollingDescriptors(source, returns, config, listing_ages)
     raw = {name: value[None] for name, value in rolling.at(day).items()}

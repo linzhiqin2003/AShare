@@ -11,10 +11,11 @@ from pathlib import Path
 import numpy as np
 
 from .cache import ModelCache, report_failure
-from .data import FIELDS, adjusted_returns
+from .data import FIELDS, _listing_ages, adjusted_returns
 from .engine import cross_section_batch
 from .fundamental import (
     FundamentalConfig,
+    _ExposureBatch,
     cross_sectional_bias,
     estimate_covariances,
     exposures_at,
@@ -291,11 +292,10 @@ def model_series(
         returns -= source["risk_free"][:end]
     except KeyError:
         pass
-    returns[np.asarray(source["is_suspended"][:end], bool)] = np.nan
-    # 前缀上市日数只扫描一次；每个元素只依赖该日期及更早的上市状态。
-    listing_ages = np.cumsum(
-        np.asarray(source["is_listed"][:end], bool), axis=0, dtype=np.int32
-    )
+    for first in range(0, end, 256):
+        rows = slice(first, min(first + 256, end))
+        returns[rows][np.asarray(source["is_suspended"][rows], bool)] = np.nan
+    listing_ages = _listing_ages(source, end)
     rolling = RollingDescriptors(source, returns, c, listing_ages)
 
     def exposure_for(day, descriptors=None):
@@ -324,11 +324,14 @@ def model_series(
                 listing_ages,
                 rolling.batch(days, threads),
                 threads,
+                as_arrays=True,
             )
         descriptors = _Precomputed({day: rolling.at(day) for day in days})
         if threads == 1 or len(days) < 2:
-            return [exposure_for(day, descriptors) for day in days]
-        return pool.map(lambda day: exposure_for(day, descriptors), days)
+            rows = [exposure_for(day, descriptors) for day in days]
+        else:
+            rows = pool.map(lambda day: exposure_for(day, descriptors), days)
+        return _ExposureBatch.from_rows(rows)
 
     def statistical_for(day):
         options = dict(statistical_options or {})
@@ -396,6 +399,29 @@ def model_series(
                     raise
 
 
+def _regress_days(first, returns, designs, cap, estimation, industry_stop):
+    """按连续可回归日期切片，Rust 仍逐日拟合，每一块 B 都是原批次的视图。"""
+    eligible = np.asarray(estimation, bool) & np.isfinite(returns)
+    valid = np.count_nonzero(eligible, axis=1) >= 2
+    edges = np.flatnonzero(np.diff(valid, prepend=False, append=False))
+    regressed = {}
+    for lo, hi in edges.reshape(-1, 2):
+        rows = slice(lo, hi)
+        fitted, residuals = cross_section_batch(
+            returns[rows],
+            designs[rows],
+            cap[rows],
+            eligible[rows],
+            np.arange(1, industry_stop),
+        )
+        for j, i in enumerate(range(lo, hi)):
+            industry = designs[i, :, 1:industry_stop]
+            singleton = industry[eligible[i]].sum(axis=0) == 1
+            residuals[j][eligible[i] & industry[:, singleton].any(axis=1)] = np.nan
+            regressed[first + i] = fitted[j], residuals[j]
+    return regressed
+
+
 def _iterate(
     prefixes,
     source,
@@ -413,7 +439,9 @@ def _iterate(
     cached_exposure,
     batch_size,
 ):
-    prepared, regressed = {}, {}
+    prepared = None
+    batch_stop = 0
+    industry_stop = len(c.industry_codes) + 2
     history_f, history_bias = [], []
     # 残差历史放在预分配的双份环形缓冲里，窗口是连续视图（不再每天拼 48 MB 新数组）。
     residual_window = ResidualWindow(len(source.symbols), c.history)
@@ -469,55 +497,24 @@ def _iterate(
         if cached is not None:
             model, state = cached
         else:
-            if day not in prepared:
+            if prepared is None:
                 if cache and previous_key is not None:
                     checkpoint = cache.checkpoint(previous_key)
                     if checkpoint is not None and int(checkpoint["day"]) == day - 1:
                         rolling.restore(checkpoint)
-                stop = min(end, day + batch_size)
-                days = list(range(day, stop))
-                prepared.update(zip(days, exposure_batch(days), strict=True))
+                batch_first = day
+                batch_stop = min(end, day + batch_size)
+                prepared = exposure_batch(range(day, batch_stop))
                 if kind == "fundamental":
-                    days, designs, caps, estimates = [], [], [], []
-                    for future in range(max(1, day), stop):
-                        if future == day:
-                            prev_model, prev_state = previous
-                            if prev_model is None:
-                                prev_model, _ = cache.load(
-                                    previous_key,
-                                    exposure_loader=lambda day=day: cached_exposure(
-                                        day - 1
-                                    ),
-                                )
-                            bx, cx, ex = (
-                                prev_model.B,
-                                prev_state["cap"],
-                                prev_state["estimation"],
-                            )
-                        else:
-                            bx, _, ex, cx = prepared[future - 1]
-                        eligible = ex.astype(bool) & np.isfinite(returns[future])
-                        if eligible.sum() >= 2:
-                            days.append(future)
-                            designs.append(bx)
-                            caps.append(cx)
-                            estimates.append(eligible)
-                    if days:
-                        fitted, residuals = cross_section_batch(
-                            returns[days],
-                            np.asarray(designs),
-                            np.asarray(caps),
-                            np.asarray(estimates),
-                            np.arange(1, len(c.industry_codes) + 2),
-                        )
-                        for j, future in enumerate(days):
-                            industry = designs[j][:, 1 : len(c.industry_codes) + 2]
-                            singleton = industry[estimates[j]].sum(axis=0) == 1
-                            residuals[j][
-                                estimates[j] & industry[:, singleton].any(axis=1)
-                            ] = np.nan
-                            regressed[future] = fitted[j], residuals[j]
-            b, names, est, cap = prepared.pop(day)
+                    regressed = _regress_days(
+                        day + 1,
+                        returns[day + 1 : batch_stop],
+                        prepared.designs[:-1],
+                        prepared.cap[:-1],
+                        prepared.estimation[:-1],
+                        industry_stop,
+                    )
+            b, names, est, cap = prepared[day - batch_first]
             k, n = b.shape[1], len(cap)
             f, residual = np.full(k, np.nan), np.full(n, np.nan)
             biases = np.array([np.nan, np.nan])
@@ -528,11 +525,23 @@ def _iterate(
                         previous_key,
                         exposure_loader=lambda day=day: cached_exposure(day - 1),
                     )
-                eligible = prev_state["estimation"].astype(bool) & np.isfinite(
-                    returns[day]
-                )
+                if day == batch_first:
+                    # 批首（含从缓存续算）用上一日快照的 B，单独回归。
+                    regressed.update(
+                        _regress_days(
+                            day,
+                            returns[day : day + 1],
+                            prev_model.B[None],
+                            prev_state["cap"][None],
+                            prev_state["estimation"][None],
+                            industry_stop,
+                        )
+                    )
                 if day in regressed:
                     f, residual = regressed.pop(day)
+                    eligible = np.asarray(prev_state["estimation"], bool) & np.isfinite(
+                        returns[day]
+                    )
                     biases = np.array(
                         [
                             cross_sectional_bias(f, prev_state["base_f"]),
@@ -595,6 +604,7 @@ def _iterate(
                 str(source.dates[day]),
                 metadata,
             )
+            del b  # RiskModel 已保存当日暴露，勿让最后一行留住上一批 B。
             if kind == "statistical" and day >= c.min_descriptor_days:
                 model = statistical_for(day)
                 model.metadata.update(metadata)
@@ -616,6 +626,8 @@ def _iterate(
                     latest=day == end - 1,
                     checkpoint=rolling.checkpoint() if day == end - 1 else None,
                 )
+        if day + 1 == batch_stop:
+            prepared = None
         if residual_window.latest < day:
             if moments is not None:
                 moments.push(day, state["residual"])
