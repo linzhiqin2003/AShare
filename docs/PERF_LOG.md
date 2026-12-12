@@ -267,6 +267,10 @@ databento 依赖跳过；Rust fmt、clippy、test 及 Ruff 全部通过。未新
 
 P-053 仅在显式选择 `compact=True` 且存在引擎只读零广播时生成 v4。旧版软件需要默认 v2 或 v3。收益主要在加载后的内存，文件压缩率变化很小。P-054 限制显式线程池的缓存数量，频繁轮换超过四种并行度可能增加重建开销。数值和格式回归见 `test/test_compact_results.py`、`test/test_panelbt_memory_opt.py` 和 `panelbt-core` 的 `memory_tests`。
 
+## 模拟盘盘中轮询（2026-12-12）
+
+P-075（`83f51a0`）按需读取时段和行情，避免每轮导出全账本。合成 5,500 只证券全量单步 34.99 → 3.62 ms，峰值 RSS 123.49 → 90.36 MB。1,024 只启用落盘且每步生成状态报告 37.06 → 33.50 ms，内存持平。见[全部轮询与恢复对照](perf_log.d/P-075-runner.md)。
+
 ## 任务内存与原生线程池（2026-12-12）
 
 基线 `94b9f4c`，平台 `c2c6a7d`，线程池 `f231557`。Apple M5 Pro、24 GB、macOS arm64、Python 3.13.14、NumPy 2.5.4、release 扩展。每个基准单独启动进程，按 AB、BA 交替测 9 对，A 为基线。下表为各版中位数。[逐轮原始输出](perf_log.d/P-055-056-samples.jsonl) 包含数组 SHA-256、内存和耗时，所有对应输出指纹一致。耗时会受后台负载影响。
