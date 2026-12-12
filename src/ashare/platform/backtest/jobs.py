@@ -126,6 +126,9 @@ def worker_main(incoming, outgoing, data_root, result_root, parent):
         except Exception:
             LOG.exception("回测失败 id=%s", key)
             outgoing.put((key, "failed", {"elapsed": time.perf_counter() - started}))
+        finally:
+            # 已发布的调仓记录和成交不应与下一次回测同时驻留。
+            outputs = output = None
 
 
 class Backtests:

@@ -4,6 +4,7 @@ import base64
 import math
 import threading
 import time
+from contextlib import nullcontext
 from statistics import NormalDist
 
 import numpy as np
@@ -93,14 +94,44 @@ def _ic_inputs(panel, cut, universe, start, trade_at):
 
 
 def _compute_ic_inputs(cut, universe, start, trade_at):
-    pool = groupbt.universe_mask(cut, universe, start)
+    cache = getattr(getattr(cut, "panel", None), "diagnostics", None)
+    if cache is None:
+        pool = groupbt.universe_mask(cut, universe, start)
+        pool.flags.writeable = False
+        return pool, _ic_forward(cut, trade_at)
+
+    # 收益与股票池无关，股票池与成交价无关。按实际依赖复用两张大数组，
+    # 分别加锁，避免并发首次计算时各自分配一份。
+    def shared(key, compute):
+        with _IC_LOCK:
+            entry = cache.get(key)
+            if entry is None:
+                entry = cache[key] = [threading.Lock(), None]
+        with entry[0]:
+            if entry[1] is None:
+                array = compute()
+                array.flags.writeable = False
+                entry[1] = array
+            return entry[1]
+
+    pool = shared(
+        ("ic-pool", cut.stop, universe, start),
+        lambda: groupbt.universe_mask(cut, universe, start),
+    )
+    forward = shared(
+        ("ic-forward", cut.stop, trade_at), lambda: _ic_forward(cut, trade_at)
+    )
+    return pool, forward
+
+
+def _ic_forward(cut, trade_at):
     price, factor = cut[trade_at], cut["adj_factor"]
-    rows, cols = pool.shape
+    rows, cols = price.shape
     forward = np.empty((rows, cols), dtype=np.float64)
     if rows <= 1:
         forward[:] = np.nan
-        pool.flags.writeable = forward.flags.writeable = False
-        return pool, forward
+        forward.flags.writeable = False
+        return forward
     # 按 256 行分块借 Rust `ts_ffill` 算复权与未来收益：仅多占 ~23 MB，避免 438 MB 中间面板与逐行循环。
     chunk = 256
     previous = None
@@ -133,8 +164,8 @@ def _compute_ic_inputs(cut, universe, start, trade_at):
                 forward[first - 1 : last - 1] -= 1.0
             previous = filled[-1]
     forward[-1] = np.nan
-    pool.flags.writeable = forward.flags.writeable = False
-    return pool, forward
+    forward.flags.writeable = False
+    return forward
 
 
 def _lagged_ic(alpha, forward, pool):
@@ -145,6 +176,14 @@ def _lagged_ic(alpha, forward, pool):
             np.ascontiguousarray(alpha[:-1]), forward[1:], mask=pool[:-1]
         )
     return ic
+
+
+class SignalDiagnostics(dict):
+    """一个信号、股票池与成交时点的两个窗口，供同任务的多组参数共享。"""
+
+    def __init__(self):
+        super().__init__()
+        self.locks = {"is": threading.Lock(), "validation": threading.Lock()}
 
 
 def run_variant(
@@ -190,20 +229,30 @@ def run_variant(
         dates = np.asarray(result.dates)[keep]
         if not np.isfinite(result.pnl["long_short"]).any():
             raise ValueError("所选研究窗口没有有效收益")
-        if diagnostics is not None and part in diagnostics:
-            coverage, ic = diagnostics[part]
-        else:
-            pool, forward = _ic_inputs(
-                panel, cut, settings["universe"], window[0], settings["trade_at"]
-            )
-            count = pool.sum(axis=1)
-            covered = (pool & np.isfinite(alpha)).sum(axis=1)
-            coverage = np.divide(
-                covered, count, out=np.full(len(count), np.nan), where=count > 0
-            )
-            ic = _lagged_ic(alpha, forward, pool)
-            if diagnostics is not None:
-                diagnostics[part] = coverage, ic
+        # 计算期间释放 GIL；同一信号的其他变体等结果，避免重复计算 Rank IC。
+        lock = (
+            diagnostics.locks[part]
+            if isinstance(diagnostics, SignalDiagnostics)
+            else nullcontext()
+        )
+        with lock:
+            if diagnostics is not None and part in diagnostics:
+                coverage, ic = diagnostics[part]
+            else:
+                pool, forward = _ic_inputs(
+                    panel, cut, settings["universe"], window[0], settings["trade_at"]
+                )
+                count = pool.sum(axis=1)
+                valid = np.isfinite(alpha)
+                valid &= pool
+                covered = valid.sum(axis=1)
+                del valid
+                coverage = np.divide(
+                    covered, count, out=np.full(len(count), np.nan), where=count > 0
+                )
+                ic = _lagged_ic(alpha, forward, pool)
+                if diagnostics is not None:
+                    diagnostics[part] = coverage, ic
         summary["ic"] = finite(np.nanmean(ic[keep]))
         summary["coverage"] = finite(coverage[-1])
         summary["exposure"] = {k: finite(v) for k, v in result.exposure_mean().items()}

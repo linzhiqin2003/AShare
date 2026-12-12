@@ -120,3 +120,81 @@ def test_backtest_survives_double_failure(tmp_path, monkeypatch, startup):
         ]
     finally:
         m.close()
+
+
+@pytest.mark.parametrize("budget", [1, 2, 4])
+@pytest.mark.parametrize("mode", ["threads", "processes"])
+def test_global_budget_and_reuse_after_cancel(tmp_path, monkeypatch, budget, mode):
+    store = Store(tmp_path)
+    m = Manager(store, limit=4, concurrency=budget, mode=mode)
+    m.context = _Context()
+    monkeypatch.setattr(m, "_stop_process", _stop)
+    try:
+        tabs = [m.create_tab() for _ in range(4)]
+        jobs = []
+        with m.lock:
+            for tab in tabs:
+                jobs.append(
+                    m.submit(tab, "rank(close)", {"rebalance": [1, 2, 3, 4]}, tab)
+                )
+                assert sum(s["parallel"] for s in m.tabs.values()) <= budget
+                assert sum(s["slots"] for s in m.tabs.values()) <= m.limit
+                assert (
+                    sum(bool(s["pending"] and s["process"]) for s in m.tabs.values())
+                    <= 1
+                )
+            for job in jobs:
+                m._schedule()
+                active = [s for s in m.tabs.values() if s["parallel"]]
+                assert active
+                assert sum(s["parallel"] for s in active) <= budget
+                assert sum(s["slots"] for s in m.tabs.values()) <= m.limit
+                state = next(s for s in active if s["job"] == job)
+                _, _, children, parallel = state["input"].get_nowait()
+                assert parallel == state["parallel"]
+                assert children == 0 or children == parallel
+                assert m.cancel(job)
+            assert not m.running
+            assert all(s["slots"] == s["parallel"] == 0 for s in m.tabs.values())
+    finally:
+        m.close()
+        store.close()
+
+
+def test_finished_futures_release_output_arrays(monkeypatch):
+    import gc
+    import weakref
+    from concurrent.futures import Future
+
+    import numpy as np
+
+    from ashare.platform import runner
+
+    refs = []
+
+    class Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, *args):
+            future = Future()
+            arr = np.ones(8192)
+            refs.append(weakref.ref(arr))
+            future.set_result(arr)
+            return future
+
+    class Sink:
+        def put(self, item):
+            pass
+
+    monkeypatch.setattr(runner, "ProcessPoolExecutor", Executor)
+    panel = type("Panel", (), {"arrays": {}})()
+    runner._run_children(range(8), "job", 2, panel, None, Sink())
+    gc.collect()
+    assert len(refs) == 8 and all(r() is None for r in refs)
