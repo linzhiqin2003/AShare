@@ -197,6 +197,24 @@ pub struct ReturnOrder {
     pub n: usize,
 }
 
+#[derive(Default)]
+struct ReturnScratch {
+    pairs: Vec<(u64, u32)>,
+    radix: Vec<(u64, u32)>,
+}
+
+impl ReturnScratch {
+    fn sorted(&mut self, returns: Panel<'_>, day: usize) -> &[(u64, u32)] {
+        self.pairs.clear();
+        self.pairs.extend((0..returns.n).filter_map(|j| {
+            let y = returns.x(day * returns.n + j);
+            y.is_finite().then(|| (super::order_key(y), j as u32))
+        }));
+        super::radix_sort_pairs(&mut self.pairs, &mut self.radix);
+        &self.pairs
+    }
+}
+
 pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
     let (t, n) = (returns.t, returns.n);
     let mut order = vec![0u32; t * n];
@@ -214,22 +232,14 @@ pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
         .par_chunks_mut(n)
         .zip(tied.par_chunks_mut(n))
         .enumerate()
-        .map_init(
-            || (Vec::<(u64, u32)>::new(), Vec::<(u64, u32)>::new()),
-            |(pairs, radix), (day, (row, ties))| {
-                pairs.clear();
-                pairs.extend((0..n).filter_map(|j| {
-                    let y = returns.x(day * n + j);
-                    y.is_finite().then(|| (super::order_key(y), j as u32))
-                }));
-                super::radix_sort_pairs(pairs, radix);
-                for (k, &(key, j)) in pairs.iter().enumerate() {
-                    row[k] = j;
-                    ties[k] = k > 0 && pairs[k - 1].0 == key;
-                }
-                pairs.len() as u32
-            },
-        )
+        .map_init(ReturnScratch::default, |scratch, (day, (row, ties))| {
+            let pairs = scratch.sorted(returns, day);
+            for (k, &(key, j)) in pairs.iter().enumerate() {
+                row[k] = j;
+                ties[k] = k > 0 && pairs[k - 1].0 == key;
+            }
+            pairs.len() as u32
+        })
         .collect();
     ReturnOrder {
         order,
@@ -240,14 +250,178 @@ pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
     }
 }
 
+// In a narrow row the low 15 bits fit every column, including column 32767.
+// The first word holds the full count (0..=32768), never a column or a flag.
+const TIE: u16 = 1 << 15;
+
+enum OrderStorage {
+    Packed(Vec<u16>),
+    Wide(ReturnOrder),
+}
+
+/// Opaque alternative to the public, unpacked ReturnOrder for repeated queries.
+pub struct CachedReturnOrder {
+    pub t: usize,
+    pub n: usize,
+    storage: OrderStorage,
+}
+
+impl CachedReturnOrder {
+    pub fn new(returns: Panel<'_>) -> Self {
+        let (t, n) = (returns.t, returns.n);
+        let storage = if n > usize::from(TIE) {
+            OrderStorage::Wide(return_order(returns))
+        } else {
+            let mut words = vec![0u16; t * (n + 1)];
+            words.par_chunks_mut(n + 1).enumerate().for_each_init(
+                ReturnScratch::default,
+                |scratch, (day, row)| {
+                    let pairs = scratch.sorted(returns, day);
+                    row[0] = pairs.len() as u16;
+                    for (k, &(key, j)) in pairs.iter().enumerate() {
+                        let tied = k > 0 && pairs[k - 1].0 == key;
+                        row[1 + k] = j as u16 | if tied { TIE } else { 0 };
+                    }
+                },
+            );
+            OrderStorage::Packed(words)
+        };
+        Self { t, n, storage }
+    }
+
+    pub fn rank_ic(&self, scores: &[f64]) -> Vec<f64> {
+        let n = self.n;
+        match &self.storage {
+            OrderStorage::Wide(order) => rank_ic_ordered(scores, order),
+            OrderStorage::Packed(words) => words
+                .par_chunks(n + 1)
+                .enumerate()
+                .map_init(OrderedScratch::default, |s, (day, packed)| {
+                    let row = &scores[day * n..(day + 1) * n];
+                    let order = &packed[1..1 + usize::from(packed[0])];
+                    s.rank_ic(
+                        row,
+                        order,
+                        |word| usize::from(word & !TIE),
+                        |k| order[k] & TIE != 0,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct OrderedScratch {
-    present: Vec<bool>,
+    common: Vec<u64>,
     ry: Vec<f64>,
     x: Vec<f64>,
     y: Vec<f64>,
     ids: Vec<(u64, usize)>,
     radix: Vec<(u64, usize)>,
+}
+
+impl OrderedScratch {
+    fn rank_ic<I: Copy>(
+        &mut self,
+        row: &[f64],
+        order: &[I],
+        column: impl Fn(I) -> usize,
+        tied: impl Fn(usize) -> bool,
+    ) -> f64 {
+        if order.len() < 2 {
+            return f64::NAN;
+        }
+        // One bit per common column. Only the bitmap needs clearing between
+        // days, and sparse masks can skip groups of 64 columns at a time.
+        self.common.clear();
+        self.common.resize(row.len().div_ceil(64), 0);
+        self.ry.resize(row.len(), 0.);
+        let (mut k, mut preceding) = (0, 0usize);
+        while k < order.len() {
+            let mut end = k + 1;
+            if end == order.len() || !tied(end) {
+                let j = column(order[k]);
+                if row[j].is_finite() {
+                    preceding += 1;
+                    self.common[j / 64] |= 1 << (j % 64);
+                    self.ry[j] = preceding as f64;
+                }
+            } else {
+                end += 1;
+                while end < order.len() && tied(end) {
+                    end += 1;
+                }
+                let run = &order[k..end];
+                let members = run.iter().filter(|&&v| row[column(v)].is_finite()).count();
+                let rank = (2 * preceding + members + 1) as f64 / 2.;
+                for &v in run {
+                    let j = column(v);
+                    if row[j].is_finite() {
+                        self.common[j / 64] |= 1 << (j % 64);
+                        self.ry[j] = rank;
+                    }
+                }
+                preceding += members;
+            }
+            k = end;
+        }
+        if preceding < 2 {
+            return f64::NAN;
+        }
+        // Both stable score sorting and the final correlation use column order.
+        self.x.clear();
+        self.y.clear();
+        for (block, &bits) in self.common.iter().enumerate() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                let j = block * 64 + remaining.trailing_zeros() as usize;
+                self.x.push(row[j]);
+                self.y.push(self.ry[j]);
+                remaining &= remaining - 1;
+            }
+        }
+        super::rank_in_place(&mut self.x, &mut self.ids, &mut self.radix, false);
+        super::correlation(&self.x, &self.y)
+    }
+}
+
+#[test]
+fn packed_order_capacity_and_ties() {
+    for n in [0, 1, 5929, 32768, 32769] {
+        let mut y = vec![0.; 2 * n];
+        y[n..].fill(f64::NAN);
+        let panel = Panel {
+            x: &y,
+            y: &[],
+            mask: &[],
+            t: 2,
+            n,
+        };
+        let cached = CachedReturnOrder::new(panel);
+        match &cached.storage {
+            OrderStorage::Packed(words) => {
+                assert!(n <= 32768);
+                assert_eq!(std::mem::size_of_val(words.as_slice()), 4 * (n + 1));
+                assert_eq!(usize::from(words[0]), n);
+                assert_eq!(words[n + 1], 0);
+                for (j, &word) in words[1..1 + n].iter().enumerate() {
+                    assert_eq!(usize::from(word & !TIE), j);
+                    assert_eq!(word & TIE != 0, j > 0);
+                }
+            }
+            OrderStorage::Wide(_) => assert!(n > 32768),
+        }
+        let scores: Vec<_> = (0..2 * n).map(|j| j as f64).collect();
+        let old = rank_ic_ordered(&scores, &return_order(panel));
+        assert!(
+            cached
+                .rank_ic(&scores)
+                .iter()
+                .zip(old)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 }
 
 /// Daily rank IC against pre-sorted returns; equals `ic(.., rank=true)` bit for bit.
@@ -262,47 +436,7 @@ pub fn rank_ic_ordered(scores: &[f64], returns: &ReturnOrder) -> Vec<f64> {
             let count = returns.counts[day] as usize;
             let order = &returns.order[day * n..day * n + count];
             let tied = &returns.tied[day * n..day * n + count];
-            s.present.clear();
-            s.present.resize(n, false);
-            s.ry.resize(n, 0.);
-            // Common columns: finite score and a ranked return (mask already applied).
-            let mut common = 0usize;
-            for &j in order {
-                let j = j as usize;
-                let keep = row[j].is_finite();
-                s.present[j] = keep;
-                common += usize::from(keep);
-            }
-            // Average ranks over runs of equal returns, counting common columns only.
-            let (mut k, mut preceding) = (0, 0usize);
-            while k < count {
-                let mut end = k + 1;
-                while end < count && tied[end] {
-                    end += 1;
-                }
-                let members = order[k..end]
-                    .iter()
-                    .filter(|&&j| s.present[j as usize])
-                    .count();
-                let rank = (2 * preceding + members + 1) as f64 / 2.;
-                for &j in &order[k..end] {
-                    s.ry[j as usize] = rank;
-                }
-                preceding += members;
-                k = end;
-            }
-            s.x.clear();
-            s.y.clear();
-            if common > 0 {
-                for (j, &value) in row.iter().enumerate() {
-                    if s.present[j] {
-                        s.x.push(value);
-                        s.y.push(s.ry[j]);
-                    }
-                }
-                super::rank_in_place(&mut s.x, &mut s.ids, &mut s.radix, false);
-            }
-            super::correlation(&s.x, &s.y)
+            s.rank_ic(row, order, |j| j as usize, |k| tied[k])
         })
         .collect()
 }
