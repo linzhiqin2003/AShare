@@ -379,3 +379,34 @@ def test_first_year_complete_when_base_day_in_previous_year():
     t = build(c)
     assert not t["monthly"]["first_partial"]
     assert not t["yearly"][0]["partial"]
+
+
+@pytest.mark.parametrize("industry", [True, False])
+@pytest.mark.parametrize("sparse", [True, False])
+def test_sampled_marks_match_full_report_without_reading_all_columns(industry, sparse):
+    # P-051：首段缺价、连续长停牌、跨采样日恢复、末日缺价。
+    case = make_case(T=302, N=16, every=1, pick=8, blocked=False)
+    close = case["market"].close.copy()
+    close[:90, 0] = np.nan
+    close[3:299, 2:5] = np.nan
+    close[-1, ::2] = np.nan
+    market = dataclasses.replace(case["market"], close=close)
+    config = dataclasses.replace(
+        case["config"], record_positions="sparse" if sparse else True
+    )
+    result = panelbt.run(market, case["targets"], case["costs"], config)
+    case.update(market=market, result=result, config=config)
+    full = build(case, industry=industry, extras=True)
+
+    class CloseView:
+        def __array__(self, *args, **kwargs):
+            pytest.fail("简版报告不应展开整张收盘价矩阵")
+
+        def __getitem__(self, key):
+            return close[key]
+
+    case["market"] = SimpleNamespace(
+        **(vars(market) | {"close": CloseView(), "shape": market.shape})
+    )
+    brief = build(case, industry=industry, extras=False)
+    assert brief == {k: full[k] for k in brief}
