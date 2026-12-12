@@ -34,7 +34,7 @@ from .paper_api import router as paper_router
 from .preferences import Preferences
 from .preferences import routes as preference_routes
 from .runner import Manager, configure_logging
-from .storage import Store, dumps
+from .storage import EVENT_PAGE, Store, dumps
 
 LOG = logging.getLogger("ashare.platform")
 STATIC = Path(__file__).parent / "static"
@@ -389,18 +389,25 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
 
     @app.get("/api/jobs/{job}/events")
     async def events(job: str, request: Request, after: int = Query(0, ge=0)):
-        if store.job(job) is None:
-            raise HTTPException(404, "没有找到这次运行")
         try:
             after = max(after, int(request.headers.get("last-event-id", "0")))
         except ValueError:
-            raise HTTPException(422, "事件序号不正确") from None
+            after = -1
+        # 先保留未知任务的 404 优先级。错误游标不能传给 SQLite，也不必读取事件。
+        max_id = (1 << 63) - 1
+        valid = 0 <= after <= max_id
+        status, first = await asyncio.to_thread(
+            store.poll_events, job, after if valid else max_id
+        )
+        if status is None:
+            raise HTTPException(404, "没有找到这次运行")
+        if not valid:
+            raise HTTPException(422, "事件序号不正确")
 
-        async def stream():
+        async def stream(state, batch):
             cursor = after
             idle = 0
             while not await request.is_disconnected():
-                batch = await asyncio.to_thread(store.events, job, cursor)
                 for event in batch:
                     cursor = event["id"]
                     yield f"id: {cursor}\ndata: {dumps(event)}\n\n"
@@ -411,16 +418,18 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
                         "interrupted",
                     ):
                         return
-                current = await asyncio.to_thread(store.job, job)
-                if not batch and current["status"] != "running":
-                    return
-                idle += 1
-                if idle % 40 == 0:
-                    yield ": heartbeat\n\n"
-                await asyncio.sleep(0.25)
+                # 已积压一整页时直接续读，只有追上写入端之后才轮询等待。
+                if len(batch) < EVENT_PAGE:
+                    if state != "running":
+                        return
+                    idle += 1
+                    if idle % 40 == 0:
+                        yield ": heartbeat\n\n"
+                    await asyncio.sleep(0.25)
+                state, batch = await asyncio.to_thread(store.poll_events, job, cursor)
 
         return StreamingResponse(
-            stream(),
+            stream(status, first),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
