@@ -58,6 +58,11 @@ A 股量化研究框架。方案见 `docs/DESIGN.md`，改设计先改它，再�
   - **P-043..045**（`3352d91`）：`portopt-core` 批量滚动描述符、批量暴露、行主序增量特质矩、正交行业压缩 SVD 特质方差与因子协方差 + 并行 `ModelCache`（真实全历史 4,846d × 5,929 股无缓存 19.97 s、含落盘 24.02 s，600d 含缓存 6.96×，精度 ≤ 3e-15）
   - **外部独立体检**（`64301f2`、`docs/RECON_RQALPHA.md`）：隔离 `.cache/rqalpha-venv`（RQAlpha 6.5.1）在本地真实 5 年 A 股 6 场景精确对账（1,379/1,379 匹配、0 股/0 元差、净值差 ≤ 0.005 bps；同数据纯内存速度实测 `panelbt` 单次快 7,800×–9,300×、100 组批量快 47,000×–81,000×）
   - **研究→模拟盘闭环 P3**（`e38b8eb`、`docs/PAPER_OPS.md`）：`paperbroker-core` 接入 `tradecore` 定点费用/整手/红利税，新增 `--callable` 自定义策略、`LiveSource` 活跃监控列表剪枝、`carry_blocked` 未成交顺延与 `daily reconcile` 影子回测四项归因（三日精确对账 0.0000 未解释差额）
-  - **全量验证**：`ruff`、`cargo fmt/clippy --locked`、40 Rust + **7,333 pytest**（0 失败）+ 306 web 全绿；尚未推送远程
+  - **全量验证**：`ruff`、`cargo fmt/clippy --locked`、40 Rust + **7,333 pytest**（0 失败）+ 306 web 全绿；已过 Linux `ci-local` 4/4 并推送 `origin/main`（`5610ff6`）
+- 2026-12-12 第五轮全链路无损内存优化（P-046..P-049，详见 `docs/PERF_LOG.md`，100% 逐位一致、无时间回退且普遍提速 1.6×–22.5×）：
+  - **P-046（`ashare.data`）**：惰性 SQLite 清单前缀扫描 + `clonefile`/WAL 快照固定，`ad.open()` 峰值 RSS `294.4 → 90.5 MB`（−69.3%）、耗时 `208.1 → 15.2 ms`（13.7×）
+  - **P-047（`ashare.risk`）**：零拷贝 mmap `PanelView` + `_CastView` + `int8/int16` 行业表 + 分块 `adjusted_returns`，600d 风险模型峰值 RSS `3,212.6 → 697.4 MB`（−78.3%，初始化 −91.9% / 22.5×）
+  - **P-048（`ashare.platform` / `report`）**：零拷贝滞后 IC、256 行分块 Rust `ts_ffill`、窗口稀疏公司行为、向量化 `TradesTable` 与活跃列 `mark`/归因；4 变体研究峰值 `2,481.9 → 1,875.9 MB`（−24.4%，1.61×），`tearsheet_extras` `1,261.5 → 766.3 MB`（−39.3%，2.43×）
+  - **P-049（`panelbt`）**：批量未写日平面零字节标量广播（K=1000 缓冲 `930.8 → 377.7 MB` −59.4%）、`run_batch_summary` 单序列 `SummaryClose`（500k×1 K=32 增量峰值 19.8 MB）、可选 CSR `Config.record_positions="sparse"`（`SparsePositions` + v3 归档，接入 `report`/`platform`，19 年全市场持仓 `219.2 → 3.86 MB` −98.2% 且回测提速 2.76×）；尚未推送远程
 - 机器资源：派 Codex 一律 `nice -n 15 taskpolicy -b`，重任务最多同时 2 个，全量测试同一时间只跑一组；卡顿时跑 `~/.local/bin/calm-agents`
-- 下一步：P4 模拟盘常驻与实盘时段联调、公开因子库（Alpha158 / Alpha101 / 国泰君安 191）批量实盘数据复现、内存占用进一步瘦身
+- 下一步：P4 模拟盘常驻与实盘时段联调、公开因子库（Alpha158 / Alpha101 / 国泰君安 191）批量实盘数据复现

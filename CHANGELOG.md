@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-12（第五轮全链路无损内存优化 P-046..P-049）
+- **P-046（`ashare.data` 惰性 SQLite 清单与前缀扫描）**：`Manifest` 改为按需主键前缀范围扫描，避免 `ad.open()` 启动时全量反序列化 87,785 行分区元信息；`Store.open_reader` / `Manifest.pin_reader()` 用 `clonefile`/`FICLONE`/WAL 事务固定一致性快照并保持插入序。真实 `data/cn` 启动峰值 RSS `294.4 → 90.5 MB`（**−69.3%**）、耗时 `208.1 → 15.2 ms`（**13.7×**），期货组合构建提速 **3.73×**。
+- **P-047（`ashare.risk` 零拷贝 mmap 面板与低峰值初始化）**：新增零拷贝 `PanelView` 与 `_CastView` 惰性窗口转型、行业码 `int8/int16` 紧凑查找表、分块 `adjusted_returns` 与连续批量视图。600 日风险模型初始化峰值 RSS **`3,212.6 → 261.4 MB`（−91.9%）**，全程峰值 **`3,212.6 → 697.4 MB`（−78.3%，省 2.52 GB）**，总耗时 `3,714.7 → 1,602.2 ms`（**2.32×**），输出逐位一致。
+- **P-048（`ashare.platform` 与 `ashare.report` 内存瘦身与分块计算）**：`rank_ic` 零拷贝滞后视图、`_compute_ic_inputs` 改为 256 行分块调用 Rust `panelops.ts_ffill`（消除 438 MB 全矩阵临时分配且快 23.2%）、原地 `industry_l1`、`WindowPanel.corporate_actions()` 窗口稀疏直通、`build_tearsheet`/`extras.py` 向量化消费 `TradesTable` 与仅活跃列 `mark`/`contributions`/`concentration`。4 变体研究峰值 **`2,481.9 → 1,875.9 MB`（−24.4%，省 606 MB，快 1.61×）**，`tearsheet_extras` 峰值 **`1,261.5 → 766.3 MB`（−39.3%，快 2.43×）**。
+- **P-049（`panelbt` 零字节广播平面、流式摘要缓冲与 CSR 稀疏持仓）**：`run_batch_packed` 对全局未写入日平面返回只读 0 字节标量广播视图（K=1000 持有结果缓冲 `930.8 → 377.7 MB`，**−59.4%**）；`run_batch_summary` 切换为单序列 `SummaryClose`（50 万行 K=32 4 线程峰值增量仅 19.8 MB）；新增可选 `Config.record_positions="sparse"`（CSR `SparsePositions`、v3 归档与 `Stepper` 快照兼容）并直接接入 `ashare.report.build_tearsheet` 与平台回测引擎（19 年全市场持仓 `219.2 → 3.86 MB` **−98.2%** 且单次回测提速 **2.76×**；5 年 `tearsheet_extras` 开稀疏持仓峰值降至 **703.7 MB / −44.2%**）。
+- **一致性与验证**：真实 `data/cn` 7/7 场景输出 SHA-256 100% 逐位一致；无性能回退（主要路径提速 1.61×–22.5×）；详见 `docs/PERF_LOG.md`。
+
 ## 2026-12-12（第四轮性能攻坚 P-038..P-045 + RQAlpha 外部独立对账 + 模拟盘 P3 闭环）
 - **平台行情复用与批量摘要（PR #6，P-038..P-039）**：平台回测工作进程按 `(窗口, trade_at)` 复用已校验 `Market`（变体回测 **6.9×**）；`panelbt.run_batch_summary` 逐日结算时流式累计回撤与收益和（永续批量 **1.26×**），保持双遍方差顺序与逐位一致。
 - **第四轮全链路非高频性能攻坚（P-040..P-045，详见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-040..P-045`）**：

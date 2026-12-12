@@ -204,7 +204,13 @@ def test_p027_run_batch_packed_matches_single_run_bitwise(threads):
         rules=bt.Rules(fill_time="open", stop_loss=0.06, max_hold=15),
     )
     batch = bt.run_batch(m, plans, costs, cfg, threads=threads)
-    assert batch.nav.flags.c_contiguous and batch.n_blocked_buy.flags.c_contiguous
+    # Written daily planes stay C-contiguous; P-049 maps globally unwritten planes
+    # (here n_blocked_buy, since can_buy is all True) to read-only (0, 0) views.
+    assert batch.nav.flags.c_contiguous and batch.tax.flags.c_contiguous
+    assert (
+        batch.n_blocked_buy.strides == (0, 0)
+        and not batch.n_blocked_buy.flags.writeable
+    )
     assert batch.margin_call.dtype == np.bool_ and batch.n_blocked_buy.dtype == np.int64
     for k, plan in enumerate(plans):
         single = bt.run(m, plan, costs, cfg)

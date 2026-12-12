@@ -2,6 +2,19 @@
 
 每一项优化一条：改了什么、手段、改动前后的配对计时、一致性结论、对应提交。试过放弃的也记。发现不合理时按提交回滚。计时条件写在每条里；忙机上的数字只看相对关系，正式数字等空闲机器上重测。
 
+## 第五轮全链路无损内存优化（2026-12-12，基于 `5610ff6`）
+
+本轮围绕四条子系统（`ashare.data`、`ashare.risk`、`ashare.platform`/`ashare.report`、`panelbt` Rust 内核）实施全链路 **100% 逐位无损**内存优化（P-046..P-049），所有测量均在 Apple M5 Pro（15 核 / 24 GB / macOS arm64）以独立子进程 3 轮中位数对比真实 `data/cn`（4,846 × 5,929）的 OS 峰值 RSS（`ru_maxrss`）、常驻 RSS（`ps -o rss=`）与墙钟耗时，7/7 核心场景输出 SHA-256 逐位一致：
+
+| 编号 | 做了什么 | 实测对比（`5610ff6` → 优化后，真实 `data/cn`） | 一致性与回归守卫 | 提交 |
+|---|---|---|---|---|
+| **P-046** | `ashare.data` 惰性 SQLite 清单读取（主键前缀范围扫描替代启动全量反序列化 87,785 行）+ `clonefile`/`FICLONE`/WAL 事务固定读写视图 | `ad.open()` 峰值 RSS **`294.4 → 90.5 MB`（−69.3%）**、耗时 **`208.1 → 15.2 ms`（13.7×）**；全流程 `data_open` 峰值 `320.3 → 136.5 MB`（−57.4%）、耗时 `312.1 → 75.6 ms`（**4.1×**）；`futures_20p` 构建提速 **3.73×**（`2,041.7 → 547.8 ms`） | 100% 逐位一致（`9d72be06d1c53f8a`）；`test/data/test_manifest_lazy.py` | `81df7cc` |
+| **P-047** | `ashare.risk` 零拷贝 mmap `PanelView`、`_CastView` 惰性切片、`int8/int16` 紧凑行业查找表、分块 `adjusted_returns` 与连续批量视图 | 600 日模型全初始化峰值 RSS **`3,212.6 → 697.4 MB`（−78.3%，省 2.52 GB）**（初始化阶段 `3,212.6 → 261.4 MB` **−91.9%**）、常驻 `1,164.1 → 356.8 MB`（−69.3%）；总耗时 `3,714.7 → 1,602.2 ms`（**2.32×**，初始化 **22.5×**、600 日计算本身再快 5.4%） | 100% 逐位一致（`5a5fbc4f8a1d5002`）；`test/risk/test_risk_memory_parity.py` | `1496358` |
+| **P-048** | `ashare.platform`/`report` 零拷贝错位 `rank_ic`、256 行分块 Rust `ts_ffill`、原地 `industry_l1`、`WindowPanel.corporate_actions()`、向量化 `TradesTable` 与仅活跃列 `mark`/`contributions`/`concentration` | `platform_research_4v` 峰值 **`2,481.9 → 1,875.9 MB`（−24.4%，省 606 MB）**、耗时 `1,846.5 → 1,149.5 ms`（**1.61×**）；`platform_backtest` 峰值 `2,018.2 → 1,814.2 MB`（−10.1%；重建带 `corporate_actions.npz` 面板后可再省 ~438 MB）、耗时 `1,380.2 → 700.6 ms`（**1.97×**）；`tearsheet_extras` 峰值 **`1,261.5 → 766.3 MB`（−39.3%）**、耗时 `621.1 → 255.9 ms`（**2.43×**） | 100% 逐位一致；`test/platform/test_platform_memory_parity.py` | `50358fa`、`a05f038`、`b108bfb` |
+| **P-049** | `panelbt` 全局未写入日平面零字节标量广播、`run_batch_summary` 单序列 `SummaryClose` 缓冲（较旧版省 33× 临时缓冲）、可选 CSR `Config.record_positions="sparse"`（`SparsePositions` + v3 归档 + 快照恢复）并接入 `report`/`platform` | `panelbt_batch_k1000` 持有结果缓冲 **`930.8 → 377.7 MB`（−59.4%，省 553 MB）**、耗时持平（`72.0 → 72.5 ms`）；19 年全市场（4,846×5,929）持仓缓冲 **`219.2 → 3.86 MB`（−98.2%，56.8×）** 且单次回测反快 **2.76×**（`19.63 → 7.12 ms`）；5 年 `tearsheet_extras` 开稀疏持仓峰值降至 **`703.7 MB`（−44.2%）** / **`245.2 ms`（2.53×）**；50 万行瘦高 `run_batch_summary`（K=32, 4 线程）增量峰值仅 **19.8 MB** / **64.0 ms** | 100% 逐位一致；`test/test_panelbt_memory_opt.py` + `test_tearsheet_sparse_positions_matches_dense_json` | `62a5ddc`、`a05f038` |
+
+> **时间开销结论**：无任何性能回退。除 `panelbt_batch_k1000` 耗时持平（±1–3% 波动内）外，其余 6 类端到端场景均因消除了 GB 级深拷贝、全表 JSON 反序列化与全市场零元素扫描而显著提速 **1.61×–22.5×**。
+
 ## 第四轮全链路非高频性能攻坚（2026-12-12，基于 `5d11cfb` / 合入 PR #6）
 
 本轮针对除高频撮合外的四处端到端瓶颈（`panelbt` 成交/持仓记录与公司行为准备、期货组合逐日换月驱动、全历史风险模型重建）实施 P-040..P-045 优化，均在 Apple M5 Pro（15 核 / 24 GB / macOS arm64）上以真实 `data/cn` 与 `data/cn/futures_panel` 实测并校验一致性：
