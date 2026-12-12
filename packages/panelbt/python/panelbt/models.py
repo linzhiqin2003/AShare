@@ -1411,7 +1411,29 @@ class Result:
             arrays.update({f"trades__{k}": v for k, v in columns.items()})
         arrays["metadata"] = np.array(json.dumps(meta, default=encode))
         arrays["format_version"] = np.array(version)
-        np.savez_compressed(path, **arrays)
+        if hasattr(path, "write"):
+            np.savez_compressed(path, **arrays)
+            return
+
+        # Never truncate a previous result if compression or publication fails.
+        import os
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+
+        name = os.fsdecode(path)
+        target = Path(name if name.endswith(".npz") else name + ".npz")
+        if target.is_symlink():
+            target = target.resolve()
+        stream = NamedTemporaryFile(dir=target.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                np.savez_compressed(stream, **arrays)
+            if target.exists():
+                temporary.chmod(target.stat().st_mode & 0o777)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @classmethod
     def from_npz(cls, path) -> Result:
