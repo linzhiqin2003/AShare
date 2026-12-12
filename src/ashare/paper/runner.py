@@ -98,7 +98,7 @@ class LiveRunner:
         if targets and set(targets["weights"]) - broker.symbol_ids.keys():
             raise ValueError("目标组合含未注册证券")
         self.monitor = Monitor(clock)
-        state = json.loads(broker.dump())
+        state = broker.session_state()
         self.phase = state["phase"]
         self.metadata_day = self.auction_day = self.target_day = ""
         self.settled_day = str(state["settled_day"])
@@ -137,7 +137,7 @@ class LiveRunner:
             raise SourceError(f"内核拒绝 {operation}: {','.join(reasons)}")
 
     def _session(self, day: str, phase: str) -> None:
-        state = json.loads(self.broker.dump())
+        state = self.broker.session_state()
         if state["day"] == int(day) and state["phase"] == phase:
             self.phase = phase
             return
@@ -148,7 +148,7 @@ class LiveRunner:
 
     def _drain(self) -> None:
         self.broker.events()
-        day = self.broker.account()["day"]
+        day = self.broker.session_state()["day"]
         self.events = [e for e in self.broker.history if e["day"] == day]
         journal = self.broker.journal
         if journal is not None:
@@ -464,7 +464,7 @@ class LiveRunner:
             return
         self.last_target = self.clock.monotonic()
         if self.order_handler is not None:
-            self.order_handler(json.loads(self.broker.dump())["quotes"])
+            self.order_handler(self.broker.quote_snapshot())
             self._drain()
             return
         results = self.broker.target_weights(
@@ -504,7 +504,7 @@ class LiveRunner:
             and now.time().replace(tzinfo=None) >= self.schedule.table.preopen
             and self.settled_day != day
         ):
-            state = json.loads(self.broker.dump())
+            state = self.broker.session_state()
             if (
                 state["day"] not in (0, int(day))
                 and state["day"] != state["settled_day"]
@@ -513,7 +513,7 @@ class LiveRunner:
                 self.metadata(previous)
                 self.finish(previous, now, catch_up=True)
             limits = self.metadata(day)
-            new_day = json.loads(self.broker.dump())["day"] != int(day)
+            new_day = self.broker.session_state()["day"] != int(day)
             if new_day:
                 self._session(day, "preopen")
             self._catch_actions(day)
@@ -924,7 +924,7 @@ class PluginRunner:
     def _advance(self, now):
         phase = self.schedule.phase(now)
         if self.paper:
-            state = self.paper.account()
+            state = self.paper.session_state()
             if state["day"] != int(self.day) or state["phase"] != phase:
                 if not self.paper.session(timestamp(now), int(self.day), phase)[
                     "accepted"

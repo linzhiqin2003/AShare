@@ -102,6 +102,11 @@ the exchange calendar and session table. A fixed UTC offset (default +08:00) map
 
 Public operations: `feed`, `order`, `cancel`, `session`, `target_weights`,
 `transfer`, `settle`, `account`, `events`, `dump`, `checkpoint`, `close`.
+For polling, `session_state()` returns a detached dictionary of `day`, `time`,
+`phase` and `settled_day`. `quote_snapshot()` returns a list indexed by symbol ID,
+with an independent 18-integer row or `None` per symbol. Each query reflects its
+own call time. Use `dump()` when a single snapshot of the entire state is needed.
+
 `apply()` additionally accepts raw fixed-point event dictionaries. `target_weights`
 retains compatible resting orders, submits sells before buys, and distributes available buying power proportionally across shortfalls. Protection defaults to the visible touch plus/minus two ticks and is configurable.
 Unlisted symbols target zero; buys use currently available cash and never assume

@@ -96,6 +96,27 @@ impl BrokerCore {
     fn account(&self) -> String {
         self.engine.account().to_string()
     }
+    fn session_state(&self) -> String {
+        let s = &self.engine.state;
+        serde_json::json!({
+            "day":s.day,
+            "time":s.time,
+            "phase":s.phase,
+            "settled_day":s.settled_day,
+        })
+        .to_string()
+    }
+    fn quote_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        // Copy the rows directly to Python lists while the engine is borrowed.
+        pyo3::types::PyList::new(
+            py,
+            self.engine
+                .state
+                .quotes
+                .iter()
+                .map(|row| row.as_ref().map(|q| q.as_slice())),
+        )
+    }
     fn events(&mut self) -> String {
         serde_json::to_string(&self.engine.drain()).expect("integer events")
     }

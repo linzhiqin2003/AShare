@@ -218,7 +218,7 @@ class Broker:
         result = self.apply(
             dict(
                 type="append",
-                time=time if time is not None else json.loads(self.dump())["time"],
+                time=time if time is not None else self.session_state()["time"],
                 instruments=[self._instrument(s) for s in symbols],
             )
         )
@@ -520,6 +520,14 @@ class Broker:
             if e["seq"] > after:
                 events[e["seq"]] = e
         return [events[key] for key in sorted(events)]
+
+    def session_state(self) -> Event:
+        """Return day, time, phase and settled_day as of this call."""
+        return json.loads(self._core.session_state())
+
+    def quote_snapshot(self) -> list[list[int] | None]:
+        """Copy the latest rows in symbol ID order, with None for missing quotes."""
+        return self._core.quote_snapshot()
 
     def dump(self) -> bytes:
         """Return canonical deterministic state bytes (excluding the output queue)."""
