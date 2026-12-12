@@ -90,8 +90,10 @@ def execution_targets(signal, *, t=None, lag=1, tail="drop", kind=None, validate
     kept = max(weights.shape[0] - lag, 0)
     if tail == "error" and not np.isnan(weights[kept:]).all():
         raise ValueError(f"最后 {lag} 行有信号，面板里没有对应的成交日")
-    shifted = np.full_like(weights, np.nan)
-    shifted[lag:] = weights[:kept]
+    # 先转换可成交的前缀，再仅移动稀疏行号，避免复制整张面板。
     return panelbt.Targets.from_dense(
-        shifted, kind=kind or "weights", validate=validate
+        weights[:kept],
+        kind=kind or "weights",
+        validate=validate,
+        first_day=lag if kept else 0,
     )

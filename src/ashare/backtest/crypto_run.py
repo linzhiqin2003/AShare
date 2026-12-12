@@ -41,13 +41,15 @@ def simulate(m, targets, *, kind, allow_tier_exceeded, record_trades, roll_befor
     config = replace(m.config, carry_blocked=False) if daily else m.config
     if record_trades is not None:
         config = replace(config, record_trades=record_trades)
+    bar_ms = getattr(m, "bar_ms", HOUR)
     diag = copy.deepcopy(m.diagnostics)
     diag.update(
         valid=True,
         unrealized=[],
         rolls=[],
         roll_overlap_events=0,
-        periods_per_year=8760,
+        bar_ms=int(bar_ms),
+        periods_per_year=int(365 * (DAY // bar_ms)),
         daily_periods_per_year=365,
         carry_blocked=config.carry_blocked,
     )

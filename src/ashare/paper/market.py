@@ -103,7 +103,7 @@ def normalize(
 def corporate_actions(
     records: list[dict], symbols: list[str], ex_date: str
 ) -> list[dict]:
-    """只采用实施且除权日匹配的记录；按税前现金额建模，税务处理留给 P3。"""
+    """只采用实施且除权日匹配的记录；传入税前每股现金额，由券商内核按账户税率扣缴。"""
     from fractions import Fraction
 
     combined: dict[str, tuple[Decimal, Fraction]] = {}

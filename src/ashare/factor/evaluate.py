@@ -487,7 +487,8 @@ class FactorEvaluator:
             market = market.market
         elif market is None:
             market = panelbt.Market(
-                **market_inputs(self.panel, self.exec), validate=True
+                **market_inputs(self.panel, self.exec, sparse_actions=True),
+                validate=True,
             )
         if market is not None and market.shape == self.shape:
             from ..labels import EXEC_PRICES

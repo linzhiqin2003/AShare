@@ -28,13 +28,13 @@ from .backtest.api import router as backtest_router
 from .benchmarks import Benchmarks
 from .compare import router as compare_router
 from .config import CHOICES, expand_settings, platform_dir
-from .holdings import Holdings
+from .holdings import Holdings, HoldingsUnavailable
 from .language import ExpressionError, completions, parse, suggested_name
 from .paper_api import router as paper_router
 from .preferences import Preferences
 from .preferences import routes as preference_routes
 from .runner import Manager, configure_logging
-from .storage import Store, dumps
+from .storage import EVENT_PAGE, Store, dumps
 
 LOG = logging.getLogger("ashare.platform")
 STATIC = Path(__file__).parent / "static"
@@ -182,6 +182,8 @@ class TabRequest(BaseModel):
 
 
 def create_app(root=None, *, data_root=None, manager_factory=Manager, access=None):
+    from ashare.paths import DataLocationError
+
     store = Store(root or platform_dir())
     configure_logging(store.root)
     manager = manager_factory(store, data_root=data_root)
@@ -223,6 +225,11 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
+    @app.exception_handler(DataLocationError)
+    async def data_location_error(request, error):
+        LOG.warning("data_location_unavailable: %s", error)
+        return JSONResponse({"message": "数据位置不可用"}, 503)
+
     @app.exception_handler(ExpressionError)
     async def expression_error(request, error):
         return JSONResponse(error.detail(), 422)
@@ -254,6 +261,8 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
                 dates = ashare.data.open(data_root).panel([]).dates
                 day = str(dates[-1])
                 metadata["date"] = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+            except DataLocationError:
+                raise
             except (FileNotFoundError, ValueError, RuntimeError):
                 metadata["date"] = None
             metadata["at"] = time.monotonic()
@@ -380,18 +389,25 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
 
     @app.get("/api/jobs/{job}/events")
     async def events(job: str, request: Request, after: int = Query(0, ge=0)):
-        if store.job(job) is None:
-            raise HTTPException(404, "没有找到这次运行")
         try:
             after = max(after, int(request.headers.get("last-event-id", "0")))
         except ValueError:
-            raise HTTPException(422, "事件序号不正确") from None
+            after = -1
+        # 先保留未知任务的 404 优先级。错误游标不能传给 SQLite，也不必读取事件。
+        max_id = (1 << 63) - 1
+        valid = 0 <= after <= max_id
+        status, first = await asyncio.to_thread(
+            store.poll_events, job, after if valid else max_id
+        )
+        if status is None:
+            raise HTTPException(404, "没有找到这次运行")
+        if not valid:
+            raise HTTPException(422, "事件序号不正确")
 
-        async def stream():
+        async def stream(state, batch):
             cursor = after
             idle = 0
             while not await request.is_disconnected():
-                batch = await asyncio.to_thread(store.events, job, cursor)
                 for event in batch:
                     cursor = event["id"]
                     yield f"id: {cursor}\ndata: {dumps(event)}\n\n"
@@ -402,26 +418,29 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
                         "interrupted",
                     ):
                         return
-                current = await asyncio.to_thread(store.job, job)
-                if not batch and current["status"] != "running":
-                    return
-                idle += 1
-                if idle % 40 == 0:
-                    yield ": heartbeat\n\n"
-                await asyncio.sleep(0.25)
+                # 已积压一整页时直接续读，只有追上写入端之后才轮询等待。
+                if len(batch) < EVENT_PAGE:
+                    if state != "running":
+                        return
+                    idle += 1
+                    if idle % 40 == 0:
+                        yield ": heartbeat\n\n"
+                    await asyncio.sleep(0.25)
+                state, batch = await asyncio.to_thread(store.poll_events, job, cursor)
 
         return StreamingResponse(
-            stream(),
+            stream(status, first),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     @lru_cache(maxsize=64)
     def cached_series(run, view):
-        arrays = store.series(run)
-        if arrays is None:
-            raise HTTPException(404, "结果尚未就绪")
-        return dumps(plot_payload(arrays, view)).encode()
+        with store.open_series(run) as arrays:
+            if arrays is None:
+                raise HTTPException(404, "结果尚未就绪")
+            payload = plot_payload(arrays, view)
+        return dumps(payload).encode()
 
     @app.get("/api/runs/{run}/series")
     def series(
@@ -448,7 +467,10 @@ def create_app(root=None, *, data_root=None, manager_factory=Manager, access=Non
         compare: bool = False,
         search: str = Query("", max_length=100),
     ):
-        result = holdings.read(run, date, compare=compare, search=search)
+        try:
+            result = holdings.read(run, date, compare=compare, search=search)
+        except HoldingsUnavailable as exc:
+            raise HTTPException(503, str(exc)) from exc
         if result is None:
             raise HTTPException(404, "结果尚未就绪")
         return result

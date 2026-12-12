@@ -96,10 +96,21 @@ def test_parallel_variants_bitwise_equal_serial(
         barrier.wait(60)
         return real(*args, **kwargs)
 
+    from ashare.platform import analysis
+
+    ic_calls = []
+    rank_ic = analysis._lagged_ic
+
+    def count_ic(*args):
+        ic_calls.append(1)
+        return rank_ic(*args)
+
+    monkeypatch.setattr(analysis, "_lagged_ic", count_ic)
     monkeypatch.setattr(runner, "run_variant", gated)
     parallel = _compute(data_root, tmp_path, 4)
     # 窗口：4 个变体同时进了统计（共享的 IC 输入缓存、诊断缓存被并发读写）。
     assert not barrier.broken and len(set(entered)) == 4
+    assert len(ic_calls) == 4  # 两个信号 × 两个窗口，行业中性化设置不影响 IC。
     for (summary, arrays), a, b in zip(direct, serial, parallel, strict=True):
         assert a["summary"] == b["summary"] == summary
         _bitwise(a["arrays"], arrays)
@@ -283,3 +294,34 @@ def test_parked_at_helper_sees_lock_waits():
     wait_for(lambda: parked_at(worker, target, "with lock:"))
     lock.release()
     assert worker.get() == 1
+
+
+def test_holdings_queue_caps_bytes_and_admits_oversized_job_alone(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    gate = threading.Event()
+    entered = threading.Event()
+    monkeypatch.setattr(storage, "_HOLDINGS_BYTES", 32)
+    store = Store(tmp_path)
+
+    def write(path, arrays):
+        entered.set()
+        assert gate.wait(10)
+        path.write_bytes(b"ok")
+
+    monkeypatch.setattr(storage, "write_archive", write)
+    store._write_holdings_later("one", {"data": np.ones(8)})
+    assert entered.wait(5)
+    with ThreadPoolExecutor(1) as pool:
+        second = pool.submit(store._write_holdings_later, "two", {"data": np.ones(1)})
+        try:
+            assert not store.wait_holdings("one", timeout=0)
+            assert store._pending_bytes == 64 and not second.done()
+        finally:
+            gate.set()
+        second.result(timeout=5)
+    store.close()
+    assert not store._pending_bytes
+    assert (tmp_path / "holdings/two.npz").is_file()

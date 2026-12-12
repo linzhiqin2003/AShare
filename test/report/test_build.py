@@ -98,6 +98,20 @@ def test_rebalance_unfilled_counts_names(case, ts):
     assert sum(rb["unfilled"] for rb in ts["rebalances"]) > 0  # 用例确实覆盖到了未成交
 
 
+def test_later_fills_across_rebalances():
+    case = make_case(T=60, every=2)
+    rebalances = build(case)["rebalances"]
+    days = [*case["targets"].days, len(case["dates"])]
+    trades = case["result"].trades
+    assert sum(rb["unfilled"] > 0 for rb in rebalances) > 1
+    for rb, day, next_day in zip(rebalances, days[:-1], days[1:], strict=True):
+        traded_symbols = {
+            case["symbols"][tr.col] for tr in trades if day < tr.day < next_day
+        }
+        expected = sum(u["symbol"] in traded_symbols for u in rb["unfilled_detail"])
+        assert rb["unfilled_filled_before_next_rebalance"] == expected
+
+
 def test_holdings_latest(case, ts):
     pos = case["result"].positions[-1]
     assert len(ts["holdings_latest"]) == int((pos > 0).sum())
@@ -259,14 +273,16 @@ def test_rejects_futures(case):
         )
 
 
-def test_rejects_cash_flows(case):
+def test_supports_cash_flows(case):
     cf = np.zeros(len(case["dates"]))
     cf[5] = 1000.0
     res = dataclasses.replace(case["result"], cash_flow=cf)
-    with pytest.raises(ReportError, match="资金进出"):
-        build_tearsheet(
-            res, case["market"], case["targets"], case["dates"], case["symbols"]
-        )
+    ts = build_tearsheet(
+        res, case["market"], case["targets"], case["dates"], case["symbols"]
+    )
+    assert ts["cashflow"] is not None
+    assert ts["cashflow"]["summary"]["total_deposits"] == 1000.0
+    assert len(ts["cashflow"]["daily"]["equity"]) == len(case["dates"])
 
 
 def test_rejects_batch_and_misaligned(case):
@@ -363,3 +379,34 @@ def test_first_year_complete_when_base_day_in_previous_year():
     t = build(c)
     assert not t["monthly"]["first_partial"]
     assert not t["yearly"][0]["partial"]
+
+
+@pytest.mark.parametrize("industry", [True, False])
+@pytest.mark.parametrize("sparse", [True, False])
+def test_sampled_marks_match_full_report_without_reading_all_columns(industry, sparse):
+    # P-051：首段缺价、连续长停牌、跨采样日恢复、末日缺价。
+    case = make_case(T=302, N=16, every=1, pick=8, blocked=False)
+    close = case["market"].close.copy()
+    close[:90, 0] = np.nan
+    close[3:299, 2:5] = np.nan
+    close[-1, ::2] = np.nan
+    market = dataclasses.replace(case["market"], close=close)
+    config = dataclasses.replace(
+        case["config"], record_positions="sparse" if sparse else True
+    )
+    result = panelbt.run(market, case["targets"], case["costs"], config)
+    case.update(market=market, result=result, config=config)
+    full = build(case, industry=industry, extras=True)
+
+    class CloseView:
+        def __array__(self, *args, **kwargs):
+            pytest.fail("简版报告不应展开整张收盘价矩阵")
+
+        def __getitem__(self, key):
+            return close[key]
+
+    case["market"] = SimpleNamespace(
+        **(vars(market) | {"close": CloseView(), "shape": market.shape})
+    )
+    brief = build(case, industry=industry, extras=False)
+    assert brief == {k: full[k] for k in brief}

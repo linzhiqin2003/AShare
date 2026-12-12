@@ -33,7 +33,7 @@ def read_state(directory: Path) -> dict:
         return report(broker, broker.history) | {"disk_bytes": disk_usage(directory)}
 
 
-OPS_COMMANDS = ("daily", "account", "install-schedule")
+OPS_COMMANDS = ("daily", "account", "install-schedule", "plugins")
 
 
 def main(argv: list[str] | None = None) -> None:

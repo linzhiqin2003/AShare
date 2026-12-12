@@ -2,7 +2,7 @@
 
 全部数值来自已有模块，这里只做接线：
 - 信号：平台表达式经 `analysis.evaluate_signal` 求值（截到验证期末，TEST 不进入计算）；
-- 选股：`ashare.portfolio.top_equal` 取信号最高的前 N 只等权，`to_targets` 转稀疏目标；
+- 选股：`ashare.portfolio.top_equal_targets` 取信号最高的前 N 只等权，直接生成稀疏目标；
 - 错位：`ashare.backtest.execution_targets`，信号日收盘后的目标在下一交易日成交；
 - 行情与规则：`ashare.backtest.market_inputs`、`boards`，A 股费用 `ASHARE.costs`（历年印花税、
   过户费）、整手 `ASHARE.config`，涨跌停与停牌由面板可买可卖掩码交给引擎；
@@ -23,7 +23,7 @@ from ashare.backtest import boards, execution_targets, iso_dates, market_inputs
 from ashare.backtest.market import MASKS, RULES
 from ashare.factor import groupbt
 from ashare.factor.groupbt.api import UNIVERSES
-from ashare.portfolio import to_targets, top_equal
+from ashare.portfolio import top_equal_targets
 from ashare.report import build_tearsheet
 from ashare.report.context import index_benchmark, industry_switch_date
 
@@ -36,8 +36,13 @@ INDEX_POOLS = {
     "csi500": "member_csi500",
     "csi1000": "member_csi1000",
 }
-BASE_FIELDS = ("close", "volume", "split", "cash_dividend", "delist", "is_listed")
+BASE_FIELDS = ("close", "volume", "delist", "is_listed")
 CONTEXT_FIELDS = ("industry", "is_suspended", "has_quote")
+
+
+def _has_actions(panel):
+    data = getattr(panel, "data", None)
+    return hasattr(data, "has_corporate_actions") and data.has_corporate_actions()
 
 
 class WindowPanel:
@@ -53,18 +58,33 @@ class WindowPanel:
             raise KeyError(name)
         return self.panel.arrays[name][self.start : self.stop]
 
+    def corporate_actions(self):
+        """窗口内的稀疏公司行为，事件日以窗口首行为零。"""
+        if not _has_actions(self.panel):
+            return None
+        days, cols, split, cash_div = self.panel.data._action_columns
+        lo, hi = np.searchsorted(days, (self.start, self.stop))
+        days = days[lo:hi]
+        if self.start:
+            days = days - self.start
+        columns = days, cols[lo:hi], split[lo:hi], cash_div[lo:hi]
+        for column in columns:
+            column.flags.writeable = False
+        return columns
 
-def fields(settings):
+
+def fields(settings, panel=None):
     """这次回测要读的面板字段；开盘成交优先用面板算好的可买可卖掩码。"""
     universe = settings["universe"]
     pools = (INDEX_POOLS[universe],) if universe in INDEX_POOLS else UNIVERSES[universe]
     price = (settings["trade_at"],)
     rules = MASKS if settings["trade_at"] == "open" else RULES
-    return set(BASE_FIELDS + CONTEXT_FIELDS + price + rules + pools)
+    actions = () if _has_actions(panel) else ("split", "cash_dividend")
+    return set(BASE_FIELDS + CONTEXT_FIELDS + price + rules + pools + actions)
 
 
 def ensure_fields(panel, settings):
-    wanted = fields(settings)
+    wanted = fields(settings, panel)
     try:
         panel.ensure(wanted)
     except FileNotFoundError:
@@ -116,18 +136,7 @@ def signal_days(panel, start, stop, rebalance):
 
 def build_targets(alpha, pool, days, top_n, length):
     """每个信号日取池内信号有限值最高的 N 只等权，返回成交日上的 `panelbt.Targets`。"""
-    rows, chosen = [], set()
-    for d in days:
-        w = top_equal(alpha[d], top_n, eligible=pool[d])
-        rows.append(w)
-        chosen.update(np.flatnonzero(w).tolist())
-    columns = np.array(sorted(chosen), dtype=np.int64)
-    dense = (
-        np.array([w[columns] for w in rows])
-        if len(rows)
-        else np.zeros((0, len(columns)))
-    )
-    sparse = to_targets(np.asarray(days, dtype=np.int64), dense, columns)
+    sparse = top_equal_targets(alpha, pool, days, top_n)
     return execution_targets(sparse, t=length, lag=1)
 
 
@@ -186,6 +195,17 @@ def shared_context(panel, board=False):
     return cache
 
 
+def window_market(view, trade_at, markets):
+    """每个研究窗口仅保留最近一次的成交价口径，行情随工作进程的面板一起释放。"""
+    key = (view.start, view.stop)
+    cached = markets.get(key)
+    if cached is None or cached[0] != trade_at:
+        market = panelbt.Market(**market_inputs(view, trade_at, sparse_actions=True))
+        markets[key] = (trade_at, market)
+        return market
+    return cached[1]
+
+
 def run_window(panel, alpha, settings, window, context):
     """一个窗口的完整回测，返回 (panelbt 结果, 行情, 目标, 报告数据)。"""
     dates = np.asarray(panel.dates)
@@ -199,7 +219,7 @@ def run_window(panel, alpha, settings, window, context):
     targets = build_targets(
         np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
     )
-    market = panelbt.Market(**market_inputs(view, settings["trade_at"]))
+    market = window_market(view, settings["trade_at"], context["markets"])
     symbols = np.asarray(panel.symbols)
     window_dates = iso_dates(view.dates)
     costs = ASHARE.costs(
@@ -211,6 +231,7 @@ def run_window(panel, alpha, settings, window, context):
     options = dict(
         initial_cash=settings["capital"] * 1e4,
         record_trades=True,
+        record_positions="sparse",
         carry_blocked=settings["carry_blocked"],
         dividend_tax_rate=settings["dividend_tax"],
     )
@@ -389,19 +410,17 @@ def rebalance_rows(report):
 
 def trade_arrays(result, symbols):
     """逐笔成交；证券代码随结果保存，数据更新改变证券轴后旧结果仍对得上。"""
-    trades = result.trades or ()
+    trades = panelbt.TradesTable.from_trades(result.trades or ())
     symbols = np.asarray(symbols).astype(str)
     return dict(
-        day=np.array([t.day for t in trades], dtype=np.int32),
-        symbol=symbols[np.array([t.col for t in trades], dtype=np.int64)],
-        qty=np.array([t.qty for t in trades], dtype=np.float64),
-        price=np.array([t.price for t in trades], dtype=np.float64),
-        commission=np.array([t.commission for t in trades], dtype=np.float64),
-        tax=np.array([t.tax for t in trades], dtype=np.float64),
-        other=np.array([t.other_fee for t in trades], dtype=np.float64),
-        slippage=np.array(
-            [t.slippage_cost + t.impact_cost for t in trades], dtype=np.float64
-        ),
+        day=trades.day.astype(np.int32),
+        symbol=symbols[trades.col],
+        qty=trades.qty,
+        price=trades.price,
+        commission=trades.commission,
+        tax=trades.tax,
+        other=trades.other_fee,
+        slippage=trades.slippage_cost + trades.impact_cost,
     )
 
 
@@ -424,6 +443,7 @@ def run_backtest(
     names = shared["names"]
     context = dict(
         data=panel.data,
+        markets=shared.setdefault("backtest_markets", {}),
         names=names,
         industry_names=shared["industry_names"],
         benchmark=settings.get("benchmark"),

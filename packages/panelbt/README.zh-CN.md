@@ -19,6 +19,7 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 ```
 
 目标在给定行成交，内核不会移动信号。整行 NaN 不调仓，全零行清仓。
+对已按成交日对齐的窗口，`Targets.from_dense(..., first_day=i)` 将输入首行对应到行情第 `i` 行。
 `Targets.from_dense(..., kind="shares")` 直接指定股数，不按申报单位取整；仍受现金、保证金和可交易性约束。
 负目标要求 `Config(margin=MarginModel(allow_short=True, ...))`。
 
@@ -34,7 +35,7 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 `GroupWeightTargets(labels, long_group, short_group=-1, long_budget=1,
 short_budget=0)` 让多条组合共享分组标签，不展开每组完整目标矩阵。
 `keep_weights=False` 只保留日序列；批量模式也支持逐组合选择是否保留持仓。
-计算期间释放 GIL，调用方须保证输入不被并发修改。借用的数组视图临时设为只读，
+权重引擎在计算期间释放 GIL，调用 NumPy 点积时重新获取。调用方须保证输入不被并发修改。借用的数组视图临时设为只读，
 最后一个重叠调用结束后恢复原有标志，异常退出也恢复；这不能锁住同一内存的既有别名。
 旧 NumPy 实现保存在
 `panelbt.reference_weights`，用于逐位验证。
@@ -47,7 +48,7 @@ short_budget=0)` 让多条组合共享分组标签，不展开每组完整目标
 现金和股数成交模式仍采用原有记账规则。
 
 `run_group_weights_batch(..., variants=[{"rebalance": 1}, {"rebalance": 3,
-"weighted": True, "record_holdings": True}])` 在一次释放 GIL 的调用中共享逐日
+"weighted": True, "record_holdings": True}])` 在一次调用中共享逐日
 中性化、排名、目标和价格历史，各调仓周期独立记账。其余参数与 `run_group_weights`
 相同，调仓、权重组合和持仓记录选项只放在 `variants` 中。返回顺序与输入相同，输出
 数组彼此独立；相同调仓周期还会复用共同账本。目标工作区最多保留 64 日。
@@ -176,16 +177,24 @@ result = bt.run(us.market(prices, prices), targets, us.costs(dates), config)
 A 股监管担保物/负债公式与模型不同，`markets.ashare_margin` 要求调用方显式校准所有比率。
 
 `Costs` 支持比例和按股佣金、佣金下限与上限、方向分开的逐日税和其他费用、面板滑点及成交量冲击。
-`Config` 另有调仓带、分红税、资金进出和每期闲置现金利息。行情与目标必须对齐；使用期间不能通过别名修改借用的数组。
+`Config` 另有调仓带、分红税、资金进出、每期闲置现金利息、零初始本金（`initial_cash >= 0`，为 0 时 `nav = unit_nav`）及分红自动再投（`reinvest_dividends=True`，多头现货免佣碎股再投）。`Targets` 支持增量下单模式 `kind="delta_cash"` 与 `"delta_shares"`，只交易列出列、保持未列持仓不动。行情与目标必须对齐；使用期间不能通过别名修改借用的数组。
 
-`nav` 是权益除初始资金；资金进出后的绩效使用 `returns` 和 `unit_nav`。
+`nav` 是权益除初始资金（零初始本金时为 `unit_nav`）；资金进出后的时间加权绩效用 `returns` 和 `unit_nav`，资金加权与跨币种分析用 `panelbt.metrics.xirr`、`cumulative_invested`、`cashflow_summary` 及 `markets.convert_home_flows` / `home_currency_ledger`。
 `contribution` 计证券价格盈亏、税后分红、成交费用及融券费；现金利息和融资利息另列。
 `panelbt.metrics.summarize(result)` 用 NumPy 计算绩效，年交易期数可以指定。
 
 `result.to_npz(path)` / `Result.from_npz(path)` 存取版本化数组和 JSON，不使用 pickle。
+默认写 v2（普通结果）或 v3（稀疏持仓）。批量结果可用 `result.to_npz(path, compact=True)` 省略引擎共享的只读零值平面。仅在确有省略时生成 v4，需要支持 v4 的读端。读回后仍是只读广播，未启用的指标仍为 `None`。新版可读 v1 至 v4。
 `result.to_frame(index=dates)` 仅在调用时导入可选 pandas。
-`run_batch(..., threads=0)` 使用全部可用 CPU，批量共享行情；同一环境下，线程数不改变单策略浮点执行顺序。
-开启 `record_trades=True` 会保存 T×N（批量 K×T×N）持仓及成交，较大的批量通常保持默认关闭。
+向文件路径写 NPZ 时先在同目录写完临时文件，再原子替换；传入文件对象时由调用者管理写入。借用的调仓计划在整个使用期间都要保持源数组不变。跨线程或复用源缓冲区前，可用 `plan.snapshot()` 独立复制稀疏数组和限价并重算校验摘要，不复制行情。
+
+`run_batch(..., max_position_bytes=...)` 可选限制稠密持仓张量（8 × 策略数 × 日期数 × 证券数，单位字节），包括记录成交时隐式开启的持仓。超限时执行前抛出 `MemoryError`，可分批运行、显式选择稀疏持仓或关闭持仓记录。其他结果、稀疏持仓、输入和工作区不在此限额内。
+
+批量回测共享行情。`run_batch(..., threads=0)` 复用当前 Rayon 线程池（通常为全局池），1 表示串行。显式并行线程数以批次大小为上限，最多缓存最近使用的四个专用池。同一环境下，线程数不改变单策略浮点执行顺序。
+默认 `record_positions=None` 跟随 `record_trades`。仅需成交流水时，设置 `record_trades=True, record_positions=False` 可省去 T×N（批量 K×T×N）的持仓数组。仅需持仓时，设置 `record_positions=True` 即可。
+成交表 `TradesTable` 提供只读 NumPy 列，例如 `result.trades.qty`。按行索引得到 `Trade`，切片得到共享列内存的视图。批量结果为每个策略保存一张表。NPZ 直接保存各列，也能读取旧版 JSON 流水。
+
+稀疏公司行为可通过 `Market(..., actions=CorporateActions(days, cols, split, cash_div, shape))` 传入，坐标按日、列严格升序。`CorporateActions.from_dense(split, cash_div)` 默认把 NaN 视为当天无相应事件。
 
 ## 期货对冲列
 
@@ -281,6 +290,58 @@ limit_result = bt.run(bars, bt.Targets.from_dense(weights, limits=limits), bt.Co
 ```
 
 规则平仓后，这一列要等到之后的目标行（`cooldown=None`，默认）或 `cooldown=k` 行之后才能重新开仓。`sell_lock=True`（对所有市场默认开启，对应 A 股 T+1；别的市场要设为 False）时当天买入的股份当天不会被规则卖出，平仓顺延到下一行。限价买单要当天最低价严格低于限价才成交（卖单对称）：最低价正好等于限价的日子，往往是挂在当天极值上没成交的单，算成交会明显高估低吸类策略。卖不出去（跌停、停牌）的平仓在之后各行按当天的 `exec_price` 重试。不用规则时结果与没有这项功能的版本逐位相同。市场里有期货列时，退出规则只作用于现货列（标量百分比只施加给现货列；每只证券或 T×N 的取值在期货列上必须是 NaN），限价目标直接拒绝。确切语义见 [SPEC.md](SPEC.md)（英文）。
+
+## 组合级仓位规则
+
+现货权重计划可以按上一行收盘的单位净值调整仓位。这个例子中，第二行收盘触及第一档回撤，第三行没有调仓计划，内核会在第三行按成交时的持仓权重减半。
+
+```python
+import numpy as np
+import panelbt as bt
+
+px = np.array([[10.], [8.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+policy = bt.PortfolioRules(
+    drawdown_tiers=((0.10, 0.5), (0.25, 0.0)), drawdown_recover=0.03,
+    portfolio_stop=0.30, portfolio_cooldown=5, vol_target=0.15, vol_window=20,
+)
+account = bt.Config(portfolio_rules=policy, record_trades=True,
+                    record_positions="sparse")
+plan = bt.Targets.from_dense([[0.9], [np.nan], [np.nan], [0.8]])
+managed = bt.run(bars, plan, config=account)
+assert managed.trades[1].reason == bt.TradeReason.PORTFOLIO_DRAWDOWN
+```
+
+组合止损会覆盖当日目标，并在随后的五行禁止开仓，第五行收盘时重置止损高点。设 `portfolio_cooldown=-1` 可以等到下一条目标行再恢复。波动率默认使用完整滚动窗口的样本标准差，也可指定 `vol_ewma_halflife` 改用指数加权估计。设 `vol_rebalance_only=False` 可在非调仓日因波动率上升减仓。组合规则可与个股退出规则、批量回测、流式摘要及快照恢复一起使用。详细约定见 [SPEC.md](SPEC.md#portfolio-exposure-rules)。
+
+## 事件驱动策略
+
+用 `bt.run_strategy(bars, strategy, ...)` 一次跑完，也可以用 `StrategyRunner` 逐行推进并中途恢复。历史数据只到决策行的上一行。下面的策略按前收盘价距历史高点的回撤决定入金和买入金额。
+
+```python
+import numpy as np
+import panelbt as bt
+
+class Ladder(bt.Strategy):
+    def on_bar(self, ctx):
+        past = ctx.history("close", 60, "ETF")
+        if past.size:
+            amount = 300 if ctx.prev_close("ETF") <= 0.8 * past.max() else 100
+            ctx.deposit(amount)
+            ctx.order_value("ETF", amount)
+
+px = np.array([[10.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+account = bt.Config(initial_cash=0, min_qty=0, qty_step=0)
+runner = bt.StrategyRunner(bars, Ladder(), config=account,
+                           symbols=["ETF"], kind="delta_cash")
+runner.step()
+resumed = bt.StrategyRunner.restore(runner.snapshot(), bars, Ladder(),
+                                    config=account, symbols=["ETF"], kind="delta_cash")
+np.testing.assert_array_equal(resumed.run().cash_flow, [0, 100, 300])
+```
+
+默认权重模式下，`order_target_percent` 和 `close_position` 对其他持仓沿用上次估值权重。`order_target_weights` 默认替换整行，传 `clear_others=False` 可以只更新指定列。股数模式保留未指定列的持仓数量，两种增量模式分别累加 `order_shares` 和 `order_value`。用 `ctx.position(asset)` 查询单只证券，或通过 `ctx.positions` 按需读取非零持仓。可选的 `on_after_bar` 回调收到刚完成的行记录，此时账户已准备好下一行。
 
 ## 输入检查
 

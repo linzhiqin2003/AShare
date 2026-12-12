@@ -4,13 +4,13 @@ import base64
 import math
 import threading
 import time
+from contextlib import nullcontext
 from statistics import NormalDist
 
 import numpy as np
 import panelops
 
 from ashare.factor import Evaluator, groupbt
-from ashare.factor.groupbt.api import _adjusted, _forward_return
 
 from .config import THRESHOLDS as GATES
 from .holdings import mean_days
@@ -73,7 +73,7 @@ _IC_LOCK = threading.Lock()
 
 
 def _ic_inputs(panel, cut, universe, start, trade_at):
-    """覆盖率和 IC 里与信号无关的部分：股票池、前移一天的股票池、未来收益。
+    """覆盖率和 IC 里与信号无关的部分：股票池、未来收益。
 
     平台的面板缓存（`PanelCache.diagnostics`，每个任务开始时清空）里按截断和设置只算一次，
     同一任务的其他信号直接复用；只读，防止被下游改写。没有缓存的面板照常现算。
@@ -94,13 +94,96 @@ def _ic_inputs(panel, cut, universe, start, trade_at):
 
 
 def _compute_ic_inputs(cut, universe, start, trade_at):
-    pool = groupbt.universe_mask(cut, universe, start)
-    shifted_pool = np.zeros_like(pool)
-    shifted_pool[1:] = pool[:-1]
-    forward = _forward_return(_adjusted(cut, trade_at))
-    for array in (pool, shifted_pool, forward):
-        array.flags.writeable = False
-    return pool, shifted_pool, forward
+    cache = getattr(getattr(cut, "panel", None), "diagnostics", None)
+    if cache is None:
+        pool = groupbt.universe_mask(cut, universe, start)
+        pool.flags.writeable = False
+        return pool, _ic_forward(cut, trade_at)
+
+    # 收益与股票池无关，股票池与成交价无关。按实际依赖复用两张大数组，
+    # 分别加锁，避免并发首次计算时各自分配一份。
+    def shared(key, compute):
+        with _IC_LOCK:
+            entry = cache.get(key)
+            if entry is None:
+                entry = cache[key] = [threading.Lock(), None]
+        with entry[0]:
+            if entry[1] is None:
+                array = compute()
+                array.flags.writeable = False
+                entry[1] = array
+            return entry[1]
+
+    pool = shared(
+        ("ic-pool", cut.stop, universe, start),
+        lambda: groupbt.universe_mask(cut, universe, start),
+    )
+    forward = shared(
+        ("ic-forward", cut.stop, trade_at), lambda: _ic_forward(cut, trade_at)
+    )
+    return pool, forward
+
+
+def _ic_forward(cut, trade_at):
+    price, factor = cut[trade_at], cut["adj_factor"]
+    rows, cols = price.shape
+    forward = np.empty((rows, cols), dtype=np.float64)
+    if rows <= 1:
+        forward[:] = np.nan
+        forward.flags.writeable = False
+        return forward
+    # 按 256 行分块借 Rust `ts_ffill` 算复权与未来收益：仅多占 ~23 MB，避免 438 MB 中间面板与逐行循环。
+    chunk = 256
+    previous = None
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for first in range(0, rows, chunk):
+            last = min(first + chunk, rows)
+            n = last - first
+            if previous is None:
+                buf = np.multiply(
+                    price[first:last], factor[first:last], dtype=np.float64
+                )
+                buf[~(np.isfinite(buf) & (buf > 0))] = np.nan
+                filled = panelops.ts_ffill(np.ascontiguousarray(buf))
+                if n > 1:
+                    np.divide(filled[1:], filled[:-1], out=forward[first : last - 1])
+                    forward[first : last - 1] -= 1.0
+            else:
+                buf = np.empty((n + 1, cols), dtype=np.float64)
+                buf[0] = previous
+                np.multiply(
+                    price[first:last],
+                    factor[first:last],
+                    out=buf[1:],
+                    dtype=np.float64,
+                )
+                part = buf[1:]
+                part[~(np.isfinite(part) & (part > 0))] = np.nan
+                filled = panelops.ts_ffill(buf)
+                np.divide(filled[1:], filled[:-1], out=forward[first - 1 : last - 1])
+                forward[first - 1 : last - 1] -= 1.0
+            previous = filled[-1]
+    forward[-1] = np.nan
+    forward.flags.writeable = False
+    return forward
+
+
+def _lagged_ic(alpha, forward, pool):
+    """上一日信号和股票池对应当日的未来收益，首日没有可比较的信号。"""
+    ic = np.full(len(alpha), np.nan)
+    if len(ic) > 1:
+        ic[1:] = panelops.rank_ic(
+            np.ascontiguousarray(alpha[:-1]), forward[1:], mask=pool[:-1]
+        )
+    return ic
+
+
+class SignalDiagnostics(dict):
+    """一个信号、股票池与成交时点的两个窗口，供同任务的多组参数共享。"""
+
+    def __init__(self):
+        super().__init__()
+        self.locks = {"is": threading.Lock(), "validation": threading.Lock()}
 
 
 def run_variant(
@@ -146,22 +229,30 @@ def run_variant(
         dates = np.asarray(result.dates)[keep]
         if not np.isfinite(result.pnl["long_short"]).any():
             raise ValueError("所选研究窗口没有有效收益")
-        if diagnostics is not None and part in diagnostics:
-            coverage, ic = diagnostics[part]
-        else:
-            pool, shifted_pool, forward = _ic_inputs(
-                panel, cut, settings["universe"], window[0], settings["trade_at"]
-            )
-            count = pool.sum(axis=1)
-            covered = (pool & np.isfinite(alpha)).sum(axis=1)
-            coverage = np.divide(
-                covered, count, out=np.full(len(count), np.nan), where=count > 0
-            )
-            shifted = np.full_like(alpha, np.nan)
-            shifted[1:] = alpha[:-1]
-            ic = panelops.rank_ic(shifted, forward, mask=shifted_pool)
-            if diagnostics is not None:
-                diagnostics[part] = coverage, ic
+        # 计算期间释放 GIL；同一信号的其他变体等结果，避免重复计算 Rank IC。
+        lock = (
+            diagnostics.locks[part]
+            if isinstance(diagnostics, SignalDiagnostics)
+            else nullcontext()
+        )
+        with lock:
+            if diagnostics is not None and part in diagnostics:
+                coverage, ic = diagnostics[part]
+            else:
+                pool, forward = _ic_inputs(
+                    panel, cut, settings["universe"], window[0], settings["trade_at"]
+                )
+                count = pool.sum(axis=1)
+                valid = np.isfinite(alpha)
+                valid &= pool
+                covered = valid.sum(axis=1)
+                del valid
+                coverage = np.divide(
+                    covered, count, out=np.full(len(count), np.nan), where=count > 0
+                )
+                ic = _lagged_ic(alpha, forward, pool)
+                if diagnostics is not None:
+                    diagnostics[part] = coverage, ic
         summary["ic"] = finite(np.nanmean(ic[keep]))
         summary["coverage"] = finite(coverage[-1])
         summary["exposure"] = {k: finite(v) for k, v in result.exposure_mean().items()}

@@ -4,35 +4,28 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import os
-import sys
 import uuid
-from contextlib import contextmanager
-from pathlib import Path
+from collections.abc import Collection
 
 import polars as pl
 
+from ashare.locks import lock  # noqa: F401  数据层内部沿用 store.lock 这个名字
+from ashare.paths import data_root as resolve_data_root
+from ashare.paths import dataset_dir
+
 from .catalog import ALL_DATASETS, FUND_DATASETS, FUTURES_DATASETS
+from .etf_coverage import from_store as etf_coverage
 from .manifest import Manifest
 
 # cn 是 A 股（含境内期货）；hk、us 是港股、美股的独立数据根（第 2 批，见 overseas_sync）。
 MARKETS = ("cn", "hk", "us")
+LOG = logging.getLogger(__name__)
 
 
 def data_root(root=None):
-    resolved = Path(
-        root
-        or os.environ.get("ASHARE_DATA_DIR")
-        or Path(__file__).resolve().parents[3] / "data"
-    ).resolve()
-    if "pytest" in sys.modules:
-        repository = Path(__file__).resolve().parents[3]
-        forbidden = {p / "data" for p in (repository, *repository.parents)}
-        if any(resolved == p or resolved.is_relative_to(p) for p in forbidden):
-            raise RuntimeError(
-                "测试禁止访问真实数据根目录；请传 tmp_path 或设置临时 ASHARE_DATA_DIR"
-            )
-    return resolved
+    return resolve_data_root(root)
 
 
 def assert_no_secret(value):
@@ -61,26 +54,23 @@ def atomic_json(path, value):
         temp.unlink(missing_ok=True)
 
 
-@contextmanager
-def lock(path, *, shared=False, blocking=True):
-    import fcntl
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        fcntl.flock(stream, mode | (0 if blocking else fcntl.LOCK_NB))
-        yield
-
-
 class Store:
     def __init__(self, root=None, market="cn", *, readonly=False):
         if market not in MARKETS:
             raise ValueError(f"尚不支持市场 {market!r}，可用市场：{', '.join(MARKETS)}")
         self.market = market
-        self.root = data_root(root) / market
+        # 保留整根参数，不能从已重定向的数据集目录反推它。
+        self.data_root = data_root(root)
+        self.root = dataset_dir(market, root=root)
         self._manifest = Manifest(self.root, readonly=readonly)
         self.manifest_path = self._manifest.path
         self._snapshot = None
+
+    @classmethod
+    def open_reader(cls, root, market):
+        store = cls(root, market, readonly=True)
+        store._manifest.pin_reader()
+        return store
 
     def snapshot(self):
         frozen = copy.copy(self)
@@ -92,16 +82,27 @@ class Store:
             return self._snapshot
         return self._manifest.read()
 
+    def get(self, key):
+        if self._snapshot is not None:
+            return self._snapshot.get(key)
+        return self._manifest.get(key)
+
     def entries(self, name=None):
-        return {
-            k: v
-            for k, v in self.manifest().items()
-            if name is None or v["dataset"] == name
-        }
+        if name is None:
+            return dict(self.manifest())
+        if self._snapshot is None:
+            return self._manifest.entries(name)
+        return {k: v for k, v in self._snapshot.items() if v.get("dataset") == name}
 
     def complete(self, key, *, verify_hash=True):
-        entry = self.manifest().get(key)
+        entry = self.get(key)
         if not entry or entry["status"] != "complete":
+            return False
+        if (
+            entry.get("dataset") == "etf_share_size"
+            and not entry.get("rows")
+            and etf_coverage(self).required(entry["partition"])
+        ):
             return False
         path = self.root / entry["file"]
         return path.exists() and (
@@ -126,9 +127,9 @@ class Store:
         spec = ALL_DATASETS[name]
         table = result.table
         key = f"{name}/{partition}"
-        previous = self.manifest().get(key, {})
-        if spec.partition == "fut_day":
-            self._guard_futures_refresh(key, spec, previous, len(table))
+        previous = self.get(key) or {}
+        if spec.partition == "fut_day" or name in ("etf_basic", "etf_share_size"):
+            self.guard_partition_refresh(key, spec, previous, len(table))
         suspicious = (
             spec.partition == "day"
             and not spec.empty_allowed
@@ -151,7 +152,16 @@ class Store:
             table
         ):
             suspicious = False
-        if suspicious and previous.get("status") == "complete":
+        etf_empty = name == "etf_share_size" and not len(table)
+        if etf_empty:
+            suspicious = etf_coverage(self).required(partition)
+            if suspicious:
+                LOG.warning("partition=%s 空响应待核实，保留补抓机会", key)
+        if (
+            suspicious
+            and previous.get("status") == "complete"
+            and (not etf_empty or previous.get("rows"))
+        ):
             raise ValueError(
                 f"{name}/{partition} 刷新返回可疑空表或行数骤降，保留旧修订"
             )
@@ -167,9 +177,12 @@ class Store:
         buffer = io.BytesIO()
         ordered.write_ipc(buffer)
         digest = hashlib.sha256(buffer.getvalue()).hexdigest()
-        key = f"{name}/{partition}"
-        previous = self.manifest().get(key, {})
-        if previous.get("content_hash") == digest and self.complete(key):
+        previous = self.get(key) or {}
+        if (
+            previous.get("content_hash") == digest
+            and self.complete(key)
+            and not etf_empty
+        ):
             return self.mark(
                 key,
                 dict(
@@ -203,7 +216,6 @@ class Store:
                     os.close(fd)
             finally:
                 temp.unlink(missing_ok=True)
-        key = f"{name}/{partition}"
         entry = dict(
             dataset=name,
             partition=partition,
@@ -211,7 +223,9 @@ class Store:
             rows=len(table),
             fetched_at=result.fetched_at,
             status="suspect" if suspicious else "complete",
-            quality_state="row_collapse"
+            quality_state=("empty_unverified" if suspicious else "no_listed_etf")
+            if etf_empty
+            else "row_collapse"
             if collapsed
             else "empty"
             if suspicious
@@ -227,15 +241,15 @@ class Store:
         return entry
 
     @staticmethod
-    def _guard_futures_refresh(key, spec, previous, rows):
-        """期货日分区的刷新保护。
+    def guard_partition_refresh(key, spec, previous, rows):
+        """期货日分区及 ETF 专题表的同分区刷新保护。
 
         期货各交易日的行数随交易所休市差异、品种上市而大幅变化，与前一交易日比没有意义；
         危险的是「重抓同一天时源偶发空返回或截断，把已完成的好修订覆盖掉」。所以只和
         同一分区上一个完成修订比：变成空表、或行数降到 drop_check_ratio 以下（上一修订
         至少 drop_check_min_rows 行时）一律拒绝写入，旧修订保留，调用方记 refresh_error。
-        人工确认过的修订（confirm-partition）同样受保护。首次写入的空分区照常记完成，
-        由 verify-futures 按已知例外清单逐条判定。
+        人工确认过的修订（confirm-partition）同样受保护。ETF 首次空日另核上市区间，
+        不能证明合法时记待核实；ETF 主表合并前也用此判据逐状态核对。
         """
         if previous.get("status") != "complete" or not previous.get("rows"):
             return
@@ -243,13 +257,16 @@ class Store:
         if rows == 0 or (
             before >= spec.drop_check_min_rows and rows < before * spec.drop_check_ratio
         ):
+            LOG.warning(
+                "partition=%s rows=%s previous_rows=%s 保留旧修订", key, rows, before
+            )
             raise ValueError(
                 f"{key} 刷新返回 {rows} 行（上一修订 {before} 行），疑似空返回或截断，保留旧修订"
             )
 
     def confirm(self, key, reason):
         """人工确认异常分区，只解除质量隔离，不跳过文件完整性检查。"""
-        entry = self.manifest().get(key, {})
+        entry = self.get(key) or {}
         path = self.root / entry.get("file", "missing")
         if (
             not reason.strip()
@@ -268,6 +285,25 @@ class Store:
         """批次完成后按日期重核，消除并发完成顺序对质量状态的影响。"""
         for name in names:
             spec = ALL_DATASETS[name]
+            if name == "etf_share_size":
+                coverage = etf_coverage(self)
+                for key, entry in self.entries(name).items():
+                    if (
+                        entry.get("file")
+                        and entry.get("rows") == 0
+                        and entry.get("status") in ("complete", "suspect")
+                    ):
+                        required = coverage.required(entry["partition"])
+                        self.mark(
+                            key,
+                            dict(
+                                status="suspect" if required else "complete",
+                                quality_state="empty_unverified"
+                                if required
+                                else "no_listed_etf",
+                            ),
+                        )
+                continue  # 同日刷新保护已做；相邻日期的证券数量可以合法变化。
             if spec.partition != "day" or spec.empty_allowed:
                 continue
             previous = None
@@ -299,13 +335,18 @@ class Store:
 
     def scan(self, name, start=None, end=None, codes=None):
         """codes 只对「代码_年月」分区（指数日线、权重）生效：只打开这些代码的分区。"""
+        spec = ALL_DATASETS.get(name)
+        monthly = spec is not None and spec.partition in (
+            "index_month",
+            "index_month_daily",
+        )
 
         def in_range(entry):
             kind = ALL_DATASETS[name].partition
             part = entry["partition"]
             if kind in ("day", "fut_day"):
                 return (start is None or part >= start) and (end is None or part <= end)
-            if kind in ("index_month", "index_month_daily") and "_" in part:
+            if monthly and "_" in part:
                 code, month = part.rsplit("_", 1)
                 return (
                     (codes is None or code in codes)
@@ -314,17 +355,30 @@ class Store:
                 )
             return True
 
+        # 字符串的子串匹配和单次迭代器的成员判断沿用 in_range 原语义。
+        narrowed = (
+            monthly
+            and self._snapshot is None
+            and isinstance(codes, Collection)
+            and not isinstance(codes, str)
+        )
+        partitions = (
+            self._manifest.monthly_candidates(name, codes)
+            if narrowed
+            else self.entries(name)
+        )
         entries = [
-            v
-            for v in self.entries(name).values()
-            if v["status"] == "complete" and in_range(v)
+            v for v in partitions.values() if v["status"] == "complete" and in_range(v)
         ]
         if not entries and (start is not None or end is not None or codes is not None):
-            candidates = [
-                v for v in self.entries(name).values() if v["status"] == "complete"
-            ]
-            if candidates:
-                return pl.scan_parquet(self.root / candidates[0]["file"]).head(0)
+            if narrowed:
+                sample = self._manifest.first_complete(name)
+            else:
+                sample = next(
+                    (v for v in partitions.values() if v["status"] == "complete"), None
+                )
+            if sample:
+                return pl.scan_parquet(self.root / sample["file"]).head(0)
         if not entries:
             raise FileNotFoundError(
                 f"缺少数据集 {name}；请运行 python -m ashare.data sync --datasets {name}"

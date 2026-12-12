@@ -9,6 +9,7 @@
 import sys
 import threading
 import time
+from functools import partial
 
 import numpy as np
 import panelbt as bt
@@ -95,8 +96,9 @@ def _long_enough(call, minimum=0.05):
 
 def test_detector_sees_gil_held_by_c_call():
     """对照组：`sorted` 整段持有 GIL，计数线程完全停住；证明判据能识别出没释放 GIL。"""
-    data = np.random.default_rng(1).integers(0, 1 << 40, 600_000).tolist()
-    ratio, _ = progress_ratio(_long_enough(lambda: sorted(data), 0.1))
+    # 用单次较长的 C 内建调用（不套外层 Python 循环），避免忙机上帧返回处的单次 OS 调度片放大占比。
+    data = np.random.default_rng(1).integers(0, 1 << 40, 1_500_000).tolist()
+    ratio, _ = progress_ratio(partial(sorted, data), rounds=5)
     assert ratio < 0.05, ratio
 
 

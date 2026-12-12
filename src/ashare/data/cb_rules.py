@@ -3,8 +3,7 @@
 依据与未核实处（详见 docs/FUND_CB_DATA.md「回测规则」）：
 
 - 印花税：债券交易不征。**已核实**。过户费：不收。按 0 处理。
-- 佣金与经手费：券商协议，常见万 0.5 到万 2（经手费沪市成交额的 0.001%、深市 0.004‰ 量级，通常并在
-  佣金里）；默认给万 1、无最低收费，请按实际给。**量级未逐条核实**。
+- 佣金与经手费：默认含经手费、万 1、无最低收费。净佣金可另开 exchange_fees，费率见 docs/CB_BACKTEST.md。
 - 交易单位：沪深两市都是 1 手 = 10 张（面值 1000 元），买入以 10 张为单位。**已核实**（沪市 2022 年
   起由「1 手 = 10 张」报价改为按张报价，最小单位仍为 10 张）。
 - 交收：T+0（当日买入当日可卖）。日频回测里只是元数据。
@@ -27,7 +26,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 
 import numpy as np
 from panelbt.markets import FeeSchedule, MarketProfile
@@ -63,6 +64,24 @@ def price_limits(dates, previous_close, first_day):
 
 
 @dataclass(frozen=True)
+class PutEvent:
+    """收盘申报回售，按每张回售价结算。默认仅在收盘低于回售价时行权。"""
+
+    symbol: str
+    put_date: str
+    put_price: float
+    only_if_below: bool = True
+
+    def __post_init__(self):
+        if (
+            not _date(self.put_date)
+            or not np.isfinite(self.put_price)
+            or self.put_price <= 0
+        ):
+            raise ValueError("回售日期须为 YYYYMMDD，价格须为有限正数")
+
+
+@dataclass(frozen=True)
 class CBMarket:
     """可转债行情与规则。exit_rows：每列的清仓行（没有为 T）；redemption：每列的赎回价（没有为 NaN）。"""
 
@@ -73,22 +92,44 @@ class CBMarket:
     exit_rows: np.ndarray = field(default=None, repr=False)
     redemption: np.ndarray = field(default=None, repr=False)
     diagnostics: dict = field(default_factory=dict, repr=False)
+    coupons: np.ndarray | None = field(default=None, repr=False)
+    decision_rows: np.ndarray | None = field(default=None, repr=False)
 
     @property
     def shape(self):
         return self.market.shape
 
-    def config(self, **overrides):
-        """每只 10 张起、按 10 张递增。"""
+    def config(self, coupon_tax_rate=None, **overrides):
+        """每只 10 张起、按 10 张递增。未指定票息税率时沿用引擎的税率（默认 0）。"""
+        if coupon_tax_rate is not None:
+            tax = overrides.setdefault("dividend_tax_rate", coupon_tax_rate)
+            if not np.all(np.asarray(tax) == coupon_tax_rate):
+                raise ValueError("coupon_tax_rate 与 dividend_tax_rate 冲突")
         return CB.config(lot_sizes=np.full(len(self.symbols), LOT), **overrides)
 
     def costs(
-        self, *, commission_rate=1e-4, commission_min=0.0, slippage=5e-4, **overrides
+        self,
+        *,
+        commission_rate=1e-4,
+        commission_min=0.0,
+        slippage=5e-4,
+        exchange_fees=False,
+        **overrides,
     ):
         """免印花税、免过户费；佣金（含经手费）默认万 1、无最低收费，滑点默认万 5。"""
         days = np.asarray(
             [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in self.dates], "datetime64[D]"
         )
+        if exchange_fees:
+            # 引擎只有逐日费率，旧制下沪深混合不能静默套用同一种费率。
+            sh = np.char.endswith(self.symbols.astype(str), ".SH")
+            sz = np.char.endswith(self.symbols.astype(str), ".SZ")
+            old = self.dates < NEW_RULES
+            if not (sh | sz).all() or (old.any() and sh.any() and sz.any()):
+                raise ValueError("经手费需要沪深代码，20220801 前须按交易所分开回测")
+            fee = np.where(old & sh.all(), 1e-6, 4e-5)
+            overrides.setdefault("fee_rate_buy", fee)
+            overrides.setdefault("fee_rate_sell", fee)
         return CB.costs(
             days,
             commission_rate=commission_rate,
@@ -147,9 +188,131 @@ CALL_IMPLEMENTED = "公告实施强赎"
 MATURITY = "公告到期赎回"
 
 
+def _date(value):
+    if isinstance(value, str) and len(value) == 8 and value.isdigit():
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return None
+
+
+def _redemptions(calls, codes):
+    """取第一次实施强赎公告，没有则取第一次到期赎回公告。"""
+    if hasattr(calls, "collect"):
+        calls = calls.collect()
+    chosen = {}
+    wanted = set(codes)
+    for r in calls.iter_rows(named=True):
+        code, status = r["symbol"], r["status"]
+        if code not in wanted or status not in (MATURITY, CALL_IMPLEMENTED):
+            continue
+        key = (status == MATURITY, r.get("announcement_date") or "99991231")
+        if code not in chosen or key < chosen[code][0]:
+            chosen[code] = (key, r)
+    return {code: row for code, (_, row) in chosen.items()}
+
+
+def coupon_cashflows(funds, dates, symbols, *, delist=None, calls=None):
+    """按起息周年日生成税前每张票息。仅在请求窗口内找付息行和上一计息期利率。
+
+    calls 接受公告表或按代码选出的公告字典；delist 可传入提前结算的摘牌掩码。
+    """
+    dates, symbols = np.asarray(dates), np.asarray(symbols)
+    cash = np.zeros((len(dates), len(symbols)))
+    diag = dict(coupon_payments=0, maturity_coupons_embedded=0, coupon_rate_missing=0)
+    if not cash.size:
+        return cash, diag
+    if calls is None:
+        calls = funds.table("cb", "calls")
+    if not isinstance(calls, dict):
+        calls = _redemptions(calls, symbols)
+    fields = ["coupon_rate", "is_listed", "delist"]
+    forced = any(
+        r["status"] == CALL_IMPLEMENTED and "last_trade" not in r
+        for r in calls.values()
+    )
+    if forced:
+        fields.append("has_quote")
+    p = funds.panel(
+        "cb", fields, start=str(dates[0]), end=str(dates[-1]), symbols=list(symbols)
+    )
+    rows = np.searchsorted(p.dates, dates)
+    if np.any(rows >= len(p.dates)) or not np.array_equal(p.dates[rows], dates):
+        raise ValueError("付息日期轴与转债面板不一致")
+    stops = np.asarray(p["delist"])[rows]
+    if delist is not None:
+        stops |= np.asarray(delist, dtype=bool)
+    info = {
+        r["symbol"]: r for r in funds.securities("cb").collect().iter_rows(named=True)
+    }
+    for j, code in enumerate(symbols):
+        sec = info.get(code, {})
+        start = _date(sec.get("value_date"))
+        if start is None:
+            continue
+        maturity = _date(sec.get("maturity_date"))
+        par = sec.get("par")
+        if par is None or not np.isfinite(par) or par <= 0:
+            par = 100.0
+        call = calls.get(code, {})
+        price = call.get("redemption_price")
+        ended = np.flatnonzero(stops[:, j])
+        stop = int(ended[0]) if len(ended) else len(dates)
+        if call.get("status") == CALL_IMPLEMENTED:
+            if "last_trade" in call:
+                last = call["last_trade"]
+            else:
+                q = np.flatnonzero(p["has_quote"][:, j])
+                last = p.dates[q[-1]] if len(q) else None
+                # 截短窗口末尾停牌不等于强赎。尚未公告时不能推断已经停止交易。
+                if call.get("announcement_date", "99991231") >= dates[-1]:
+                    last = None
+                elif not len(q):
+                    stop = 0
+            if last:
+                stop = min(stop, np.searchsorted(dates, last, side="right"))
+        for year in range(
+            max(start.year + 1, int(dates[0][:4])), int(dates[-1][:4]) + 1
+        ):
+            try:
+                anniversary = start.replace(year=year)
+            except ValueError:  # 闰日的平年周年日
+                anniversary = date(year, 2, 28)
+            pay = anniversary.strftime("%Y%m%d")
+            if not dates[0] <= pay <= dates[-1]:
+                continue
+            if (
+                maturity
+                and abs((maturity - anniversary).days) <= 5
+                and (
+                    call.get("status") == MATURITY
+                    and price is not None
+                    and np.isfinite(price)
+                    and price > 0
+                )
+            ):
+                diag["maturity_coupons_embedded"] += 1
+                break
+            if maturity and anniversary > maturity:
+                break
+            i = int(np.searchsorted(dates, pay))
+            if i >= stop or not p["is_listed"][rows[i], j]:
+                continue
+            rate = p["coupon_rate"][rows[i - 1], j] if i else np.nan
+            if not np.isfinite(rate) or rate < 0:
+                rate = p["coupon_rate"][rows[i], j]
+            if not np.isfinite(rate) or rate < 0:
+                diag["coupon_rate_missing"] += 1
+            elif rate > 0:
+                cash[i, j] = par * rate
+                diag["coupon_payments"] += 1
+    return cash, diag
+
+
 def _quote_end(funds, symbols):
     """完整面板上每只债的最后一个有行情日（YYYYMMDD；从没有行情为 None）。"""
-    p = funds.panel("cb", ["has_quote"], symbols=list(symbols))
+    p = funds.panel("cb", ["has_quote"], symbols=symbols)
     has = np.asarray(p["has_quote"])
     dates = np.asarray(p.dates)
     out = []
@@ -168,16 +331,19 @@ def cb_market(
     exec="open",
     exit_days=1,
     block_after_call=True,
+    include_coupons: bool = False,
+    put_events: Sequence[PutEvent] | None = None,
+    mark_redemption_gap: bool = False,
     validate=True,
 ):
     """从可转债面板建回测行情（`funds = ashare.data.open(root).funds()`）。
 
     可买卖：有成交（`has_quote`）、在上市期内、成交价不在涨跌停（2022-08-01 起）；强赎公告可知后不能买
     （block_after_call）。强赎与到期的处理见模块说明：没卖掉的按赎回价了结；`targets()` 默认在最后交易日前
-    exit_days 个交易日清仓。票息不单独入账（全价交易，见 docs）。
+    exit_days 个交易日清仓。默认不单独入账票息，include_coupons=True 时按周年日派息。
+    mark_redemption_gap 为真时，窗口末尾未到摘牌日的停牌估值期也按赎回价估值。
     """
     import panelbt as bt
-    import polars as pl
     from panelbt.markets.ashare import tradability
 
     if exec not in ("open", "close"):
@@ -188,6 +354,8 @@ def cb_market(
     dates = np.asarray(p.dates)
     codes = np.asarray(p.symbols)
     t, n = len(dates), len(codes)
+    if t == 0 or n == 0:
+        raise ValueError("回测窗口必须包含交易日和转债")
     listed = np.asarray(p["is_listed"])
     first_day = listed & ~np.vstack([np.zeros((1, listed.shape[1]), bool), listed[:-1]])
     # 区间第一行不能凭「前一行不在上市期」判断首日：看完整面板的上市日。
@@ -211,25 +379,11 @@ def cb_market(
     delist = np.asarray(p["delist"], dtype=bool).copy()
 
     # 赎回：每只债取第一次「实施强赎」公告，否则取「到期赎回」公告。
-    calls = funds.table("cb", "calls").collect()
-    chosen = {}
-    for status in (MATURITY, CALL_IMPLEMENTED):  # 后写的覆盖先写的：强赎优先
-        rows = (
-            calls.filter(
-                (pl.col("status") == status) & pl.col("symbol").is_in(codes.tolist())
-            )
-            .sort("announcement_date")
-            .unique("symbol", keep="first")
-        )
-        for r in rows.iter_rows(named=True):
-            chosen[r["symbol"]] = (
-                status,
-                r["announcement_date"],
-                r["redemption_price"],
-            )
-    last_quote = _quote_end(funds, codes)
+    chosen = _redemptions(funds.table("cb", "calls"), codes)
+    last_quote = _quote_end(funds, None if symbols is None else list(codes))
     redemption = np.full(n, np.nan)
     exit_rows = np.full(n, t, dtype=np.int64)
+    decision_rows = np.full(n, t, dtype=np.int64)
     diag = dict(
         settled_at_redemption=0,
         redemption_price_missing=[],
@@ -245,7 +399,13 @@ def cb_market(
             if len(stop):
                 diag["delisted_without_redemption"].append(code)
             continue
-        status, announced, value = chosen[code]
+        call = chosen[code]
+        call["last_trade"] = last
+        status, announced, value = (
+            call["status"],
+            call["announcement_date"],
+            call["redemption_price"],
+        )
         if value is None or not np.isfinite(value):
             value = 100.0
             diag["redemption_price_missing"].append(code)
@@ -266,12 +426,24 @@ def cb_market(
                     delist[last_row + 2, j] = True
                 stop_row = last_row + 2
                 diag["delist_row_moved"] += 1
-            if last_row + 1 < t:
-                close[last_row + 1 : stop_row, j] = value
-                diag["settled_at_redemption"] += 1
+        elif (
+            mark_redemption_gap
+            and 0 <= last_row < t - 1
+            and announced
+            and announced < last
+        ):
+            # 窗口横跨停牌估值期、尚未包含摘牌日。
+            stop_row = t
+        else:
+            stop_row = 0
+        if 0 <= last_row and last_row + 1 < stop_row:
+            close[last_row + 1 : stop_row, j] = value
+            diag["settled_at_redemption"] += 1
         # 清仓行：最后交易日前 exit_days 个交易日；强赎的不早于公告可知那天（公告日的下一交易日），
         # 晚于最后交易日就不做（只能按赎回价了结）。
         if 0 <= last_row < t:
+            if announced and announced < last:
+                decision_rows[j] = last_row
             row = last_row - exit_days
             if status == CALL_IMPLEMENTED:
                 row = max(row, int(np.searchsorted(dates, announced, side="right")))
@@ -281,6 +453,33 @@ def cb_market(
                 diag["exits"] += 1
     if block_after_call:
         can_buy &= ~np.asarray(p["call_announced"], dtype=bool)
+    if put_events:
+        columns = {code: j for j, code in enumerate(codes)}
+        diag["puts_exercised"] = []
+        for event in sorted(put_events, key=lambda e: e.put_date):
+            j = columns.get(event.symbol)
+            i = np.searchsorted(dates, event.put_date)
+            if j is None or i == t or dates[i] != event.put_date or not listed[i, j]:
+                continue
+            if delist[: i + 1, j].any() or (
+                event.only_if_below and not (ok[i, j] and close[i, j] < event.put_price)
+            ):
+                continue
+            # 当天正常撮合后行权。调整收盘估值，次日盘前兑付，不改当日开盘可买卖性。
+            close[i, j] = event.put_price
+            can_buy[i + 1 :, j] = can_sell[i + 1 :, j] = False
+            delist[i + 1 :, j] = False
+            if i + 1 < t:
+                delist[i + 1, j] = True
+            if decision_rows[j] >= i:
+                decision_rows[j] = t
+            diag["puts_exercised"].append((event.symbol, event.put_date))
+    coupons = None
+    if include_coupons:
+        coupons, stats = coupon_cashflows(
+            funds, dates, codes, delist=delist, calls=chosen
+        )
+        diag.update(stats)
     market = bt.Market(
         np.where(ok, price, np.nan),
         close,
@@ -288,9 +487,19 @@ def cb_market(
         can_sell,
         volume=np.nan_to_num(np.asarray(p["volume"], dtype=float)),
         delist=delist,
+        cash_div=coupons,
         validate=validate,
     )
-    return CBMarket(market, dates, codes, p, exit_rows, redemption, diag)
+    return CBMarket(
+        market, dates, codes, p, exit_rows, redemption, diag, coupons, decision_rows
+    )
 
 
-__all__ = ["CB", "CBMarket", "cb_market", "price_limits"]
+__all__ = [
+    "CB",
+    "CBMarket",
+    "PutEvent",
+    "cb_market",
+    "coupon_cashflows",
+    "price_limits",
+]

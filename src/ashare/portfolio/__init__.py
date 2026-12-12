@@ -8,6 +8,7 @@ from .construction import (
     score_weighted,
     to_targets,
     top_equal,
+    top_equal_targets,
 )
 from .optimize import optimize, prune_and_resolve, woodbury_solution
 from .problem import (
@@ -38,6 +39,7 @@ __all__ = [
     "score_weighted",
     "to_targets",
     "top_equal",
+    "top_equal_targets",
     "violations",
     "woodbury_solution",
 ]

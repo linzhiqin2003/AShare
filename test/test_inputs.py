@@ -107,7 +107,7 @@ def test_conversion_contiguity_and_readonly_borrow():
 @pytest.mark.parametrize(
     "key,value",
     [
-        ("initial_cash", 0),
+        ("initial_cash", -1),
         ("min_qty", -1),
         ("qty_step", [1, 1]),
         ("cash_buffer", 1.1),

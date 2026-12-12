@@ -47,7 +47,16 @@ from .context import (
     stage_lock,
     write_json,
 )
-from .strategy import LivePanel, load, pool_fields, pool_row, runner_safe, signal_alpha
+from .strategy import (
+    LivePanel,
+    callable_weights,
+    load,
+    pool_fields,
+    pool_row,
+    resolve_callable,
+    runner_safe,
+    signal_alpha,
+)
 from .strategy import target_weights as select
 
 STAGE = "signal"
@@ -64,8 +73,16 @@ class NotReady(RuntimeError):
 
 
 def digest(strategy) -> str:
+    definition = dict(source=strategy.source, settings=strategy.settings)
+    if strategy.callable:
+        definition.update(
+            callable=strategy.callable,
+            params=strategy.params,
+            fields=strategy.fields,
+            allow_empty=strategy.allow_empty,
+        )
     text = json.dumps(
-        dict(source=strategy.source, settings=strategy.settings),
+        definition,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
@@ -151,12 +168,34 @@ def _run(ctx, names, calendar):
     )
 
 
+def _carry(ops, plan, day):
+    latest = max(
+        (p for p in (ops / "runs").glob("*.json") if p.stem <= day), default=None
+    )
+    if latest is None or plan.get("residual_day", latest.stem) != latest.stem:
+        return None
+    run = read_json(latest)
+    residual = run.get("residual_weights")
+    if (
+        not residual
+        or run.get("error")
+        or not (run.get("settled") or run.get("finished_at"))
+    ):
+        return None
+    held = {s: w for s, w in run["held_weights"].items() if s not in residual}
+    # 锁定待补目标。保留其余持仓的相对比例，只在合计超额时缩减。
+    total = sum(held.values())
+    factor = min(1.0, max(0.0, 1 - sum(residual.values())) / total) if total else 1
+    return latest.stem, {s: w * factor for s, w in held.items()} | residual
+
+
 def signal_account(
     directory: Path, panel, calendar, day: str, execution: str, ctx
 ) -> str:
     strategy = load(directory)
     if not strategy.enabled:
         return "已停用"
+    fn = resolve_callable(strategy.callable) if strategy.callable is not None else None
     ops = directory / "ops"
     plan = read_json(ops / "plan.json", {}) or {}
     rebalance = strategy.settings["rebalance"]
@@ -187,6 +226,27 @@ def signal_account(
     nxt = calendar.next_period_end(day, rebalance)
     target_path = ops / "targets" / f"{execution}.json"
     existing = read_json(target_path)
+    carry = None
+    repeat_carry = len(reasons) == 1 and reasons[0].startswith("顺延补单：")
+    if strategy.settings["carry_blocked"] and (not reasons or repeat_carry):
+        carry = _carry(ops, plan, day)
+        if carry:
+            reasons = [f"顺延补单：{carry[0]}"]
+    if (
+        repeat_carry
+        and carry is None
+        and not (ops / "runs" / f"{execution}.json").exists()
+    ):
+        # 清除待补目标只影响尚未开跑的顺延单，同一天重跑也遵循最新计划。
+        if (
+            existing
+            and existing.get("signal_day") == day
+            and existing.get("reason") == reasons[0]
+        ):
+            target_path.unlink()
+        if plan.get("pending_execution_day") == execution:
+            plan["pending_execution_day"] = None
+        reasons = []
     if not reasons:
         write_json(
             ops / "plan.json",
@@ -200,6 +260,7 @@ def signal_account(
         and existing.get("signal_day") == day
         and existing.get("panel_version") == panel.version
         and existing.get("strategy") == fingerprint
+        and (not carry or existing.get("weights") == runner_safe(carry[1])[0])
     ):
         # 目标已写好；计划文件可能在上次写目标后中断，补齐。
         write_json(
@@ -237,14 +298,19 @@ def signal_account(
         )
         return "成交日已开始运行，目标不再改"
 
-    universe = strategy.settings["universe"]
-    top_n = strategy.settings["top_n"]
-    panel.ensure(pool_fields(universe))
-    alpha = signal_alpha(panel, strategy.expression())
-    row = len(panel.dates) - 1
-    pool = pool_row(panel, universe, row)
-    weights = select(alpha[row], pool, top_n, panel.symbols)
-    check_selection(panel, universe, alpha, row, pool, top_n, len(weights))
+    if carry:
+        weights = carry[1]
+    elif fn is not None:
+        weights = callable_weights(strategy, panel, day, fn)
+    else:
+        universe = strategy.settings["universe"]
+        top_n = strategy.settings["top_n"]
+        panel.ensure(pool_fields(universe))
+        alpha = signal_alpha(panel, strategy.expression())
+        row = len(panel.dates) - 1
+        pool = pool_row(panel, universe, row)
+        weights = select(alpha[row], pool, top_n, panel.symbols)
+        check_selection(panel, universe, alpha, row, pool, top_n, len(weights))
     safe, moved = runner_safe(weights)
     target = dict(
         version=1,

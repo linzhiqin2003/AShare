@@ -1,9 +1,16 @@
-"""证券档案：这里只表达申报单位和报价单位，完整费用规则留给 P3。"""
+"""将账户的回测设置换算为模拟券商的定点费率与整手规则。"""
 
-from paperbroker import Costs, Instrument, Lots, MarketConfig
+from dataclasses import replace
+from decimal import ROUND_HALF_UP, Decimal
+
+from paperbroker import Costs, Instrument, Lots, MarketConfig, money
 
 
-def instrument(symbol: str) -> Instrument:
+def _ppm(rate, scale=1_000_000):
+    return int((Decimal(str(rate)) * scale).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _profile(symbol: str) -> Instrument:
     if symbol.startswith(("688", "689")) and symbol.endswith(".SH"):
         return Instrument(lots=Lots(step=1, minimum=200), profile_id="star-v1")
     if symbol.endswith(".BJ"):
@@ -15,8 +22,44 @@ def instrument(symbol: str) -> Instrument:
     return Instrument()
 
 
-def configuration(symbols: list[str]) -> MarketConfig:
-    return MarketConfig(instruments={s: instrument(s) for s in symbols})
+def instrument(symbol: str, *, settings=None) -> Instrument:
+    profile = _profile(symbol)
+    if settings is None:
+        return profile
+    from ashare.platform.backtest.settings import DEFAULTS
+
+    s = DEFAULTS | settings
+    transfer = 0 if profile.profile_id == "fund-v1" else 10
+    return replace(
+        profile,
+        costs=replace(
+            profile.costs,
+            commission_ppm=_ppm(s["commission"]),
+            minimum=money(s["commission_min"]),
+            fee_rate_buy_ppm=transfer,
+            fee_rate_sell_ppm=transfer,
+        ),
+        lots=replace(profile.lots, minimum=max(profile.lots.step, profile.lots.minimum))
+        if s["lots"] == "board"
+        else Lots(step=1, minimum=1),
+    )
+
+
+def configuration(symbols: list[str], *, settings=None) -> MarketConfig:
+    profiles = {s: instrument(s, settings=settings) for s in symbols}
+    if settings is None:
+        return MarketConfig(instruments=profiles)
+    from ashare.platform.backtest.settings import DEFAULTS
+
+    s = DEFAULTS | settings
+    stock = instrument("600000.SH", settings=s)
+    return MarketConfig(
+        instruments=profiles,
+        costs=stock.costs,
+        lots=stock.lots,
+        dividend_tax_ppm=_ppm(s["dividend_tax"]),
+        slippage_ppm=_ppm(s["slippage_bps"], 100),
+    )
 
 
 def from_native(config: dict) -> tuple[float, MarketConfig]:

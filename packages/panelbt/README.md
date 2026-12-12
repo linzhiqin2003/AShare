@@ -22,6 +22,7 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 
 Targets execute on the supplied row: **the engine never shifts signals**.
 An all-NaN row means no rebalance; an all-zero row closes the portfolio.
+For an execution window, `Targets.from_dense(..., first_day=i)` uses market row `i` as row zero of the supplied array.
 `Targets.from_dense(..., kind="shares")` accepts exact signed share targets,
 including fractional/odd shares. Negative targets require
 `Config(margin=MarginModel(allow_short=True, ...))`.
@@ -49,8 +50,8 @@ result = bt.run_weights(
 `GroupWeightTargets(labels, long_group, short_group=-1, long_budget=1,
 short_budget=0)` shares integer labels across plans without expanding a dense
 target panel per group. `keep_weights` can also be a per-plan list in batch mode.
-The GIL is released during computation; concurrent callers must keep inputs
-unchanged. Borrowed array views are temporarily marked read-only and their
+The weight engine releases the GIL and reacquires it for NumPy dot products.
+Concurrent callers must keep inputs unchanged. Borrowed array views are temporarily marked read-only and their
 original flags restored after the last overlapping call, including on errors.
 This does not lock pre-existing aliases of the same storage. The independent
 NumPy oracle lives in `panelbt.reference_weights`.
@@ -67,7 +68,7 @@ the cash/share accounting performed by `run` or `run_batch`.
 
 `run_group_weights_batch(..., variants=[{"rebalance": 1}, {"rebalance": 3,
 "weighted": True, "record_holdings": True}])` shares daily neutralization,
-rankings, targets and price history across independent ledgers in one GIL-free
+rankings, targets and price history across independent ledgers in one
 call. Other arguments match `run_group_weights`; supply ledger options only in
 `variants`. Results follow variant order and own independent output arrays.
 Equal schedules also share common books; optional weighted books and sparse
@@ -243,22 +244,58 @@ liquidation. It is a simplified equity-based account, **not a regulatory broker
 ledger**. `markets.ashare_margin` requires caller-calibrated coefficients because
 exchange collateral/debt formulas are not identical to this model.
 
-`Config` also accepts `trade_band`, `dividend_tax_rate`, `cash_flow`, and
-`cash_rate` (rates are per period). `Costs` accepts directional daily taxes and
-fees, per-share commission, a commission floor/cap, panel slippage, and optional
-volume impact. All panels must be aligned and immutable while in use.
+`Config` also accepts `trade_band`, `dividend_tax_rate`, `cash_flow`,
+`cash_rate` (rates are per period), `initial_cash >= 0` (zero initial capital
+with external funding sets `nav = unit_nav`), and `reinvest_dividends=True`
+(commission-free fractional DRIP on long spot positions). `Targets` additionally
+supports incremental order modes `kind="delta_cash"` and `kind="delta_shares"`,
+which add or reduce listed columns without closing omitted holdings. `Costs`
+accepts directional daily taxes and fees, per-share commission, a commission
+floor/cap, panel slippage, and optional volume impact. All panels must be
+aligned and immutable while in use. Keep aliases stable for the entire lifetime
+of a borrowed plan. Use `plan.snapshot()` before handing a plan to another thread
+or reusing its source buffers. This copies the CSR arrays and any limit prices,
+recomputes validation summaries, and leaves the market shared.
 
-`result.nav` remains equity / initial capital. Use `result.returns` and
-`result.unit_nav` for flow-adjusted performance. `result.contribution` attributes
-security P&L including trading and borrow fees; cash interest and financing
-interest remain separate. `panelbt.metrics.summarize(result)` provides analytics.
+`run_batch(..., max_position_bytes=...)` optionally caps the dense holdings tensor
+(8 × strategies × days × securities bytes). This also applies when recording
+trades implicitly enables positions. A larger request raises `MemoryError` before
+execution. The cap excludes all other data, including sparse positions and trades.
+Use smaller batches, `record_positions="sparse"`, or `record_positions=False` as needed.
+File paths passed to `to_npz` are replaced only after a complete write in the
+same directory. File-like objects remain caller-managed streams.
+
+`result.nav` remains equity / initial capital (or `unit_nav` when
+`initial_cash == 0`). Use `result.returns` and `result.unit_nav` for
+time-weighted flow-adjusted performance, and `panelbt.metrics.xirr`,
+`cumulative_invested`, `cashflow_summary`, plus `markets.convert_home_flows` /
+`markets.home_currency_ledger` for money-weighted and cross-currency analysis.
+`result.contribution` attributes security P&L including trading and borrow fees;
+cash interest and financing interest remain separate.
+`panelbt.metrics.summarize(result)` provides analytics.
 `result.to_npz(path)` and `Result.from_npz(path)` use a versioned pickle-free
-archive. `result.to_frame(index=dates)` imports optional pandas lazily.
+archive. The default writer keeps v2 for ordinary results and v3 for sparse
+positions. Pass `result.to_npz(path, compact=True)` to omit immutable zero
+planes shared by the engine in a batch. If any are omitted, the archive
+requires a v4 reader. On load these planes remain read-only broadcasts.
+Disabled metrics remain `None`. The reader supports v1 through v4.
+`result.to_frame(index=dates)` imports optional pandas lazily.
 
 `run_batch(market, targets_list, costs, config, threads=0)` shares market panels;
-zero threads means all available CPUs. Thread counts do not change per-strategy
-floating-point execution order. Recording positions/trades explicitly allocates
-T×N (or K×T×N) output; leave `record_trades=False` for large batches.
+zero uses the current Rayon pool (by default the global pool), and one runs
+serially. Explicit parallel budgets are capped at the batch size. The four
+most recently used private pools are cached. Thread counts do not change per-strategy
+floating-point execution order. By default, `record_positions=None` follows
+`record_trades`. Set `record_trades=True, record_positions=False` for a fill
+ledger without the T×N holdings array (K×T×N for a batch). For holdings alone,
+set `record_positions=True` and leave trade recording off. A recorded ledger is
+a `TradesTable` with read-only NumPy columns such as `result.trades.qty`.
+Indexing returns a `Trade`, and slicing returns a view. A batch has one table
+per strategy. NPZ archives store these columns directly and can load older JSON ledgers.
+
+For sparse splits and dividends, pass `actions=CorporateActions(days, cols, split,
+cash_div, shape)` to `Market`. Coordinates must be sorted by day then column.
+`CorporateActions.from_dense(split, cash_div)` treats NaN as a neutral value by default.
 
 ## Futures hedge columns
 
@@ -428,6 +465,73 @@ those of a build without the feature. In a market with futures columns, exit
 rules act on the spot columns only (a scalar percentage applies to spot
 columns; per-security or T×N values must be NaN on futures columns) and limit
 targets are rejected. The exact semantics are in [SPEC.md](SPEC.md).
+
+## Portfolio exposure rules
+
+A spot weight plan can scale exposure using prior-close unit NAV. With the
+following plan the second close crosses the first tier. The third row has
+no scheduled target, so the policy halves the holding at execution.
+
+```python
+import numpy as np
+import panelbt as bt
+
+px = np.array([[10.], [8.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+policy = bt.PortfolioRules(
+    drawdown_tiers=((0.10, 0.5), (0.25, 0.0)), drawdown_recover=0.03,
+    portfolio_stop=0.30, portfolio_cooldown=5, vol_target=0.15, vol_window=20,
+)
+account = bt.Config(portfolio_rules=policy, record_trades=True,
+                    record_positions="sparse")
+plan = bt.Targets.from_dense([[0.9], [np.nan], [np.nan], [0.8]])
+managed = bt.run(bars, plan, config=account)
+assert managed.trades[1].reason == bt.TradeReason.PORTFOLIO_DRAWDOWN
+```
+
+The stop replaces scheduled orders, blocks the next five rows and resets
+its own peak at the fifth close. Use `portfolio_cooldown=-1` to wait for
+the next target. Volatility uses a full rolling sample or an EWMA with
+`vol_ewma_halflife`. Set `vol_rebalance_only=False` for mid-cycle volatility
+reductions. The same policy works with per-position rules, batches,
+streaming summaries and snapshots. See [SPEC.md](SPEC.md#portfolio-exposure-rules).
+
+## Strategies
+
+Use `bt.run_strategy(bars, strategy, ...)` to run all rows, or step and
+resume a runner. History ends before the decision row. This example funds
+each order using a drawdown measured at the previous close.
+
+```python
+import numpy as np
+import panelbt as bt
+
+class Ladder(bt.Strategy):
+    def on_bar(self, ctx):
+        past = ctx.history("close", 60, "ETF")
+        if past.size:
+            amount = 300 if ctx.prev_close("ETF") <= 0.8 * past.max() else 100
+            ctx.deposit(amount)
+            ctx.order_value("ETF", amount)
+
+px = np.array([[10.], [8.], [9.]])
+bars = bt.Market(px, px, px > 0, px > 0)
+account = bt.Config(initial_cash=0, min_qty=0, qty_step=0)
+runner = bt.StrategyRunner(bars, Ladder(), config=account,
+                           symbols=["ETF"], kind="delta_cash")
+runner.step()
+resumed = bt.StrategyRunner.restore(runner.snapshot(), bars, Ladder(),
+                                    config=account, symbols=["ETF"], kind="delta_cash")
+np.testing.assert_array_equal(resumed.run().cash_flow, [0, 100, 300])
+```
+
+In the default weight mode, `order_target_percent` and `close_position`
+carry other holdings at their last marked weights. `order_target_weights`
+replaces the whole row unless `clear_others=False`. In shares mode untouched
+quantities stay fixed. The delta modes accumulate `order_shares` or
+`order_value` calls. Look up one asset with `ctx.position(asset)` or read
+the lazy sparse mapping `ctx.positions`. The optional `on_after_bar` hook
+sees the next prepared boundary and a record of the completed row.
 
 ## Input validation
 

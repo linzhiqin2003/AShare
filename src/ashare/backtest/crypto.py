@@ -11,6 +11,7 @@ from panelbt import markets
 from ashare.data.crypto.events import asof
 from ashare.data.crypto.timeutil import DAY, HOUR, millis
 
+from .crypto_intraday import crypto_minute_market
 from .crypto_schedule import (
     DailyTargets,
     daily_targets,
@@ -18,9 +19,15 @@ from .crypto_schedule import (
     roll_time,
     top_n,
 )
+from .crypto_wallets import MarginBand, TwoWallet, TwoWalletResult, two_wallet
 
 __all__ = [
+    "MarginBand",
+    "TwoWallet",
+    "TwoWalletResult",
+    "two_wallet",
     "crypto_market",
+    "crypto_minute_market",
     "daily_targets",
     "top_n",
     "roll_time",
@@ -30,7 +37,7 @@ __all__ = [
 ]
 
 
-def intervals(times, mask, symbols, **extra):
+def intervals(times, mask, symbols, *, bar_ms=HOUR, **extra):
     records = []
     for j, name in enumerate(symbols):
         ids = np.flatnonzero(mask[:, j])
@@ -40,7 +47,7 @@ def intervals(times, mask, symbols, **extra):
                     dict(
                         symbol=str(name),
                         start=str(np.datetime64(int(times[group[0]]), "ms")),
-                        end=str(np.datetime64(int(times[group[-1]] + HOUR), "ms")),
+                        end=str(np.datetime64(int(times[group[-1]] + bar_ms), "ms")),
                         **extra,
                     )
                 )
@@ -73,18 +80,25 @@ class CryptoMarket:
     events: list
     kind: str
     dataset: object
+    bar_ms: int = HOUR
 
     @property
     def futures(self):
         return self.market.futures
 
+    @property
+    def periods_per_year(self) -> int:
+        return int(365 * (DAY // self.bar_ms))
+
     def daily(self, trade_hour=0):
         """日线仍由数据层聚合；day 是左端，available_at 是已完成时间。"""
+        if self.dataset is None:
+            raise ValueError("该市场未绑定小时数据集，请直接从分钟数据聚合日线")
         return self.dataset.daily(
             trade_hour=trade_hour,
             invalid_prices="carry",
             start=int(self.times[0]),
-            end=int(self.times[-1] + HOUR),
+            end=int(self.times[-1] + self.bar_ms),
             instruments=list(self.symbols),
         )
 
@@ -109,15 +123,21 @@ class CryptoMarket:
         )
 
     def daily_result(self, result, trade_hour=0):
-        """按 trade_hour 的完整区间报告；年化因子为 365，不改变小时记账。"""
+        """按 trade_hour 的完整区间报告；年化因子为 365，不改变原始 bar 记账。"""
         from .crypto_schedule import hour
 
+        bars_per_day = DAY // self.bar_ms
+        count_col = "hours" if self.bar_ms == HOUR else "bars"
         labels = (self.times - hour(trade_hour)) // DAY * DAY + hour(trade_hour)
         frame = pl.DataFrame(dict(day=labels, nav=result.nav, cash=result.cash))
         return (
             frame.group_by("day", maintain_order=True)
-            .agg(pl.col("nav").last(), pl.col("cash").last(), pl.len().alias("hours"))
-            .filter(pl.col("hours") == 24)
+            .agg(
+                pl.col("nav").last(),
+                pl.col("cash").last(),
+                pl.len().alias(count_col),
+            )
+            .filter(pl.col(count_col) == bars_per_day)
         )
 
 
@@ -139,7 +159,8 @@ def crypto_market(
 ):
     """[start,end) 小时面板 → 市场与信号视图，缺数据与规则缺口默认报错。
 
-    ``assume='previous'`` 显式沿用风险档案观测；未知交易对需有来源的规则映射。
+    ``assume='conservative'`` 在风险规则缺口取前后观测中更不利的一个，``assume='previous'``
+    沿用前一个观测；未知交易对需有来源的规则映射。
     已证实的停机可以持平；其他缺口须 allow_missing=True，资金费缺值不能放行。
     信号视图第 t 行只含第 t-1 小时已完成的成交收盘；不会使用上市前 settlement 占位。
     """
@@ -272,6 +293,7 @@ def crypto_market(
         else [],
         missing_intervals=missing_notes,
         halt_intervals=intervals(times, explained, names),
+        inferred_funding_intervals=intervals(times, (quality & 4096) != 0, names),
         partial_halt_cells=int(np.count_nonzero(quality & 512)),
         funding_price_approximation_cells=int(np.count_nonzero(quality & 16)),
         settlement_price_approximation_cells=int(np.count_nonzero(quality & 32)),
@@ -375,6 +397,7 @@ def crypto_market(
         can_sell=a["tradable"],
         volume=a["volume_engine"],
         futures=futures,
+        crypto_spot=kind == "spot",
     )
     signals = np.full(a["close"].shape, np.nan)
     signals[1:] = np.where(active[:-1], a["close"][:-1], np.nan)

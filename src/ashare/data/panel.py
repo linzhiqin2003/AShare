@@ -344,6 +344,23 @@ def build(
                 dilution_min=action_k_min,
                 allow_unreconciled=allow_unreconciled,
             )
+            # 对账已覆盖整代的公司行为（含增量复用的历史行），与矩阵一起原子发布。
+            from panelbt import CorporateActions
+
+            actions = CorporateActions.from_dense(
+                action_arrays["split"],
+                action_arrays["cash_dividend"],
+                nan_as_none=True,
+                validate=False,
+            )
+            np.savez(
+                staging / "corporate_actions.npz",
+                days=actions.days,
+                cols=actions.cols,
+                split=actions.split,
+                cash_div=actions.cash_div,
+                shape=np.asarray(shape, dtype=np.int64),
+            )
             action_arrays.clear()
             diagnostics["dividends"] = diagnostics["actions"]["dividends"]
             coverage = []

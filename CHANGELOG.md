@@ -1,5 +1,111 @@
 # Changelog
 
+## 2026-12-12（合入 PR #11–#13 `P-058`/`P-059`/`P-062` + 修复单因子 Notebook 环境变量泄漏）
+- **合入 PR #12（`67e4535`，`P-058` 研究平台按需解压序列）**：新增 `Store.open_series()` 上下文按图视图/收尾/对照所需字段惰性解压 NPZ；对比页直接复用已读样本内序列计算相关矩阵并避免并发版本错位；严格递增同日期轴跳过 `intersect1d`（乱序/重复/缺日仍走原路径）。6 场景耗时中位数降 33.6%–53.0%、峰值分配降 1.1%–69.4%，输出 SHA-256 逐位一致。
+- **合入 PR #11（`9250342`，`P-059` 模拟盘账本恢复与防污染修复）**：保持全链 WAL 校验，按快照偏移仅重放已校验尾段，恢复期间按跨日重筛历史并结束时一次生成待投递队列；修复校验和通过但缺字段的快照先覆盖内核再回退导致的污染。5 场景耗时降 17.2%–82.2%、峰值分配降最高 28.3%。
+- **合入 PR #13（`84c03b5`，`P-062` 平台事件流单快照读取）**：`Store.poll_events` 以单条索引 `LEFT JOIN` 同时读取任务状态与至多 128 条事件，消除空读与读状态间隙丢失终态事件的竞态，首屏移出事件循环、满页立即续传（64 变体空轮询 `3.18 → 0.83 ms`、301 条续传 `561 → 51 ms`）。
+- **修复 `docs/notebooks/ashare_single_factor.py` 导入期 `ASHARE_DATA_DIR` 泄漏**：移除模块导入时的 `os.environ.setdefault("ASHARE_DATA_DIR", ...)`，改为 `run_single_factor(..., panel=None)` 时经 `_default_data_root()` 显式传给 `ashare.data.open()`，根治随机测试顺序下偶发污染 `test_developer_environment_does_not_leak_into_tests` 的问题，并补回归测试。
+
+## 2026-12-12（合入 PR #10 稳定性与内存留存修复 `P-055..P-057` + 阿里云 OSS 共享数据同步）
+- **合入 PR #10（`d73a290`，稳定性、防损坏修复与 `P-055..P-057`）**：
+  - `paperbroker` WAL 提交后异常锁死故障句柄防旧快照覆盖新进度；`panelbt.Result.to_npz` 同目录临时文件原子替换（含 NumPy 2.1 ZIP 异常处理）+ `run_batch(max_position_bytes=...)` + `Targets.snapshot()`。
+  - 平台研究/回测调度器写库或启动失败后释放名额并退避补写终态，持仓缺档/超时返回 HTTP 503；四标签页严守并发预算并即时释放诊断/结果数组（`P-055`，4 页线程模式峰值 RSS −31.5%、进程模式耗时 −32.4%）；`panelops`/`portopt` 空闲 Rayon 线程池自动回收（`P-056`，额外线程 54 → 0）；`ashare.data.manifest` 用 `weakref.finalize` 修复 SQLite 连接与 WAL 泄漏（`P-057`，96 次开关泄漏连接 96 → 0、未回写 WAL 页 192 → 0）。
+- **阿里云 OSS 共享行情同步（`src/ashare/data/oss_sync.py`、`docs/OSS_SYNC.md`、`test/data/test_oss_sync.py`）**：
+  - 基于官方 `ossutil` v2 提供 `python -m ashare.data.oss_sync push|pull|status`，严格按公开行情白名单同步（`panels` 默认同步 A 股/基金/可转债/期货面板与美股 ETF；`full` 另同步 `cn/raw` 与 `sqlite3.backup()` 无 WAL 一致性清单快照），严禁触碰 `mining`/`paper`/`platform`/`research`/`live` 与 `account.json`；版本化面板先同步 `<version>/` 后原子发布 `current.json`，附 RAM 单桶读写/只读最小权限策略模板与离线单测。
+
+## 2026-12-12（x86 AVX-512 `log1p` 根因修复 + PR #9 `P-050..P-052` + PR #8 `P-053..P-054` + PR #5）
+- **修复 GitHub Linux x86 AVX-512 CI 偶发 1-ULP 失败（`portopt._rolling`、`ashare.risk.rolling`、`ashare.risk.fundamental`）**：定位 `test_rolling_batch_checkpoint_bits[131-291]` 在 AVX-512 机器上 `cmra_prefix[194, 127]` 出现 `0x96`/`0x95` 1-ULP 偏差的根因——NumPy 2.5.4 `DOUBLE_log1p_X86_V4` 用无符号右移检查步长，负步长（1D 或单行 2D `risk_free[:, ::-1]`）回退标量 glibc `log1p`，而多行 2D 被 `NpyIter` 缓冲为正步长走 Intel SVML `__svml_log1p8_ha`（且 1 元素逆序切片虽标 `C_CONTIGUOUS` 仍保留负步长）。统一经正步长 C 连续缓冲区调用 `np.log1p` 并补确定性回归测试。
+- **合入 PR #9（`P-050..P-052`，稀疏选股、按需简版估值与稠密窗口零拷贝错位，100% 逐字节无损）**：
+  - **P-050（`top_equal_targets`）**：平台与模拟盘共用 Rust `panelops.targets` 分块稀疏等权选股并保留旧版浮点求和修正；真实 2016–2024（2,187×5,929）日度前 100 选股 `799 → 68 ms`（−91.5%）、峰值 RSS `619 → 272 MiB`；全市场日频窗口回测 `1,136 → 221 ms`（−80.5%）、月频 `192 → 51 ms`（−73.4%）。
+  - **P-051（`_sample_marks`）**：简版报告只在采样日与期末按 64 日分块向前回溯实持列收盘价并缓存，全市场月频简版报告 `149.5 → 44.7 ms`（−70.1%），tracemalloc 峰值 `54.2 → 4.95 MiB`（−91%）。
+  - **P-052（`Targets.from_dense(first_day=...)`）**：稠密信号错位先裁尾再仅移动稀疏行号，省掉整张 `T×N` 移位副本与二次校验，4,846×5,929 低频错位 `13.0 → 6.0 ms`（−54.1%）、峰值 `574 → 368 MiB`。
+- **合入 PR #8（`P-053..P-054`，批量紧凑 v4 归档与有界 Rayon 线程池缓存，100% 逐字节无损）**：
+  - **P-053（v4 紧凑批量归档）**：`Result.to_npz(path, compact=True)` 省略引擎共享只读零广播日平面（读端兼容 v1–v4 并保持只读零广播），128×4,000×64 读回内存 `113.83 → 43.03 MiB`、读取 `156.63 → 118.71 ms`。
+  - **P-054（有界显式 Rayon 线程池缓存）**：`panelbt-core::with_pool` 在 `threads=0` 直接复用当前 Rayon 池、显式线程数按 4 槽 LRU 缓存，变化批次 K 线程数 `16→120` 压回恒定 `16`，热态中位数 `10.85 → 4.56 ms`。
+- **合入 PR #5（`docs/notebooks/single_factor_check.ipynb` + `ashare_single_factor.py`）并关闭已被替代的 PR #4**：合入前清理个人绝对路径与外部内部引用、改为 `plotly` 惰性导入、`scipy.stats.rankdata` 平均秩消除同值 RankIC 偏差、换手按有效收益日对齐并修复单边初始换手与空/单点 IR 边界、统一 `[0, stop)` 面板切片消除私有 API 依赖与 `end` 后前视风险，补充 `test/test_single_factor_notebook.py`（6 项回归测试）。
+
+## 2026-12-12（券商插件化体系 + Rust 组合路径规则与事件策略 + 可转债全生命周期回测）
+- **券商 / 行情 / 钩子 Mod 插件化体系（`ashare.broker` + `ashare.paper`，详见 `docs/BROKER_PLUGINS.md`、`docs/DESIGN.md` 9.2）**：
+  - 定义统一 9 态订单状态机（`OrderStatus`）、不可变领域模型与 `BrokerAdapter` / `FeedAdapter` / `HookPlugin` 协议（显式连接态不自重连、`BrokerQueryError` 严格区分查询失败与空结果、`client_order_id ≤ 24 ASCII` 幂等提交）。
+  - 基于 Python `entry_points` 实现 `ashare.brokers` / `ashare.feeds` / `ashare.hooks` / `ashare.mods` 严格发现（导入/注册/重名立即报错），内置 `"paper"`/`"paperbroker"`（`PaperBrokerAdapter` 包装现有 `paperbroker.Broker`，含崩盘恢复 `client_orders.json`）、`"tushare_rt"`/`"replay"`/`"minute"` 与 `"audit_log"`；外部实盘适配器（miniQMT / CTP / IBKR 等）可在独立包挂载、零污染主库依赖。
+  - 新增适配器前置预交易风控门 `RiskGuard`（实盘适配器默认 `dry_run=True` 必须人工显式关闭；单笔金额、单股权重、单日笔数、每秒速率、价格偏离、可卖数量、黑名单 7 项检查；`pause()` / `resume()` / `cancel_all()`；崩溃未决委托 `_uncertain` 核查与白名单脱敏审计日志）。
+  - 接入 `ashare.paper.ops`（`strategy.json` v1 100% 向后兼容，新增 `python -m ashare.paper plugins list [--json]` 与 `account create --broker/--feed/--hook`，插件产出的 v2 日报直接走 `daily reconcile` 影子对账、`unexplained_diff == 0.0`）。
+- **组合级路径依赖声明式规则与轻量事件驱动策略接口（`panelbt`，详见 `packages/panelbt/SPEC.md`、`docs/DESIGN.md` 4.22）**：
+  - **Rust 声明式 `PortfolioRules`**（`crates/panelbt-core/src/portfolio_rules.rs` + `Config.portfolio_rules`）：单态化编译保证未启用时零运行时开销且保持原有快照（`PBTSTEP3/4`）与冻结摘要逐位不变；启用时在 `run` / `run_batch` / `run_batch_summary` / `Simulator`（`PBTSTEP5` 快照可恢复）全链路提供严格因果的**回撤阶梯降仓**（含滞回恢复与非调仓日触发减仓）、**组合回撤止损与冷却重置**、**滚动 Welford / EWMA 目标波动率缩放**，新增 `TradeReason.PORTFOLIO_DRAWDOWN` / `PORTFOLIO_STOP`，并与独立纯 Python 参考实现 `reference_portfolio_rules.py` 随机逐位对拍通过。
+  - **轻量事件驱动 `Strategy` 接口**（`packages/panelbt/python/panelbt/strategy.py`）：在 Rust `Simulator` 上封装 `Strategy` / `Context` / `PositionView` / `StrategyRunner` / `run_strategy`，支持 `on_start` / `on_bar` / `on_after_bar` / `on_end`、四种目标下单模式与资金划转；`ctx.history()` 严格止于 `day - 1` 杜绝前视、`ctx.positions` 直连 Rust 稀疏持仓列（500 日 × 2,000 股 × 30 持仓每日读完整持仓仅 **34.9 ms**），支持无 pickle 的安全快照恢复。
+- **可转债全生命周期回测升级（`ashare.data.cb_rules` + `ashare.backtest.cb`，详见 `docs/CB_BACKTEST.md`、`docs/DESIGN.md` 6.15）**：
+  - 新增 `coupon_cashflows` 周年派息与 `coupon_tax_rate`（0% / 20% 利息税，严格防到期赎回价重复计息与摘牌后派息）、`PutEvent` 回售行权结算、`exchange_fees=True` 沪深经手费与 `in_conversion_period` 转股期掩码（保持原 `cb_market` 默认行为 100% 向后兼容）。
+  - 新增 `run_cb_backtest` 三模式赎回/转股生命周期（`"exit"` / `"redemption"` / `"convert"` 经济转股：Decimal 精确整股 + 零头现金、T+1 卖股含两代印花税与跌停/停牌顺延及逐笔重放对齐）、`compare_redemption_modes`、`cb_stock_market` 转债+正股联合面板、`double_low_weights` 双低轮动与 `discount_arb_backtest` 负溢价折价转股套利；2020–2024 真实 `data/cn/fund_panel/cb` 1,212 日双低周度轮动三模式净值分别为 2.4495 / 2.4145 / 2.4587，折价套利独立 Decimal 复算 0 股差、现金/权益误差 `< 1e-6` 元。
+
+## 2026-12-12（第五轮全链路无损内存优化 P-046..P-049）
+- **P-046（`ashare.data` 惰性 SQLite 清单与前缀扫描）**：`Manifest` 改为按需主键前缀范围扫描，避免 `ad.open()` 启动时全量反序列化 87,785 行分区元信息；`Store.open_reader` / `Manifest.pin_reader()` 用 `clonefile`/`FICLONE`/WAL 事务固定一致性快照并保持插入序。真实 `data/cn` 启动峰值 RSS `294.4 → 90.5 MB`（**−69.3%**）、耗时 `208.1 → 15.2 ms`（**13.7×**），期货组合构建提速 **3.73×**。
+- **P-047（`ashare.risk` 零拷贝 mmap 面板与低峰值初始化）**：新增零拷贝 `PanelView` 与 `_CastView` 惰性窗口转型、行业码 `int8/int16` 紧凑查找表、分块 `adjusted_returns` 与连续批量视图。600 日风险模型初始化峰值 RSS **`3,212.6 → 261.4 MB`（−91.9%）**，全程峰值 **`3,212.6 → 697.4 MB`（−78.3%，省 2.52 GB）**，总耗时 `3,714.7 → 1,602.2 ms`（**2.32×**），输出逐位一致。
+- **P-048（`ashare.platform` 与 `ashare.report` 内存瘦身与分块计算）**：`rank_ic` 零拷贝滞后视图、`_compute_ic_inputs` 改为 256 行分块调用 Rust `panelops.ts_ffill`（消除 438 MB 全矩阵临时分配且快 23.2%）、原地 `industry_l1`、`WindowPanel.corporate_actions()` 窗口稀疏直通、`build_tearsheet`/`extras.py` 向量化消费 `TradesTable` 与仅活跃列 `mark`/`contributions`/`concentration`。4 变体研究峰值 **`2,481.9 → 1,875.9 MB`（−24.4%，省 606 MB，快 1.61×）**，`tearsheet_extras` 峰值 **`1,261.5 → 766.3 MB`（−39.3%，快 2.43×）**。
+- **P-049（`panelbt` 零字节广播平面、流式摘要缓冲与 CSR 稀疏持仓）**：`run_batch_packed` 对全局未写入日平面返回只读 0 字节标量广播视图（K=1000 持有结果缓冲 `930.8 → 377.7 MB`，**−59.4%**）；`run_batch_summary` 切换为单序列 `SummaryClose`（50 万行 K=32 4 线程峰值增量仅 19.8 MB）；新增可选 `Config.record_positions="sparse"`（CSR `SparsePositions`、v3 归档与 `Stepper` 快照兼容）并直接接入 `ashare.report.build_tearsheet` 与平台回测引擎（19 年全市场持仓 `219.2 → 3.86 MB` **−98.2%** 且单次回测提速 **2.76×**；5 年 `tearsheet_extras` 开稀疏持仓峰值降至 **703.7 MB / −44.2%**）。
+- **一致性与验证**：真实 `data/cn` 7/7 场景输出 SHA-256 100% 逐位一致；无性能回退（主要路径提速 1.61×–22.5×）；详见 `docs/PERF_LOG.md`。
+
+## 2026-12-12（第四轮性能攻坚 P-038..P-045 + RQAlpha 外部独立对账 + 模拟盘 P3 闭环）
+- **平台行情复用与批量摘要（PR #6，P-038..P-039）**：平台回测工作进程按 `(窗口, trade_at)` 复用已校验 `Market`（变体回测 **6.9×**）；`panelbt.run_batch_summary` 逐日结算时流式累计回撤与收益和（永续批量 **1.26×**），保持双遍方差顺序与逐位一致。
+- **第四轮全链路非高频性能攻坚（P-040..P-045，详见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-040..P-045`）**：
+  - **P-040（`panelbt` 持仓记录解耦与零拷贝列式 `TradesTable`）**：新增 `Config.record_positions: bool | None = None` 与实现 `Sequence[Trade]` 的只读列式 `TradesTable`（Rust 零拷贝 10 列输出、v2 列式 `.npz` 归档兼容读取 v1 JSON），29.8 万笔合成回测 `398.3 → 68.3 ms`（**5.83×**，0 持仓内存），真实 A 股 53.9 万笔仅明细 **42.3 ms**（25 ns/笔，省 230 MB），冻结挖掘摘要逐位不变。
+  - **P-041（期货组合原生 Rust 换月驱动）**：`crates/panelbt-core/src/futures_portfolio.rs` 将 `FuturesPortfolio` 换月驱动下沉至 Rust（释放 GIL、免探针强平+到期读取、Rayon 共享日程批量并行），经 `FuturesBook.simulate_products` / `simulate_products_batch` 接入 `ashare.backtest.futures_step` 与 `FuturesPortfolio.run_batch`；真实 20 品种 × 620 合约（1,455 日）单次 **11.9×–16.9×**（1.75–2.57 ms），K=32 批量 **132×–228×**（4.70 ms），200 随机与真实三口径 100% 逐位一致。
+  - **P-042（稀疏 `CorporateActions` 与面板旁路索引）**：新增 `panelbt.CorporateActions` 与 Rust 并行 `extract_actions` / `action_index`（保留惰性 `Market.split`/`cash_div` 视图与旧版 `PBTSTEP2/3/4` 快照零物化兼容）；`ashare.data.panel.build` 同步发布 `corporate_actions.npz` 旁路、`Data.panel` 与 `market_from_panel` 直接按区间与证券投影重映射，4,846×5,929 公司行为转换由 460 MB / 62.8 ms 降至 1.7 MB / **3.84 ms**（旁路 **0.165 ms**），`Market` 完整构建提速 **3.0×–3.9×**。
+  - **P-043..P-045（风险模型全历史重建 Rust 管线）**：`crates/portopt-core` 新增批量 `RollingDescriptors`、`exposures_batch`、行主序增量 `SpecificMoments`、正交行业压缩 SVD `specific_variance` 与 `factor_covariance`，结合并行 `ModelCache` 落盘与零拷贝 `_prefix_chain`；真实 A 股（N=5,929, K=42）300 日无缓存 **0.632 s**（配对 **4.87×** / 空闲 **9.65×**）、600 日含缓存 **2.627 s**（**6.96×**）、全历史 4,846 日重建仅 **19.97 s**（无缓存）/ **24.02 s**（含落盘），精度达 $10^{-14}$–$10^{-19}$。
+- **外部独立体检（RQAlpha 6.5.1 对账，DESIGN 第 4 步，详见 `docs/RECON_RQALPHA.md`）**：
+  - 新增 `ashare.recon`（`rqalpha_bridge.py` + `reconcile.py`）与自动跳过测试 `test/recon/test_rqalpha_recon.py`，在隔离 `.cache/rqalpha-venv` 中直接将本地真实 `data/cn` 注入 RQAlpha `AbstractDataSource`（不进主依赖与许可证边界）。
+  - 5 年真实 A 股（2021–2025，1,212 日）6 场景审计全部通过：精确重放 **1,379/1,379** 与 **1,368/1,368** 匹配（0 股/0 元差，净值差 ≤ 0.005 bps），极端压力组（4 只非整数拆股 + 3 只退市 + 29 分红 + 科创板）净值差 `-0.015 bps`，独立权重偏差全部归因；同数据纯内存性能对比实测 `panelbt` 单次快 **7,800×–9,300×**、100 组批量快 **47,000×–81,000×**。
+- **研究→模拟盘闭环（P3，详见 `docs/PAPER_OPS.md`）**：
+  - `crates/tradecore` 新增定点费用/整手/红利税原语并接入 `crates/paperbroker-core`（含双向过户费、佣金上限、红利税、`buy_fees` 敞口，保持 v3 WAL/快照兼容）；`ashare.paper.profiles` 直接同步 `strategy.json` 参数。
+  - `ashare.paper.ops` 新增自定义 Python 策略钩子（`--callable module:func` / `--params` / `--fields` / `--allow-empty`）、`LiveSource` 活跃监控列表剪枝（清仓标的自动移出轮询）、`carry_blocked` 未成交残余跨日顺延、以及 `daily reconcile` / `nightly --reconcile` 影子回测四项归因（三日精确对账 0.0000 未解释差额，扰动四项精确拆解）。
+- **验证**：`ruff`（925 文件）、`cargo fmt`、`cargo clippy --locked -D warnings`、40 项 Rust 单测、**7,333 项 pytest**（0 失败）与 306 项前端 Vitest 全绿。
+
+## 2026-12-07（现金流回测引擎原语、美股 ETF 数据源与通用回测可视化）
+- 设计先更新 `docs/DESIGN.md`（4.20 节与 6.14 节）及 `packages/panelbt/SPEC.md`：
+  - **`panelbt` 内核与指标层（Rust + 纯 Python 参考实现对拍）**：
+    - 支持零初始本金启动（`Config.initial_cash >= 0.0`，为 0 时 `nav = unit_nav`、`equity` 记录真实货币市值、空仓不误判破产）。
+    - 新增增量下单目标模式 `Targets(kind="delta_cash" | "delta_shares")`：未列持仓保持不动、负值在现金账户合法并截断至清仓、支持声明式退出规则与 `Simulator` 步进及快照指纹校验；支持 `delta_cash` 多空平仓与反手。
+    - 新增分红自动再投 `Config(reinvest_dividends=True)`：在交易阶段起点免佣折算碎股再投（防 `Simulator.state` 前视泄漏，不改快照格式，资金守恒精确成立），退市/停牌/不可买自动退回现金。
+    - 新增纯 NumPy 资金流与跨币种分析：`panelbt.metrics.xirr`、`cumulative_invested`、`cashflow_summary`，以及 `panelbt.markets.convert_home_flows`、`home_currency_ledger`。
+  - **`ashare` 美股 ETF 数据层与现金流策略构造器**：
+    - 新增 `ashare.data.us_etf`（`USEtfStore` / `build_us_market`，在 `ashare.paths` 登记 `us_etf`）：本地 Parquet 缓存 Yahoo Finance 日线、真实拆股与分红，还原未复权历史价与拆股前分红并对照 `adjclose` 核验，使 `panelbt` 按真实历史股数执行拆股与 IBKR 按股佣金。
+    - 新增 `ashare.backtest.cashflow`：`DrawdownTier`、`drawdown_ladder_plan`、`periodic_dca_plan`、`salary_reserve_check` 与 `run_cashflow_strategy`。
+  - **通用回测报告与一键出图（`ashare.report`）**：
+    - 解除 `build_tearsheet` 对 `cash_flow != 0` 与 `initial_cash == 0` 的报错限制（使用 `unit_nav` 计时间加权指标并新增 `cashflow` 资金流区块；无资金流的既有 A 股报告与 `tearsheet.html` 逐字节不变）。
+    - 新增 `ashare.report.plot.plot_tearsheet`、`Tearsheet.save_png(path)` 及 `python -m ashare.report png`，支持任意回测（现金流多联图或标准净值双联图）一键导出高清 PNG。
+- 修复 `ashare.factor.mining.search._obj_digest` 对 `Config.reinvest_dividends=False` 默认值规范化省略，守住 `mining_cpu_digest.json` 与既有台账缓存逐位不变。
+- 验证：新增 21 项引擎/数据/报告/回归测试（含随机 Rust vs Python 参考对拍、零前视 DRIP 与快照恢复）；`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测、306 项前端单测、6,935 项 pytest 全绿（0 失败）。
+
+## 2026-12-06（第三轮全系统算法级优化 P-033..P-037 + BTC 5 分钟涨跌预测研究框架）
+- 全系统算法级优化（相对冻结基线 `6656598` 做 3 轮交替 AB/BA 配对，29/29 场景全部提速、0 回退；详见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-033..P-037`）：
+  - **P-033（`panelops-core` 截面稳定 LSD 基数排序）**：按 IEEE-754 保序双射实现 11-bit 6 趟 / 8-bit 8 趟稳定基数排序并跳过全同位段，接入 `cs_rank`、`group_returns`、`factor_autocorr`、`group_turnover`、`rank_ic` 及 `numpy_exact::RowOps::groups`（`turnover` 1.77×、`group_returns` 1.42×、`autocorr_rank` 1.34×、`rank_ic` 1.15×、`cs_rank` 1.11×，100% 逐位一致）。
+  - **P-034（`panelops-core` 瘦高面板时间轴并行与有序滑窗算法）**：零分配 `RowSlice`、瘦高面板（`N < workers, T >= 4096`）全算子时间轴逐位并行、$O(\log W)$ 二分 `sorted_mad`、单移位 `update_sorted`、缓存调优 Treap 阈值（`W > 1024` / `W > 4096`）与融合 `RANK`。BTC 5m（700k×1）提速 **1.32× – 41.77×**（`ts_mad(288)` 336.1 → 8.05 ms **41.77×**、`ts_median(288)` 179.8 → 4.96 ms **36.23×**、`ts_mad(2016)` 1698.9 → 99.6 ms **17.06×**）；A 股宽面板 `ts_mad(252)` 300.4 → 51.3 ms（**5.86×**），100% 逐位一致。
+  - **P-035（风险模型 FWL 闭式解与稀疏行 Gram 回归）**：`ashare.risk.fundamental.standardize` 用 Frisch–Waugh–Lovell $O(N)$ `bincount` 闭式解（**4.22×**，`max_diff = 6.88e-15`）；`orthogonalize` 改正规方程 + 条件数检查；`portopt-core::regress` 稀疏行上三角 Gram 累加 + 特征值条件数检查（**2.10×**，`df = 1.04e-17`），秩亏自动回退 SVD。
+  - **P-036（组合优化固定股票精确消元预处理）**：`ashare.portfolio.canonical` 消除 `lower == upper` 固定股票（精确折叠预算、暴露、换手与跟踪误差 SOC 标量行，支持全冻结与 `update_vectors`），`portopt-core::solve_many` 零克隆共享 CSC（N=2000 40% 冻结：Clarabel **1.75×**、Rust **1.72×**，`dobj = 1.17e-13`）。
+  - **P-037（`panelbt` 瘦高高频优化与 `run_batch_summary`）**：标量时间参数长度 1 零拷贝（单次省 78.4 MB 且保持快照哈希不变）、`Output.written_daily` 稀疏平面追踪（700k×1 `batch K=64` 1161.8 → 507.7 ms **2.29×**，100% 逐位一致）、新增恒定内存 `bt.run_batch_summary -> SummaryBatchResult`（K=64 **300.5 ms** / K=256 **1103.7 ms**）。
+- BTC 5 分钟涨跌预测研究框架（使用说明见 `docs/CRYPTO_5M_PREDICTION.md`）：
+  - `ashare.data.crypto.minute` 新增 `parse_interval`、`aggregate(frame, interval="5m")`、`resampled_bars`，不完整 bar 显式标 `complete=False`。
+  - `ashare.backtest.crypto` / `crypto_intraday.py` 新增 `crypto_minute_market(..., interval="5m")` 与通用 `bar_ms` / `periods_per_year`（5m 为 `105_120`）：严格 `signal_prices[t] = close[t-1]`、8h UTC 右边界精确资金费、整点网格规则映射避免 70 万诊断段膨胀、5m 标记价强平、可选 `fee_rate` 覆盖做 maker 敏感性研究。
+  - 新增 `ashare.data.crypto.btc5m` 与 `ashare.paths` 登记项 `crypto_btc5m`：通过本地 git 忽略的 `LOCATION.json` 指针零拷贝只读挂载 `Binance` 项目已下载的高颗粒度 BTC/Polymarket 数据（2024-01 起 1m 现货、2026-08 起 1s 现货、36,550 份 Polymarket 5m 历史合约、1,112.8 万条 L2 盘口深度曲线与原始逐档快照/成交），不复制数据、不写源目录。
+  - 新增 `ashare.factor.prediction` 研究子包：`forward_returns`（支持开盘/收盘口径与精确持仓区间资金费扣除）、`direction_labels`（死区过滤）、`purged_walk_forward` / `purged_kfold`、向量化 `roc_auc` / `brier_score` / `log_loss` / `information_coefficient` / `newey_west_tstat` / `non_overlapping_tstat` / `evaluate_predictions`、向量化滞回 `signal_to_positions` + 稀疏目标并行 `sweep_thresholds`（基于 `bt.run_batch_summary`）与前缀截断防前视自检 `check_causal` / `assert_causal`。
+- 验证：新增 5 组共 67 项回归与功能测试；`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测与 6,911 项 pytest 全绿（0 失败）。
+
+## 2026-12-06（回测引擎第二轮全面性能优化，P-026 至 P-032）
+- `panelbt` 内核与绑定（详细配对数据见 `docs/PERF_LOG.md` 与 `docs/perf_log.d/P-026..P-032`）：
+  - **P-026**：新增 `Market.first_close` 与按列惰性 `past_close` 缓存，根治晚上市/长期停牌回扫的 $O(T^2 N)$ 悬崖（合成 IPO 233.4 → 2.78 ms **83.9×**；真实 A 股 4841×5927 月度 493 → 12.1 ms **40.6×**、周度 3.67 s → 45.8 ms **80.1×**、全市场 18.2 s → 164.1 ms **110.9×**）；`step_down_quantity` 修复 `affordable` 细步长 ULP 死循环隐患；`merge_commands` 线性归并替代全数组排序去重；纯退市 $O(N+T)$ 快路径。
+  - **P-027**：新增 `BatchOutput` 与 `_core.run_batch` 直接写入 C 连续 `(K, T)` 张量、复用每线程 `RunScratch`、缓存 Rayon 线程池，并在 `py.detach` 中先做 CSR 结构校验防越界 panic；`bench/benchmark.py` K=1000 批量回测 491.1 → 171.0 ms（**2.87×**，后处理 213.9 → 0.414 ms **517×**），小批量 `K=2` 0.674 → 0.338 ms（**2.00×**）。
+  - **P-028**：订单 `Quote` 缓存复用、去除 `Core::open`/`Core::trade` 的 `#[inline(always)]`（`_core.abi3.so` `__text` 净减 34 KiB）、`open_basket` L1 `SpotPrep` 预计算（`long_short_scaled` 12.89 → 6.43 ms **2.01×**）、加密货币静默小时融合与稀疏 `wallets.close`（`crypto_70k` 177.0 → 95.2 ms **1.86×**）。
+  - **P-029**：`scan_close`/`scan_delist`/`action_index_checked` 单遍融合、并行 `_core.validate_ohlc`/`validate_crypto`/`from_dense`，`from_dense` 48.62 → 0.995 ms（**48.9×**）、`market_crypto_val` 62.68 → 8.29 ms（**7.57×**）、`market_val_ohlc` 52.41 → 15.31 ms（**3.42×**）、`market_val_8` 17.35 → 9.37 ms（**1.85×**）；`ashare.backtest.market.market_inputs` 改 `np.where` 提速 1.44× 并保留 `inf` 校验。
+  - **P-030**：`weights` 第 0 轮无冻结短路与 `held_dirty` 增量清零、`run_weights_batch` 64 行分块多线程并行（`weights_batch_11g` 135.2 → 27.6 ms **4.90×**）；`group_weights` `PriceTile` 256 列分块并行与重账本优先调度（`group_weights_10g` 121.6 → 75.0 ms **1.62×**；真实 A 股阶段 1 68.0 → 25.9 ms **2.63×**）。
+  - **P-031 / P-032**：Slice-by-4 CRC32 与零克隆 `Stepper::encode`（`sim_snapshot_roundtrip` 27.7 → 12.6 ms **2.20×**，保持 `PBTSTEP2/3/4` 逐字节兼容）、栈数组 `with_market!`、聚合 `state_info` + `DayRecord._make`（`sim_state_step_4000` 20.55 → 6.90 ms **2.98×**）、惰性零拷贝 `_market_digest`（`sim_init_full` 688.7 → 0.161 ms **4269×**）、`Trade` `slots=True` + Rust `TradeFactory`（`record_trades_d100` 293.5 → 110.8 ms **2.65×**）；`TwoWallet.step` 无回调小时免 16 数组深拷贝（4800h 229.6 → 167.3 ms **1.37×**）。
+- 验证：24 项交替 AB/BA 配对场景与真实 A 股（4841×5927）全部 100% SHA-256 逐位一致；新增 Rust 单测与 `test/test_perf_round2_regressions.py`（9 项），`make check` 全绿（35 项 Rust 单测 + 6,844 项 pytest，0 失败）。
+
+## 2026-11-15（加密货币第二批、分钟线、数据存放位置）
+- C4 两钱包（`ashare.backtest.crypto_wallets`）：现货腿 + U 本位腿动态划转，币安式 W/U 账本、可划转额规则、`MarginBand` 加预补资、按币数对冲、下架退出意图保留到两腿都处理完。内核导出与成交共用的开仓保证金判定，预补资用它回验（浮点舍入少开一张的问题追了三轮，最后从这里根治）。四轮独立审查；变异 28/28；旧接口 1,600 项输出逐位一致、400 份旧快照可恢复。
+- C5 / 历史规则：最近一个月资金费的推断延伸（显式开启、单独版本）；BTC/ETH 第一档、清算费按公告补齐历史，证据与推断分级。
+- C6 资金费率与基差因子（`ashare.factor.crypto`、`crypto_eval`，`docs/CRYPTO_FACTORS.md`）：季度合约仅信号数据集（交割后归档填充行登记为质量例外）；12 个按 `available_at` 标时间的时序因子；推断用可加对数收益、正向 Hodrick 1B、模拟的 Berger–Boos 保守 p 值、固定 8 名额 Holm。BTC/ETH 样本外 8 项确认检验全部不显著（报告 `docs/crypto_factors_report.md`）。设计经四轮对抗审查后重写推断方案。
+- C7 分钟线（`ashare.data.crypto.minute`，`docs/CRYPTO_MINUTE.md`）：BTC/ETH 现货、永续、标记价、指数价 1 分钟线，2020-01 起 2,891 万行、1.8 GB；1m 聚合 1h 与小时面板逐小时对账，约 0.015% 的差异来自官方两份归档本身。
+- D1 数据存放位置（`ashare.paths`，`docs/DATA_LOCATIONS.md`）：统一入口 `dataset_dir`，冷数据用 `LOCATION.json` 指针放外置盘、外置盘没挂或位置变量为空时报错而不是退回别处；`python -m ashare.paths status | move`（逐文件 SHA-256 核对后才删源）。本机已把 `dev`、`crypto`、`crypto_minute` 搬到外置盘。
+
 ## 2026-11-15（加密货币回测：币安现货、U 本位永续与季度）
 - 设计 `docs/DESIGN.md` 4.17、6.10（经三轮对抗审查定稿），规则事实与出处 `docs/markets/BINANCE.md`。引擎一律逐小时推进，日频策略只在 `trade_hour` 那一行下单；现货账户和合约账户第一批各自独立（两钱包放第二批 C4）。
 - `panelbt` 内核（`Futures(funding=, maint_rate=, liquidation=Liquidation(...), qty_step=, min_qty=, min_notional=)`，SPEC 新增一节）：资金费按收盘持有的张数在行右边界收付；维持保证金与初始保证金分开；按标记价格强平（开盘、成交后、盘中联合压力 λ、收盘四处检查），清算费按剩余权益封顶、穿仓缺口单列；随时间变化的下单规则与只减仓豁免。不开启时旧输出、快照逐位不变（1,200 份 + 300 份快照）。独立参考实现 `reference_crypto.py`、对拍 2,220 组、变异 27/27。

@@ -1,7 +1,7 @@
 //! Borrow contiguous NumPy inputs without copying; keep the GIL during borrowing.
 #![forbid(unsafe_code)]
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
-use paperbroker_core::{Config, Engine, Input, SimpleCosts, SimpleLots, WIDTH};
+use paperbroker_core::{Config, CostModel, Engine, Input, Side, SimpleCosts, SimpleLots, WIDTH};
 use pyo3::{
     exceptions::{PyOverflowError, PyValueError},
     prelude::*,
@@ -75,6 +75,20 @@ impl BrokerCore {
         }
         Engine::<SimpleCosts, SimpleLots>::validate_quotes(quotes.as_slice()?, symbols)
             .map_err(PyValueError::new_err)
+    }
+    fn buy_fees(&self, symbol: usize, notional: i64) -> PyResult<i64> {
+        let config = &self.engine.state.config;
+        if symbol >= config.symbols || notional < 0 {
+            return Err(PyValueError::new_err("invalid fee request"));
+        }
+        let fees =
+            config
+                .costs
+                .cumulative(symbol, config.instruments.get(symbol), Side::Buy, notional);
+        fees.commission
+            .checked_add(fees.tax)
+            .and_then(|v| v.checked_add(fees.other))
+            .ok_or_else(|| PyOverflowError::new_err("fee overflow"))
     }
     fn dump(&self) -> String {
         self.engine.dump()

@@ -53,6 +53,11 @@ All panels are C-contiguous float64 arrays, T rows by N securities. Masks are
 same-shaped C-contiguous bool arrays. NaN and infinity are missing; false mask
 cells are excluded historically and in the output. Inputs remain unchanged;
 results are new arrays. Invalid types/layouts raise errors instead of converting.
+Thread pools are cached by width. A pool unused for 16 subsequent pool
+requests is retired. The cache keeps at most 64 workers in total, or one
+larger pool when explicitly or automatically requested. In-flight work keeps
+its own reference. These limits apply per extension, not across processes.
+
 Native computation releases the GIL; callers must not mutate borrowed inputs
 concurrently. Thread count never changes the order of an individual reduction.
 

@@ -9,11 +9,16 @@ import numpy as np
 
 from . import _core
 from .models import (
+    _TARGET_KINDS,
+    _ZERO_BOOL,
+    _ZERO_F64,
+    _ZERO_I64,
     COUNTERS,
     CRYPTO_COUNTERS,
     CRYPTO_METRICS,
     EXTRA_COUNTERS,
     METRICS,
+    PORTFOLIO_COUNTERS,
     RULE_COUNTERS,
     Config,
     Costs,
@@ -23,12 +28,38 @@ from .models import (
     Market,
     Result,
     Rules,
+    SparsePositions,
+    SummaryBatchResult,
     Targets,
-    Trade,
-    TradeReason,
+    TradesTable,
     array,
     vector,
 )
+
+
+def _time_vector(value, t, name, *, nonnegative=True):
+    """Keep large scalar time-series parameters length-1 to avoid O(T) allocations."""
+    try:
+        a = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{name}: expected a numeric scalar or length {t} vector"
+        ) from exc
+    if a.ndim == 0:
+        v = float(a)
+        if not np.isfinite(v) or (nonnegative and v < 0):
+            kind = "nonnegative " if nonnegative else ""
+            raise ValueError(f"{name}: expected finite {kind}values")
+        result = np.full(t if t <= 64 else 1, v, dtype=np.float64)
+        result.flags.writeable = False
+        return result
+    a = array(a, name, np.float64, 1)
+    if a.shape != (t,):
+        raise ValueError(f"{name}: expected scalar or length {t}")
+    if not np.isfinite(a).all() or (nonnegative and (a < 0).any()):
+        kind = "nonnegative " if nonnegative else ""
+        raise ValueError(f"{name}: expected finite {kind}values")
+    return a
 
 
 def _panel(value, t, n, name, *, optional=False):
@@ -160,6 +191,8 @@ def _prepare(
     if not isinstance(market, Market):
         raise ValueError("market: expected Market")
     t, n = market.shape
+    if config.portfolio_rules is not None and market.futures is not None:
+        raise ValueError("portfolio_rules: spot only, incompatible with futures")
     margin = config.margin
     for target in targets:
         if not isinstance(target, Targets):
@@ -193,8 +226,8 @@ def _prepare(
             valid = False
         if not valid:
             raise ValueError(f"{name}: expected finite nonnegative scalar")
-    if config.initial_cash <= 0 or costs.impact_exponent <= 0:
-        raise ValueError("initial_cash/impact_exponent: expected > 0")
+    if costs.impact_exponent <= 0:
+        raise ValueError("impact_exponent: expected > 0")
     for name in ("max_participation", "delist_recovery", "cash_buffer"):
         if getattr(config, name) > 1:
             raise ValueError(f"{name}: expected [0, 1]")
@@ -203,7 +236,7 @@ def _prepare(
     if margin.margin_call not in ("liquidate", "record"):
         raise ValueError("margin_call: expected liquidate or record")
     vectors = [
-        vector(getattr(costs, k), t, k)
+        _time_vector(getattr(costs, k), t, k)
         for k in (
             "tax_sell",
             "tax_buy",
@@ -218,19 +251,14 @@ def _prepare(
         vector(config.qty_step, n, "qty_step"),
     ]
     vectors += [
-        vector(getattr(config, k), t, k) for k in ("dividend_tax_rate", "cash_rate")
+        _time_vector(getattr(config, k), t, k)
+        for k in ("dividend_tax_rate", "cash_rate")
     ]
     if (vectors[8] > 1).any():
         raise ValueError("dividend_tax_rate: expected [0, 1]")
-    flow = np.asarray(config.cash_flow, dtype=float)
-    if flow.ndim == 0:
-        flow = np.full(t, flow)
-    flow = array(flow, "cash_flow", np.float64, 1)
-    if flow.shape != (t,) or not np.isfinite(flow).all():
-        raise ValueError("cash_flow: expected finite length T")
-    vectors += [flow]
+    vectors += [_time_vector(config.cash_flow, t, "cash_flow", nonnegative=False)]
     vectors += [
-        vector(getattr(margin, k), t, k)
+        _time_vector(getattr(margin, k), t, k)
         for k in (
             "long_initial",
             "short_initial",
@@ -242,8 +270,14 @@ def _prepare(
     ef, eb = np.empty((0, 0)), np.empty((0, 0), bool)
     floats = [
         getattr(market, k) if getattr(market, k) is not None else ef
-        for k in ("exec_price", "close", "volume", "split", "cash_div")
+        for k in ("exec_price", "close", "volume")
     ]
+    # Dense action inputs remain in these slots for legacy snapshot fingerprints.
+    floats += (
+        [ef, ef]
+        if market.actions is not None
+        else [ef if a is None else a for a in (market.split, market.cash_div)]
+    )
     slip = _panel(costs.slippage, t, n, "slippage")
     if (slip >= 1).any():
         raise ValueError("slippage: expected < 1")
@@ -265,7 +299,7 @@ def _prepare(
             x.indptr,
             x.cols,
             x.weights,
-            x.kind == "shares",
+            _TARGET_KINDS[x.kind],
             _EMPTY if x.limits is None else x.limits,
         )
         for x in targets
@@ -288,6 +322,18 @@ def _prepare(
         margin.margin_call == "liquidate",
         classic,
     ]
+    if not isinstance(config.reinvest_dividends, bool):
+        raise ValueError("reinvest_dividends: expected bool")
+    if config.record_positions == "sparse":
+        flags.extend((market.crypto_spot, config.reinvest_dividends, False, True))
+    elif config.records_positions != config.record_trades:
+        flags.extend(
+            (market.crypto_spot, config.reinvest_dividends, config.records_positions)
+        )
+    elif config.reinvest_dividends:
+        flags.extend((market.crypto_spot, True))
+    elif market.crypto_spot:
+        flags.append(True)
     if market.futures is None:
         futures = (
             np.empty(0, dtype=np.uint8),
@@ -344,7 +390,13 @@ def _prepare(
         scalars,
         flags,
         market.first_delist,
-        (market.action_indptr, market.action_cols),
+        (
+            market.action_indptr,
+            market.action_cols,
+            market.first_close,
+            market.action_split,
+            market.action_div,
+        ),
         futures,
     )
 
@@ -366,27 +418,45 @@ def _validated(market: Market, targets: Sequence[Targets]) -> bool:
     return market.validated and all(x.validated for x in targets)
 
 
-def _trades(raw: dict[str, Any]):
-    if raw["trades"] is None:
+def _portfolio_args(config):
+    rules = config.portfolio_rules
+    if rules is None:
         return None
-    if not raw["reasons"]:
-        return [Trade(*x) for x in raw["trades"]]
-    reasons = dict(raw["reasons"])
-    return [
-        Trade(*x, TradeReason(reasons[k])) if k in reasons else Trade(*x)
-        for k, x in enumerate(raw["trades"])
-    ]
+    return (
+        rules.drawdown_tiers,
+        rules.drawdown_recover,
+        rules.de_risk_on_trigger,
+        rules.portfolio_stop,
+        rules.portfolio_cooldown,
+        rules.vol_target,
+        rules.vol_window,
+        rules.vol_ewma_halflife,
+        rules.vol_periods_per_year,
+        rules.vol_min_scale,
+        rules.vol_max_scale,
+        rules.vol_rebalance_only,
+    )
+
+
+def _rule_keys(size):
+    if size == len(PORTFOLIO_COUNTERS):
+        return PORTFOLIO_COUNTERS
+    if size == len(RULE_COUNTERS):
+        return RULE_COUNTERS
+    return RULE_COUNTERS + PORTFOLIO_COUNTERS
 
 
 def _diagnostics(raw: dict[str, Any]) -> dict:
     out = dict(zip(COUNTERS, raw["counts"][: len(COUNTERS)], strict=True))
     if raw["rule_counts"]:
-        out.update(zip(RULE_COUNTERS, raw["rule_counts"], strict=True))
+        out.update(
+            zip(_rule_keys(len(raw["rule_counts"])), raw["rule_counts"], strict=True)
+        )
     return out
 
 
 def _result(
-    raw: dict[str, Any], validated: bool = True, crypto: bool = False
+    raw: dict[str, Any], validated: bool = True, crypto: bool = False, initial_cash=None
 ) -> Result:
     metrics = METRICS + (CRYPTO_METRICS if crypto else ())
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
@@ -400,8 +470,14 @@ def _result(
     }
     return Result(
         **values,
-        positions=raw["positions"],
-        trades=_trades(raw),
+        wallet_balance=raw.get("wallet_balance"),
+        unrealized=raw.get("unrealized"),
+        positions=SparsePositions(
+            (raw["daily"].shape[1], len(raw["contribution"])), *raw["positions"]
+        )
+        if isinstance(raw["positions"], tuple)
+        else raw["positions"],
+        trades=TradesTable(*raw["trades"]) if raw["trades"] is not None else None,
         delist_events=[DelistEvent(*x) for x in raw["events"]],
         diagnostics=_diagnostics(raw),
         coverage=dict(
@@ -416,6 +492,7 @@ def _result(
         bankruptcy_events=raw["bankruptcies"],
         expiry_events=[ExpiryEvent(*x) for x in raw["expiries"]],
         inputs_validated=validated,
+        initial_cash=initial_cash,
     )
 
 
@@ -433,12 +510,21 @@ def run(
         *_checks([targets], config),
         1,
         _rule_args(market, [targets], config),
+        _portfolio_args(config),
     )[0]
     return _result(
         raw,
         _validated(market, [targets]),
         bool(market.futures and market.futures.has_crypto),
+        config.initial_cash,
     )
+
+
+_F64_METRICS_BASE = tuple(
+    k for k in METRICS if not k.startswith("n_") and k != "margin_call"
+)
+_F64_METRICS_CRYPTO = _F64_METRICS_BASE + CRYPTO_METRICS
+_I64_METRICS = tuple(k for k in METRICS if k.startswith("n_"))
 
 
 def run_batch(
@@ -447,29 +533,187 @@ def run_batch(
     costs: Costs | None = None,
     config: Config | None = None,
     threads: int = 0,
+    *,
+    max_position_bytes: int | None = None,
 ) -> Result:
-    """Share one market across K strategies; threads=0 uses available CPUs."""
+    """Share one market across K strategies. Zero threads uses the available CPUs.
+
+    Index the returned Result by strategy. Unwritten daily metrics are read-only
+    broadcast arrays. Sparse recording returns one SparsePositions per strategy.
+    max_position_bytes limits the dense holdings allocation only. Other results,
+    sparse positions, inputs and workspace are outside this optional limit.
+    """
     if not isinstance(threads, int) or isinstance(threads, bool) or threads < 0:
         raise ValueError("threads: expected nonnegative integer")
     config = config or Config()
+    if max_position_bytes is not None and (
+        isinstance(max_position_bytes, bool)
+        or not isinstance(max_position_bytes, int)
+        or max_position_bytes < 0
+    ):
+        raise ValueError("max_position_bytes: expected a nonnegative integer or None")
+    if config.records_positions and config.record_positions != "sparse":
+        if not isinstance(market, Market):
+            raise ValueError("market: expected Market")
+        # Python integer products cannot wrap. Check before preparing or copying
+        # any inputs, even when only trade recording was explicitly requested.
+        t, n = market.shape
+        required = len(targets) * t * n * 8
+        if required > np.iinfo(np.intp).max or (
+            max_position_bytes is not None and required > max_position_bytes
+        ):
+            raise MemoryError(
+                f"dense positions require {required} bytes; reduce the batch size "
+                "or set record_positions='sparse' or False"
+            )
     return _batch_result(
-        _core.run(
+        _core.run_batch(
             *_prepare(market, targets, costs or Costs(), config),
             *_checks(targets, config),
             threads,
             _rule_args(market, targets, config),
+            _portfolio_args(config),
         ),
         *market.shape,
         config.record_trades,
         _validated(market, targets),
         bool(market.futures and market.futures.has_crypto),
+        bool(market.futures and market.futures.liquidation),
+        config.initial_cash,
+        record_positions=config.record_positions,
     )
 
 
-def _batch_result(raw, t, n, record, validated=True, crypto=False):
+def run_batch_summary(
+    market: Market,
+    targets: Sequence[Targets],
+    costs: Costs | None = None,
+    config: Config | None = None,
+    threads: int = 0,
+) -> SummaryBatchResult:
+    """Return per-strategy scalars, keeping one return series per worker.
+
+    Executes the exact same kernel as `run_batch` without allocating (K, T) daily
+    arrays, ideal for large parameter sweeps on long intraday panels (e.g. 5m crypto).
+    """
+    if not isinstance(threads, int) or isinstance(threads, bool) or threads < 0:
+        raise ValueError("threads: expected nonnegative integer")
+    config = config or Config()
+    crypto = bool(market.futures and market.futures.has_crypto)
+    raw = _core.run_batch_summary(
+        *_prepare(market, targets, costs or Costs(), config),
+        *_checks(targets, config),
+        threads,
+        _rule_args(market, targets, config),
+        _portfolio_args(config),
+    )
+    counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
+    counts = raw["counts"]
+    diagnostics = {k: counts[:, i] for i, k in enumerate(COUNTERS)}
+    if config.portfolio_rules is not None:
+        names = (RULE_COUNTERS if config.rules else ()) + PORTFOLIO_COUNTERS
+        diagnostics.update(
+            {
+                k: counts[:, i]
+                for i, k in enumerate(names, len(COUNTERS) + len(counters))
+            }
+        )
+    return SummaryBatchResult(
+        final_nav=raw["final_nav"],
+        final_unit_nav=raw["final_unit_nav"],
+        final_equity=raw["final_equity"],
+        final_cash=raw["final_cash"],
+        max_drawdown=raw["max_drawdown"],
+        return_mean=raw["return_mean"],
+        return_std=raw["return_std"],
+        total_turnover=raw["total_turnover"],
+        total_commission=raw["total_commission"],
+        total_tax=raw["total_tax"],
+        total_other_fee=raw["total_other_fee"],
+        total_slippage=raw["total_slippage"],
+        total_impact=raw["total_impact"],
+        total_funding=raw["total_funding"] if crypto else None,
+        total_clearance_fee=raw["total_clearance_fee"] if crypto else None,
+        total_bankruptcy_deficit=raw["total_bankruptcy_deficit"] if crypto else None,
+        diagnostics=diagnostics,
+        coverage={k: counts[:, len(COUNTERS) + i] for i, k in enumerate(counters)},
+        inputs_validated=_validated(market, targets),
+    )
+
+
+def _batch_result(
+    raw,
+    t,
+    n,
+    record,
+    validated=True,
+    crypto=False,
+    wallet=False,
+    initial_cash=None,
+    *,
+    record_positions=None,
+):
     metrics = METRICS + (CRYPTO_METRICS if crypto else ())
     counters = EXTRA_COUNTERS + (CRYPTO_COUNTERS if crypto else ())
-    if not record:
+    if isinstance(raw, dict) and raw.get("packed"):
+        f64_keys = _F64_METRICS_CRYPTO if crypto else _F64_METRICS_BASE
+        counts = raw["counts"]
+        shape = (counts.shape[0], t)
+
+        def plane(value, zero):
+            return np.broadcast_to(zero, shape) if value is None else value
+
+        daily = {
+            k: plane(v, _ZERO_F64)
+            for k, v in zip(f64_keys, raw["daily_f64"], strict=True)
+        }
+        daily.update(
+            {
+                k: plane(v, _ZERO_I64)
+                for k, v in zip(_I64_METRICS, raw["daily_i64"], strict=True)
+            }
+        )
+        daily["margin_call"] = plane(raw["margin_call"], _ZERO_BOOL)
+        rule_counts = raw["rule_counts"]
+        return Result(
+            **daily,
+            wallet_balance=raw.get("wallet_balance")
+            if "wallet_balance" in raw
+            else (np.empty((0, t)) if wallet else None),
+            unrealized=raw.get("unrealized")
+            if "unrealized" in raw
+            else (np.empty((0, t)) if wallet else None),
+            positions=[SparsePositions((t, n), *row) for row in raw["positions"]]
+            if isinstance(raw["positions"], list)
+            else raw["positions"],
+            trades=[TradesTable(*row) for row in raw["trades"]]
+            if raw["trades"] is not None
+            else None,
+            diagnostics={key: counts[:, i] for i, key in enumerate(COUNTERS)}
+            | (
+                {}
+                if rule_counts is None
+                else {
+                    k: rule_counts[:, i]
+                    for i, k in enumerate(_rule_keys(rule_counts.shape[1]))
+                }
+            ),
+            coverage={
+                key: counts[:, len(COUNTERS) + i] for i, key in enumerate(counters)
+            },
+            delist_events=[[DelistEvent(*e) for e in row] for row in raw["events"]],
+            liquidation_events=[
+                [LiquidationEvent(*e) for e in row] for row in raw["liquidations"]
+            ],
+            bankruptcy_events=raw["bankruptcies"],
+            expiry_events=[[ExpiryEvent(*e) for e in row] for row in raw["expiries"]],
+            contribution=raw["contribution"],
+            inputs_validated=validated,
+            initial_cash=initial_cash,
+        )
+    if record_positions is None:
+        record_positions = record
+    if not record and not record_positions:
         # Assemble one contiguous daily tensor without K intermediate Results.
         tensor = (
             np.stack([x["daily"] for x in raw])
@@ -494,13 +738,24 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False):
         }
         return Result(
             **daily,
+            **{
+                k: np.stack([x[k] for x in raw])
+                if raw and k in raw[0]
+                else np.empty((0, t))
+                if wallet
+                else None
+                for k in ("wallet_balance", "unrealized")
+            },
             positions=None,
             trades=None,
             diagnostics={key: counts[:, i] for i, key in enumerate(COUNTERS)}
             | (
                 {}
                 if rule_counts is None
-                else {k: rule_counts[:, i] for i, k in enumerate(RULE_COUNTERS)}
+                else {
+                    k: rule_counts[:, i]
+                    for i, k in enumerate(_rule_keys(rule_counts.shape[1]))
+                }
             ),
             coverage={
                 key: counts[:, len(COUNTERS) + i] for i, key in enumerate(counters)
@@ -515,8 +770,12 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False):
             if raw
             else np.empty((0, n)),
             inputs_validated=validated,
+            initial_cash=initial_cash,
         )
     results = [_result(x, validated, crypto) for x in raw]
+    metrics += tuple(
+        k for k in ("wallet_balance", "unrealized") if wallet or (raw and k in raw[0])
+    )
     daily = {
         k: np.stack([getattr(x, k) for x in results])
         if results
@@ -532,10 +791,12 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False):
     }
     return Result(
         **daily,
-        positions=(
+        positions=[x.positions for x in results]
+        if record_positions == "sparse"
+        else (
             np.stack([x.positions for x in results]) if results else np.empty((0, t, n))
         )
-        if record
+        if record_positions
         else None,
         trades=[x.trades for x in results] if record else None,
         delist_events=[x.delist_events for x in results],
@@ -554,4 +815,5 @@ def _batch_result(raw, t, n, record, validated=True, crypto=False):
         bankruptcy_events=[x.bankruptcy_events for x in results],
         expiry_events=[x.expiry_events for x in results],
         inputs_validated=validated,
+        initial_cash=initial_cash,
     )

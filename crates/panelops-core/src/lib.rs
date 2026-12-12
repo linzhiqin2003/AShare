@@ -102,11 +102,113 @@ fn order_key(value: f64) -> u64 {
         !bits
     }
 }
-fn rank_in_place(v: &mut [f64], ids: &mut Vec<(u64, usize)>, normalize: bool) {
+/// Stable LSD radix sort on `(u64, T)` by `.0`, preserving input order for ties.
+/// Falls back to stable comparison sort on tiny slices where histogram overhead dominates.
+pub(crate) fn radix_sort_pairs<T: Copy + Default>(
+    data: &mut [(u64, T)],
+    scratch: &mut Vec<(u64, T)>,
+) {
+    let n = data.len();
+    if n < 128 || n > u32::MAX as usize {
+        data.sort_by_key(|p| p.0);
+        return;
+    }
+    let first = data[0].0;
+    let n_u32 = n as u32;
+    scratch.resize(n, (0, T::default()));
+    let mut in_scratch = false;
+    if n < 1024 {
+        let mut counts = [[0u32; 256]; 8];
+        for &(k, _) in data.iter() {
+            counts[0][(k & 0xff) as usize] += 1;
+            counts[1][((k >> 8) & 0xff) as usize] += 1;
+            counts[2][((k >> 16) & 0xff) as usize] += 1;
+            counts[3][((k >> 24) & 0xff) as usize] += 1;
+            counts[4][((k >> 32) & 0xff) as usize] += 1;
+            counts[5][((k >> 40) & 0xff) as usize] += 1;
+            counts[6][((k >> 48) & 0xff) as usize] += 1;
+            counts[7][((k >> 56) & 0xff) as usize] += 1;
+        }
+        for (pass, hist) in counts.iter_mut().enumerate() {
+            let shift = pass * 8;
+            if hist[((first >> shift) & 0xff) as usize] == n_u32 {
+                continue;
+            }
+            let mut sum = 0u32;
+            for c in hist.iter_mut() {
+                let v = *c;
+                *c = sum;
+                sum += v;
+            }
+            let (src, dst) = if in_scratch {
+                (&scratch[..n], &mut *data)
+            } else {
+                (&*data, &mut scratch[..n])
+            };
+            for &item in src {
+                let b = ((item.0 >> shift) & 0xff) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos + 1) as u32;
+                dst[pos] = item;
+            }
+            in_scratch = !in_scratch;
+        }
+    } else {
+        // 11 + 11 + 11 + 11 + 10 + 10 = 64 bits in 6 passes.
+        const SHIFTS: [u32; 6] = [0, 11, 22, 33, 44, 54];
+        const MASKS: [u64; 6] = [0x7ff, 0x7ff, 0x7ff, 0x7ff, 0x3ff, 0x3ff];
+        const SIZES: [usize; 6] = [2048, 2048, 2048, 2048, 1024, 1024];
+        let mut counts = [[0u32; 2048]; 6];
+        for &(k, _) in data.iter() {
+            counts[0][(k & 0x7ff) as usize] += 1;
+            counts[1][((k >> 11) & 0x7ff) as usize] += 1;
+            counts[2][((k >> 22) & 0x7ff) as usize] += 1;
+            counts[3][((k >> 33) & 0x7ff) as usize] += 1;
+            counts[4][((k >> 44) & 0x3ff) as usize] += 1;
+            counts[5][((k >> 54) & 0x3ff) as usize] += 1;
+        }
+        for pass in 0..6 {
+            let shift = SHIFTS[pass];
+            let mask = MASKS[pass];
+            let hist = &mut counts[pass][..SIZES[pass]];
+            if hist[((first >> shift) & mask) as usize] == n_u32 {
+                continue;
+            }
+            let mut sum = 0u32;
+            for c in hist.iter_mut() {
+                let v = *c;
+                *c = sum;
+                sum += v;
+            }
+            let (src, dst) = if in_scratch {
+                (&scratch[..n], &mut *data)
+            } else {
+                (&*data, &mut scratch[..n])
+            };
+            for &item in src {
+                let b = ((item.0 >> shift) & mask) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos + 1) as u32;
+                dst[pos] = item;
+            }
+            in_scratch = !in_scratch;
+        }
+    }
+    if in_scratch {
+        data.copy_from_slice(&scratch[..n]);
+    }
+}
+
+fn rank_in_place(
+    v: &mut [f64],
+    ids: &mut Vec<(u64, usize)>,
+    radix: &mut Vec<(u64, usize)>,
+    normalize: bool,
+) {
     ids.clear();
     ids.extend(v.iter().enumerate().map(|(i, &x)| (order_key(x), i)));
-    // Keys are contiguous. Sorting does not gather the value vector at each comparison.
-    ids.sort_unstable_by_key(|p| p.0);
+    // Keys are contiguous; stable LSD radix sort runs in O(N) without value gathers.
+    radix_sort_pairs(ids, radix);
     let mut start = 0;
     while start < ids.len() {
         let mut end = start + 1;
@@ -176,6 +278,7 @@ struct CrossScratch {
     values: Vec<f64>,
     other: Vec<f64>,
     order: Vec<(u64, usize)>,
+    radix: Vec<(u64, usize)>,
 }
 
 #[cfg(test)]
@@ -494,6 +597,7 @@ pub fn cs(pan: Panel<'_>, op: &str, p: &CrossOptions<'_>) -> Vec<f64> {
                 values: v,
                 other,
                 order,
+                radix,
             } = scratch;
             ids.clear();
             ids.extend((t * pan.n..(t + 1) * pan.n).filter(|&i| {
@@ -508,7 +612,7 @@ pub fn cs(pan: Panel<'_>, op: &str, p: &CrossOptions<'_>) -> Vec<f64> {
             v.clear();
             v.extend(ids.iter().map(|&i| pan.x[i]));
             if op == CrossOp::Rank {
-                rank_in_place(v, order, p.normalize);
+                rank_in_place(v, order, radix, p.normalize);
                 for (&i, &value) in ids.iter().zip(v.iter()) {
                     row[i % pan.n] = value;
                 }
@@ -615,6 +719,7 @@ pub fn ic(pan: Panel<'_>, rank: bool) -> Vec<f64> {
                 values: x,
                 other: y,
                 order,
+                radix,
                 ..
             } = scratch;
             x.clear();
@@ -626,25 +731,35 @@ pub fn ic(pan: Panel<'_>, rank: bool) -> Vec<f64> {
                 }
             }
             if rank {
-                rank_in_place(x, order, false);
-                rank_in_place(y, order, false);
+                rank_in_place(x, order, radix, false);
+                rank_in_place(y, order, radix, false);
             }
             correlation(x, y)
         })
         .collect()
 }
 
-fn labels(pan: Panel<'_>, t: usize, q: usize) -> Vec<usize> {
-    let mut ids: Vec<(u64, usize)> = (0..pan.n)
-        .filter(|&j| pan.x(t * pan.n + j).is_finite())
-        .map(|j| (order_key(pan.x[t * pan.n + j]), j))
-        .collect();
-    ids.sort_unstable();
-    let mut out = vec![usize::MAX; pan.n];
+fn labels_into(
+    pan: Panel<'_>,
+    t: usize,
+    q: usize,
+    ids: &mut Vec<(u64, usize)>,
+    radix: &mut Vec<(u64, usize)>,
+    out: &mut Vec<usize>,
+) {
+    ids.clear();
+    ids.extend(
+        (0..pan.n)
+            .filter(|&j| pan.x(t * pan.n + j).is_finite())
+            .map(|j| (order_key(pan.x[t * pan.n + j]), j)),
+    );
+    radix_sort_pairs(ids, radix);
+    out.clear();
+    out.resize(pan.n, usize::MAX);
+    let count = ids.len();
     for (i, &(_, j)) in ids.iter().enumerate() {
-        out[j] = i * q / ids.len();
+        out[j] = i * q / count;
     }
-    out
 }
 pub fn grouped(
     pan: Panel<'_>,
@@ -657,29 +772,40 @@ pub fn grouped(
         return evaluation::turnover(pan, q, periods);
     }
     let mut out = vec![f64::NAN; pan.t * q];
-    out.par_chunks_mut(q).enumerate().for_each(|(t, row)| {
-        let now = labels(pan, t, q);
-        let mut sums = vec![Sum::default(); q];
-        let mut denom = vec![Sum::default(); q];
-        for (j, &g) in now.iter().enumerate() {
-            if g == usize::MAX {
-                continue;
+    out.par_chunks_mut(q).enumerate().for_each_init(
+        || {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![Sum::default(); q],
+                vec![Sum::default(); q],
+            )
+        },
+        |(ids, radix, now, sums, denom), (t, row)| {
+            labels_into(pan, t, q, ids, radix, now);
+            sums.fill(Sum::default());
+            denom.fill(Sum::default());
+            for (j, &g) in now.iter().enumerate() {
+                if g == usize::MAX {
+                    continue;
+                }
+                let i = t * pan.n + j;
+                let y = pan.y(i);
+                let w = if weights.is_empty() { 1. } else { weights[i] };
+                if y.is_finite() && w.is_finite() && w > 0. {
+                    sums[g].add(y * w);
+                    denom[g].add(w);
+                }
             }
-            let i = t * pan.n + j;
-            let y = pan.y(i);
-            let w = if weights.is_empty() { 1. } else { weights[i] };
-            if y.is_finite() && w.is_finite() && w > 0. {
-                sums[g].add(y * w);
-                denom[g].add(w);
+            for g in 0..q {
+                if denom[g].value() > 0. {
+                    let v = sums[g].value() / denom[g].value();
+                    row[g] = v;
+                }
             }
-        }
-        for g in 0..q {
-            if denom[g].value() > 0. {
-                let v = sums[g].value() / denom[g].value();
-                row[g] = v;
-            }
-        }
-    });
+        },
+    );
     out
 }
 pub fn targets(

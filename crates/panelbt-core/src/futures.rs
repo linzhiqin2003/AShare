@@ -87,7 +87,7 @@ pub(super) fn quote_at(
 
 /// Realized P&L of the contracts closed by `q` against their settlement basis.
 #[inline]
-fn realized(before: f64, q: f64, basis: f64, price: f64, multiplier: f64) -> f64 {
+pub(super) fn realized(before: f64, q: f64, basis: f64, price: f64, multiplier: f64) -> f64 {
     if before * q < 0.0 {
         futures_variation(
             before.signum() * before.abs().min(q.abs()),
@@ -100,11 +100,34 @@ fn realized(before: f64, q: f64, basis: f64, price: f64, multiplier: f64) -> f64
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "Explicit account state")]
+#[inline]
+pub(super) fn project_with_quote(
+    mut a: Account,
+    mut fm: f64,
+    i: usize,
+    q: f64,
+    x: Quote,
+    before: f64,
+    basis: f64,
+    day: usize,
+    m: &Market<'_>,
+) -> (Account, f64) {
+    if q == 0.0 {
+        return (a, fm);
+    }
+    let mult = m.futures.as_ref().unwrap().multiplier[i];
+    a.cash += realized(before, q, basis, x.price, mult) - x.fees.commission;
+    fm -= margin(before, basis, day, i, m);
+    fm += margin(before + q, x.price, day, i, m);
+    (a, fm)
+}
+
 /// Account and total collateral after a hypothetical contract fill.
 #[expect(clippy::too_many_arguments, reason = "Explicit account state")]
 pub(super) fn project(
-    mut a: Account,
-    mut fm: f64,
+    a: Account,
+    fm: f64,
     i: usize,
     q: f64,
     before: f64,
@@ -117,11 +140,7 @@ pub(super) fn project(
         return (a, fm);
     }
     let x = quote(q, i, day, m, s);
-    let mult = m.futures.as_ref().unwrap().multiplier[i];
-    a.cash += realized(before, q, basis, x.price, mult) - x.fees.commission;
-    fm -= margin(before, basis, day, i, m);
-    fm += margin(before + q, x.price, day, i, m);
-    (a, fm)
+    project_with_quote(a, fm, i, q, x, before, basis, day, m)
 }
 
 /// Contract state owned by the runner when `FUT = true`.
@@ -136,24 +155,6 @@ pub struct Book<'s> {
 impl Book<'_> {
     /// Execute a contract fill. The runner never reverses a position in one
     /// fill: reversals are a complete close followed by a separate opening.
-    #[expect(clippy::too_many_arguments, reason = "Explicit fill context")]
-    pub(super) fn execute(
-        &mut self,
-        shares: &mut [f64],
-        cash: &mut f64,
-        i: usize,
-        q: f64,
-        day: usize,
-        carry: bool,
-        forced: bool,
-        m: &Market<'_>,
-        s: &Settings<'_>,
-        out: &mut Output,
-    ) {
-        let x = quote(q, i, day, m, s);
-        self.execute_quote(shares, cash, i, q, day, carry, forced, m, out, x);
-    }
-
     #[expect(clippy::too_many_arguments, reason = "Explicit fill context")]
     pub(super) fn execute_quote(
         &mut self,
@@ -173,6 +174,9 @@ impl Book<'_> {
         debug_assert!(before == 0.0 || after == 0.0 || before.signum() == after.signum());
         let mult = m.futures.as_ref().unwrap().multiplier[i];
         let pnl = realized(before, q, self.basis[i], x.price, mult);
+        if let Some(w) = out.wallet.as_mut() {
+            w.fill(i, before, q, x.price, mult, x.fees.commission);
+        }
         *cash += pnl - x.fees.commission;
         out.contribution[i] += pnl - x.fees.commission;
         shares[i] = after;
@@ -189,11 +193,11 @@ impl Book<'_> {
             self.held.push(i);
             self.seen = true;
         }
-        out.daily[2 * m.t + day] += x.amount;
-        out.daily[3 * m.t + day] += x.fees.commission;
-        out.daily[6 * m.t + day] += x.slip;
-        out.daily[9 * m.t + day] += x.impact;
-        out.daily[26 * m.t + day] += pnl;
+        out.add_daily(2, m.t, day, x.amount);
+        out.add_daily(3, m.t, day, x.fees.commission);
+        out.add_daily(6, m.t, day, x.slip);
+        out.add_daily(9, m.t, day, x.impact);
+        out.add_daily(26, m.t, day, pnl);
         out.counts[0] += 1;
         if carry {
             out.counts[8] += 1;
@@ -243,7 +247,7 @@ impl Book<'_> {
             let pnl = futures_variation(shares[i], f.multiplier[i], self.basis[i], settlement);
             *cash += pnl;
             out.contribution[i] += pnl;
-            out.daily[26 * m.t + day] += pnl;
+            out.add_daily(26, m.t, day, pnl);
             self.basis[i] = settlement;
             if day as i64 == f.expiry[i] {
                 let qty = shares[i];
@@ -254,10 +258,13 @@ impl Book<'_> {
                     rate(f.delivery_fee_rate, day, i, m),
                     rate(f.delivery_fee_per_contract, day, i, m),
                 );
+                if let Some(w) = out.wallet.as_mut() {
+                    w.fill(i, qty, -qty, settlement, f.multiplier[i], fee);
+                }
                 *cash -= fee;
                 out.contribution[i] -= fee;
-                out.daily[5 * m.t + day] += fee;
-                out.daily[28 * m.t + day] += fee;
+                out.add_daily(5, m.t, day, fee);
+                out.add_daily(28, m.t, day, fee);
                 out.expiries.push((day, i, qty, settlement, fee));
                 out.counts[36] += 1;
                 shares[i] = 0.0;
@@ -267,20 +274,25 @@ impl Book<'_> {
             }
         }
         self.held.retain(|&i| shares[i] != 0.0);
-        if C && let Some(c) = &f.crypto {
+        if C && let Some(c) = &f.crypto
+            && !c.funding.is_empty()
+        {
             for &i in &self.held {
-                if !c.funding.is_empty() {
-                    let per = c.funding[base + i];
-                    if !per.is_finite() {
-                        out.error = Some(format!(
-                            "funding: missing held value at row {day}, column {i}"
-                        ));
-                        break;
-                    }
+                let per = c.funding[base + i];
+                if !per.is_finite() {
+                    out.error = Some(format!(
+                        "funding: missing held value at row {day}, column {i}"
+                    ));
+                    break;
+                }
+                if per != 0.0 {
                     let paid = shares[i] * per;
                     *cash -= paid;
+                    if let Some(w) = out.wallet.as_mut() {
+                        w.balance -= paid;
+                    }
                     out.contribution[i] -= paid;
-                    out.daily[30 * m.t + day] += paid;
+                    out.add_daily(30, m.t, day, paid);
                     if paid > 0.0 {
                         out.counts[39] += 1;
                     }

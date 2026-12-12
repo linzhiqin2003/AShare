@@ -21,6 +21,7 @@ from .models import (
     LiquidationEvent,
     Result,
     Trade,
+    TradesTable,
 )
 
 
@@ -39,6 +40,10 @@ class CryptoEngine:
         self.l = self.f.liquidation
         self.plan = targets
         self.cfg, self.costs = config or Config(), costs or Costs()
+        if targets.kind in ("delta_cash", "delta_shares"):
+            raise ValueError("delta targets are incompatible with exchange liquidation")
+        if not math.isfinite(self.cfg.initial_cash) or self.cfg.initial_cash < 0:
+            raise ValueError("initial_cash: expected a nonnegative finite amount")
         self.t, self.n = market.shape
         self.q = [0.0] * self.n
         self.b = [0.0] * self.n
@@ -59,7 +64,9 @@ class CryptoEngine:
         }
         self.counters = dict.fromkeys((*COUNTERS, *EXTRA_COUNTERS, *CRYPTO_COUNTERS), 0)
         self.contribution = np.zeros(self.n)
-        self.positions = np.zeros((self.t, self.n)) if self.cfg.record_trades else None
+        self.positions = (
+            np.zeros((self.t, self.n)) if self.cfg.records_positions else None
+        )
         self.trades = [] if self.cfg.record_trades else None
         self.liquidations, self.bankruptcies, self.expiries = [], [], []
         self.seen_liquidation = False
@@ -594,7 +601,12 @@ class CryptoEngine:
             for name, value in [
                 ("cash", self.cash),
                 ("equity", self.cash),
-                ("nav", self.cash / self.cfg.initial_cash),
+                (
+                    "nav",
+                    self.cash / self.cfg.initial_cash
+                    if self.cfg.initial_cash
+                    else self.unit,
+                ),
                 ("cash_interest", interest),
                 ("financing_interest", financing),
                 ("returns", ret),
@@ -612,8 +624,11 @@ class CryptoEngine:
                 self.positions[d] = self.q
         return Result(
             **self.data,
+            initial_cash=self.cfg.initial_cash,
             positions=self.positions,
-            trades=self.trades,
+            trades=TradesTable.from_trades(self.trades)
+            if self.trades is not None
+            else None,
             delist_events=[],
             diagnostics={k: self.counters[k] for k in COUNTERS},
             coverage={k: self.counters[k] for k in (*EXTRA_COUNTERS, *CRYPTO_COUNTERS)},

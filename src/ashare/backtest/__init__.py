@@ -1,5 +1,30 @@
-"""把研究信号和数据层面板接到 `panelbt`：信号与成交的错位、A 股行情与账户规则。"""
+"""把研究信号和数据层面板接到 `panelbt`：信号与成交的错位、A 股行情与账户规则、现金流策略。"""
 
+from .cashflow import (
+    CashflowPlan,
+    CashflowRun,
+    DrawdownTier,
+    TriggerEvent,
+    drawdown_ladder_plan,
+    periodic_dca_plan,
+    run_cashflow_strategy,
+    salary_reserve_check,
+)
+from .cb import (
+    CBBacktestResult,
+    CBStockMarket,
+    ConversionEvent,
+    DiscountArbResult,
+    DiscountTrade,
+    PutEvent,
+    cb_stock_market,
+    compare_redemption_modes,
+    conversion_proceeds_per_bond,
+    discount_arb_backtest,
+    double_low_weights,
+    in_conversion_period,
+    run_cb_backtest,
+)
 from .futures import book_from_table, futures_portfolio
 from .market import (
     BacktestMarket,
@@ -13,13 +38,34 @@ from .timing import execution_days, execution_targets
 
 __all__ = [
     "BacktestMarket",
+    "CBBacktestResult",
+    "CBStockMarket",
+    "CashflowPlan",
+    "CashflowRun",
+    "ConversionEvent",
+    "DiscountArbResult",
+    "DiscountTrade",
+    "DrawdownTier",
+    "PutEvent",
+    "TriggerEvent",
     "boards",
     "book_from_table",
+    "cb_stock_market",
+    "compare_redemption_modes",
+    "conversion_proceeds_per_bond",
+    "discount_arb_backtest",
+    "double_low_weights",
+    "drawdown_ladder_plan",
     "execution_days",
     "execution_targets",
     "futures_portfolio",
+    "in_conversion_period",
     "iso_dates",
     "market_from_panel",
     "market_inputs",
+    "periodic_dca_plan",
     "required_fields",
+    "run_cashflow_strategy",
+    "run_cb_backtest",
+    "salary_reserve_check",
 ]

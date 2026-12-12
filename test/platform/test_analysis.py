@@ -287,3 +287,7 @@ def test_shared_ic_inputs_are_bitwise_identical(tmp_path):
                     assert value.dtype == shared[1][key].dtype, key
                     assert value.tobytes() == shared[1][key].tobytes(), key
     assert sum(1 for k in Cached.diagnostics if k[0] == "ic-inputs") == 8
+    entries = [v[1] for k, v in Cached.diagnostics.items() if k[0] == "ic-inputs"]
+    assert len({id(pool) for pool, _ in entries}) == 4
+    assert len({id(forward) for _, forward in entries}) == 4
+    assert all(not a.flags.writeable for pair in entries for a in pair)

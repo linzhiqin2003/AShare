@@ -33,6 +33,11 @@ button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:poin
 .seg .lab{color:var(--ink3);font-size:12px;align-self:center;margin-right:4px}
 .vsep{width:1px;height:20px;background:var(--line)}
 
+.cfsec{display:none;border-bottom:1px solid var(--line);padding:20px 32px 22px}
+.cfgrid{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:28px;align-items:start}
+.cfchart svg{display:block;width:100%}
+.cfside .hero{margin-bottom:10px}
+@media(max-width:960px){.cfgrid{grid-template-columns:1fr}}
 .main{display:grid;grid-template-columns:minmax(0,1fr) 340px;padding:0 0 0 32px}
 .leftcol{min-width:0;border-right:1px solid var(--line);padding-right:28px}
 .stackwrap{padding:14px 0 18px;min-width:0}
@@ -190,6 +195,13 @@ table.pdd td:first-child{font-weight:600}
 
 <section class="psec print-only" id="pSummary"></section>
 <section class="psec print-only"><svg id="pChart1"></svg></section>
+
+<section class="cfsec" id="cfSec">
+  <div class="cfgrid">
+    <div class="cfchart"><div class="sh"><h2>实盘市值与累计投入本金</h2><span class="legend" id="cfLegend"></span></div><svg id="cfSvg"></svg></div>
+    <div class="cfside"><div class="sh"><h2>资金流总览</h2><span class="r" id="cfCcy"></span></div><div id="cfHero"></div><table class="kv" id="cfKv"></table></div>
+  </div>
+</section>
 
 <div class="main">
   <div class="leftcol">
@@ -839,6 +851,68 @@ function renderYearly(){
     if(id==='pChart3' && !HASI){ document.getElementById('pIndSec').remove(); return; }
     const r=buildStack(PWD, 0, N-1, keys, {id:'p'+q+'-', dd:-1, roll:'sharpe', static:true});
     el.setAttribute('viewBox', `0 0 ${r.W} ${r.H}`); el.innerHTML=r.s; updateReadouts(r.G, N-1); });
+})();
+
+/* ---------- optional cashflow section ---------- */
+(function(){
+  const CF = D.cashflow;
+  if(!CF) return;
+  const sec = document.getElementById('cfSec');
+  sec.style.display = 'block';
+  const s = CF.summary, ccy = CF.currency || '';
+  const eq = CF.daily.equity, cost = CF.daily.cumulative_cost, comps = CF.comparisons || [];
+  const allMax = Math.max(...eq, ...cost, ...comps.flatMap(c=>c.equity));
+  const useWan = (ccy==='CNY'||ccy==='RMB') && allMax>=2e4;
+  const sc = useWan? 1e4 : 1, unit = useWan? '万' : (ccy? ' '+ccy : '');
+  const fm = v => v==null? '—' : `${num(v/sc, useWan?2:0)}${unit}`;
+  document.getElementById('cfCcy').textContent = CF.has_fx? `${ccy}（含换汇与股息）` : ccy;
+  document.getElementById('cfHero').innerHTML =
+    `<div class="heroL">期末总市值</div><div class="hero"><span class="big">${fm(s.final_equity)}</span>`+
+    `<span class="vs">净收益 <b class="${cls(s.net_profit)}">${s.net_profit>=0?'+':''}${fm(s.net_profit)}</b>（${num(s.return_multiple,2)}x）</span></div>`;
+  const rows = [
+    ['累计投入本金', fm(s.total_invested)],
+    ['资金加权年化 (XIRR)', pct(s.xirr, 2)],
+    ['实盘权益最大回撤', pct(s.equity_max_drawdown, 1)],
+    ['最大账面浮亏', `${fm(s.worst_paper_loss)}${s.worst_paper_loss_pct!=null?' ('+pct(s.worst_paper_loss_pct,1)+')':''}`],
+    ['税后分红合计', fm(s.total_dividend_net)],
+    ['累计交易佣金', fm(s.total_commission)],
+  ];
+  if(CF.has_fx && s.asset_xirr!=null) rows.splice(2, 0, [`原币种 XIRR (${CF.asset_currency})`, pct(s.asset_xirr, 2)]);
+  if(comps.length){ comps.forEach(c=>rows.push([`对照 · ${esc(c.name)}`, `${fm(c.final_equity)}${c.xirr!=null?' · '+pct(c.xirr,1):''}`])); }
+  document.getElementById('cfKv').innerHTML = rows.map(([k,v])=>`<tr><td>${k}</td><td class="s">${v}</td></tr>`).join('');
+  const cCols = ['#0d9488','#d97706','#7c3aed'];
+  document.getElementById('cfLegend').innerHTML =
+    `<i style="background:${C.strat}"></i>策略市值<i style="background:#475569"></i>累计本金`+
+    comps.map((c,i)=>`<i style="background:${cCols[i%cCols.length]}"></i>${esc(c.name)}`).join('');
+  function drawCF(){
+    const svgEl = document.getElementById('cfSvg');
+    const W = Math.max(460, svgEl.parentElement.clientWidth || 720), H = 250;
+    const ml = 54, mr = 14, mt = 14, mb = 24, pw = W - ml - mr, ph = H - mt - mb;
+    const hi = Math.max(allMax / sc, 1) * 1.1;
+    const X = i => ml + (N>1? i/(N-1) : 0) * pw;
+    const Y = v => mt + ph - (v / hi) * ph;
+    const xs = eq.map((_,i)=>X(i));
+    let o = '';
+    niceTicks(0, hi, 4).forEach(tk=>{
+      const yy = Y(tk);
+      o += `<line x1="${ml}" x2="${W-mr}" y1="${yy.toFixed(1)}" y2="${yy.toFixed(1)}" stroke="${C.grid}"/>`+
+           `<text x="${ml-6}" y="${(yy+3.5).toFixed(1)}" text-anchor="end" font-size="11" fill="${C.ink3}">${num(tk, useWan?0:0)}${useWan?'万':''}</text>`;
+    });
+    o += `<line x1="${ml}" x2="${W-mr}" y1="${(mt+ph).toFixed(1)}" y2="${(mt+ph).toFixed(1)}" stroke="${C.line}"/>`;
+    const yrStep = Math.max(1, Math.ceil((+dl.date[N-1].slice(0,4) - +dl.date[0].slice(0,4)) / 8));
+    let lastY = -1;
+    for(let i=0;i<N;i++){ const yr=+dl.date[i].slice(0,4); if(yr!==lastY && (lastY<0 || yr-lastY>=yrStep)){ lastY=yr;
+      o += `<text x="${X(i).toFixed(1)}" y="${H-6}" text-anchor="middle" font-size="11" fill="${C.ink3}">${yr}</text>`; } }
+    comps.forEach((c,idx)=>{
+      o += `<path d="${path(xs, c.equity.map(v=>Y(v/sc)))}" fill="none" stroke="${cCols[idx%cCols.length]}" stroke-width="1.4" stroke-dasharray="4 3"/>`;
+    });
+    o += `<path d="${path(xs, cost.map(v=>Y(v/sc)))}" fill="none" stroke="#475569" stroke-width="1.3" stroke-dasharray="2 3"/>`;
+    o += `<path d="${path(xs, eq.map(v=>Y(v/sc)))}" fill="none" stroke="${C.strat}" stroke-width="2"/>`;
+    svgEl.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svgEl.innerHTML = o;
+  }
+  drawCF();
+  addEventListener('resize', drawCF);
 })();
 
 function renderAll(){ syncButtons(); renderPerf(); renderStack(); }

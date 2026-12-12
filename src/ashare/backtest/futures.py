@@ -185,7 +185,7 @@ class FuturesPortfolio:
 
         返回 ``panelbt.Result``；``diagnostics["futures_portfolio"]`` 记换月取整的次数和名义零头、
         换月当行旧合约没平掉（持仓加倍一天）的次数、挂起目标落地的次数。逐行推进用
-        ``FuturesBook.simulator``，实现与不变量见 ``futures_step``。
+        ``FuturesBook.simulate_products``，参考实现与不变量见 ``futures_step``。
         """
         if kind not in bt.futures_book.KINDS:
             raise ValueError(f"kind 只能是 {bt.futures_book.KINDS}")
@@ -198,14 +198,15 @@ class FuturesPortfolio:
         return self.simulate(weights, kind)
 
     def run_batch(self, weights_list, kind="notional", threads=0):
-        """多组目标各自 ``simulate``；``threads`` > 1 时用线程并行（模拟器推进时释放 GIL）。"""
-        weights_list = list(weights_list)
-        if threads == 1 or len(weights_list) < 2:
-            return [self.simulate(w, kind) for w in weights_list]
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=threads or None) as pool:
-            return list(pool.map(lambda w: self.simulate(w, kind), weights_list))
+        """多组目标共享换月日程，按输入顺序返回结果；零线程数表示使用可用 CPU。"""
+        if kind not in bt.futures_book.KINDS:
+            raise ValueError(f"kind 只能是 {bt.futures_book.KINDS}")
+        return self.book.simulate_products_batch(
+            self.held,
+            [self._weights(w) for w in weights_list],
+            kind=kind,
+            threads=threads,
+        )
 
 
 def _held(fut, product, rule, start, end, dates, last_hold_rows_of):

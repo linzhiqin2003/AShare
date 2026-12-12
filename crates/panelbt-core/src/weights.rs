@@ -1,6 +1,7 @@
 //! Pure weight accounting. Targets are execution-day weights, never shifted here.
 //! Preserve NumPy's compact column order and pairwise reductions exactly.
 
+use rayon::prelude::*;
 use tradecore::direction_allowed;
 
 const TOL: f64 = 1e-12;
@@ -48,6 +49,7 @@ pub struct Output {
 #[derive(Default)]
 struct Scratch {
     held: Vec<f64>,
+    held_dirty: Vec<usize>,
     target: Vec<f64>,
     previous: Vec<f64>,
     current: Vec<f64>,
@@ -55,13 +57,28 @@ struct Scratch {
     cols: Vec<usize>,
     frozen: Vec<bool>,
     select: Vec<f64>,
+    huge_target: bool,
 }
 
 impl Scratch {
+    #[inline]
     fn push(&mut self, col: usize, want: f64, prev: f64, ret: f64) {
         if prev != 0.0 || (want != 0.0 && !want.is_nan()) {
+            let w = clean(want);
+            self.huge_target |= w.abs() > 1e280;
             self.cols.push(col);
-            self.target.push(clean(want));
+            self.target.push(w);
+            self.previous.push(prev);
+            self.returns.push(clean(ret));
+        }
+    }
+
+    #[inline]
+    fn push_finite_want(&mut self, col: usize, want: f64, prev: f64, ret: f64) {
+        if prev != 0.0 || want != 0.0 {
+            self.huge_target |= want.abs() > 1e280;
+            self.cols.push(col);
+            self.target.push(want);
             self.previous.push(prev);
             self.returns.push(clean(ret));
         }
@@ -88,20 +105,61 @@ impl Scratch {
     fn advance(&mut self, market: &Market<'_>, start: usize) {
         self.frozen.clear();
         self.frozen.resize(self.cols.len(), false);
+        let buy_row = if market.buy.is_empty() {
+            &[][..]
+        } else {
+            &market.buy[start..start + market.cols]
+        };
+        let sell_row = if market.sell.is_empty() {
+            &[][..]
+        } else {
+            &market.sell[start..start + market.cols]
+        };
+        if !self.huge_target {
+            // Iteration 0 has no frozen columns, so free == total and scale == 1.0
+            // for every nonzero side (exact in IEEE-754 while total is finite).
+            let mut changed = false;
+            for j in 0..self.cols.len() {
+                let prev = self.previous[j];
+                let target = self.target[j];
+                let cand = if target == 0.0 { 0.0 } else { target };
+                self.current[j] = cand;
+                let col = self.cols[j];
+                let buy = buy_row.is_empty() || buy_row[col];
+                let sell = sell_row.is_empty() || sell_row[col];
+                if (cand > prev + TOL && !direction_allowed(true, buy, sell))
+                    || (cand < prev - TOL && !direction_allowed(false, buy, sell))
+                {
+                    self.frozen[j] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+        }
         let long = self.selected_sum(false, true, None);
         let short = self.selected_sum(false, false, None);
         loop {
-            let used_long = self.selected_sum(true, true, Some(true));
-            let used_short = self.selected_sum(true, false, Some(true));
-            let free_long = self.selected_sum(false, true, Some(false));
-            let free_short = self.selected_sum(false, false, Some(false));
-            let sl = if free_long > 0.0 {
-                positive(long - used_long) / free_long
+            let sl = if long > 0.0 {
+                let used_long = self.selected_sum(true, true, Some(true));
+                let free_long = self.selected_sum(false, true, Some(false));
+                if free_long > 0.0 {
+                    positive(long - used_long) / free_long
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
-            let ss = if free_short > 0.0 {
-                positive(short - used_short) / free_short
+            let ss = if short > 0.0 {
+                let used_short = self.selected_sum(true, false, Some(true));
+                let free_short = self.selected_sum(false, false, Some(false));
+                if free_short > 0.0 {
+                    positive(short - used_short) / free_short
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
@@ -119,15 +177,16 @@ impl Scratch {
                     0.0
                 };
                 self.current[j] = cand;
-                let k = start + self.cols[j];
-                let buy = market.buy.is_empty() || market.buy[k];
-                let sell = market.sell.is_empty() || market.sell[k];
-                if !self.frozen[j]
-                    && ((cand > prev + TOL && !direction_allowed(true, buy, sell))
-                        || (cand < prev - TOL && !direction_allowed(false, buy, sell)))
-                {
-                    self.frozen[j] = true;
-                    changed = true;
+                if !self.frozen[j] {
+                    let col = self.cols[j];
+                    let buy = buy_row.is_empty() || buy_row[col];
+                    let sell = sell_row.is_empty() || sell_row[col];
+                    if (cand > prev + TOL && !direction_allowed(true, buy, sell))
+                        || (cand < prev - TOL && !direction_allowed(false, buy, sell))
+                    {
+                        self.frozen[j] = true;
+                        changed = true;
+                    }
                 }
             }
             if !changed {
@@ -169,6 +228,10 @@ impl Engine {
     pub fn active(&self, book: usize) -> bool {
         !self.live[book].is_empty()
     }
+    /// Sorted nonzero `(column, weight)` entries for `book` after the latest step.
+    pub fn live_entries(&self, book: usize) -> (&[usize], &[f64]) {
+        (&self.live[book], &self.previous[book])
+    }
     pub fn step(
         &mut self,
         book: usize,
@@ -177,6 +240,17 @@ impl Engine {
         start: usize,
         dot: &impl Fn(&[f64], &[f64]) -> f64,
     ) -> (f64, f64) {
+        self.step_opt(book, plan, market, start, dot, true)
+    }
+    pub fn step_opt(
+        &mut self,
+        book: usize,
+        plan: RowTarget<'_>,
+        market: &Market<'_>,
+        start: usize,
+        dot: &impl Fn(&[f64], &[f64]) -> f64,
+        need_held: bool,
+    ) -> (f64, f64) {
         let previous = &mut self.previous[book];
         let live = &mut self.live[book];
         let scratch = &mut self.scratch;
@@ -184,21 +258,19 @@ impl Engine {
         scratch.target.clear();
         scratch.previous.clear();
         scratch.returns.clear();
+        scratch.huge_target = false;
+        let ret_row = &market.returns[start..start + market.cols];
         let hold = matches!(plan, RowTarget::Hold);
         match plan {
             RowTarget::Hold => {
                 for &col in live.iter() {
-                    scratch.push(
-                        col,
-                        previous[col],
-                        previous[col],
-                        market.returns[start + col],
-                    );
+                    let prev = previous[col];
+                    scratch.push_finite_want(col, prev, prev, ret_row[col]);
                 }
             }
             RowTarget::Dense(target) => {
                 for (j, &want) in target.iter().enumerate() {
-                    scratch.push(j, want, previous[j], market.returns[start + j]);
+                    scratch.push(j, want, previous[j], ret_row[j]);
                 }
             }
             RowTarget::Groups {
@@ -212,31 +284,63 @@ impl Engine {
                 } else {
                     long_budget * (1.0 / l.len() as f64)
                 };
-                let ws = if s.is_empty() {
-                    0.0
-                } else {
-                    short_budget * (1.0 / s.len() as f64)
-                };
-                let (mut a, mut b, mut c) = (0, 0, 0);
-                loop {
-                    let il = l.get(a).copied().unwrap_or(usize::MAX);
-                    let is = s.get(b).copied().unwrap_or(usize::MAX);
-                    let ip = live.get(c).copied().unwrap_or(usize::MAX);
-                    let col = il.min(is).min(ip);
-                    if col == usize::MAX {
-                        break;
+                if s.is_empty() {
+                    // Two-way sorted merge for the common long-only case.
+                    let (mut a, mut c) = (0usize, 0usize);
+                    while a < l.len() && c < live.len() {
+                        let il = l[a];
+                        let ip = live[c];
+                        if il < ip {
+                            scratch.push_finite_want(il, wl, previous[il], ret_row[il]);
+                            a += 1;
+                        } else if ip < il {
+                            scratch.push_finite_want(ip, 0.0, previous[ip], ret_row[ip]);
+                            c += 1;
+                        } else {
+                            scratch.push_finite_want(il, wl, previous[il], ret_row[il]);
+                            a += 1;
+                            c += 1;
+                        }
                     }
-                    let want =
-                        (if col == il { wl } else { 0.0 }) - (if col == is { ws } else { 0.0 });
-                    scratch.push(col, want, previous[col], market.returns[start + col]);
-                    a += usize::from(col == il);
-                    b += usize::from(col == is);
-                    c += usize::from(col == ip);
+                    for &il in &l[a..] {
+                        scratch.push_finite_want(il, wl, previous[il], ret_row[il]);
+                    }
+                    for &ip in &live[c..] {
+                        scratch.push_finite_want(ip, 0.0, previous[ip], ret_row[ip]);
+                    }
+                } else {
+                    let ws = short_budget * (1.0 / s.len() as f64);
+                    let (mut a, mut b, mut c) = (0, 0, 0);
+                    loop {
+                        let il = l.get(a).copied().unwrap_or(usize::MAX);
+                        let is = s.get(b).copied().unwrap_or(usize::MAX);
+                        let ip = live.get(c).copied().unwrap_or(usize::MAX);
+                        let col = il.min(is).min(ip);
+                        if col == usize::MAX {
+                            break;
+                        }
+                        let want =
+                            (if col == il { wl } else { 0.0 }) - (if col == is { ws } else { 0.0 });
+                        scratch.push_finite_want(col, want, previous[col], ret_row[col]);
+                        a += usize::from(col == il);
+                        b += usize::from(col == is);
+                        c += usize::from(col == ip);
+                    }
                 }
             }
         }
-        scratch.held.resize(market.cols, 0.0);
-        scratch.held.fill(0.0);
+        if need_held {
+            if scratch.held.len() != market.cols {
+                scratch.held.resize(market.cols, 0.0);
+                scratch.held.fill(0.0);
+                scratch.held_dirty.clear();
+            } else {
+                for &c in &scratch.held_dirty {
+                    scratch.held[c] = 0.0;
+                }
+                scratch.held_dirty.clear();
+            }
+        }
         if scratch.cols.is_empty() {
             return (0.0, 0.0);
         }
@@ -251,13 +355,25 @@ impl Engine {
         let pnl = dot(&scratch.current, &scratch.returns);
         scratch.select.clear();
         live.clear();
-        for (j, &col) in scratch.cols.iter().enumerate() {
-            let cur = scratch.current[j];
-            scratch.select.push((cur - scratch.previous[j]).abs());
-            previous[col] = cur;
-            scratch.held[col] = cur;
-            if cur != 0.0 {
-                live.push(col);
+        if need_held {
+            for (j, &col) in scratch.cols.iter().enumerate() {
+                let cur = scratch.current[j];
+                scratch.select.push((cur - scratch.previous[j]).abs());
+                previous[col] = cur;
+                scratch.held[col] = cur;
+                scratch.held_dirty.push(col);
+                if cur != 0.0 {
+                    live.push(col);
+                }
+            }
+        } else {
+            for (j, &col) in scratch.cols.iter().enumerate() {
+                let cur = scratch.current[j];
+                scratch.select.push((cur - scratch.previous[j]).abs());
+                previous[col] = cur;
+                if cur != 0.0 {
+                    live.push(col);
+                }
             }
         }
         (pnl, sum(&scratch.select))
@@ -269,12 +385,11 @@ impl Engine {
 pub fn run_batch(
     market: &Market<'_>,
     plans: &[(Plan<'_>, bool)],
-    dot: impl Fn(&[f64], &[f64]) -> f64,
+    dot: impl Fn(&[f64], &[f64]) -> f64 + Sync,
 ) -> Vec<Output> {
     struct Labels<'a> {
         labels: &'a [i64],
         keys: Vec<i64>,
-        members: Vec<Vec<usize>>,
         direct: bool,
     }
     let mut labels: Vec<Labels<'_>> = Vec::new();
@@ -293,7 +408,6 @@ pub fn run_batch(
                     labels.push(Labels {
                         labels: values,
                         keys: Vec::new(),
-                        members: Vec::new(),
                         direct: false,
                     });
                     labels.len() - 1
@@ -308,7 +422,6 @@ pub fn run_batch(
         cache.keys.sort_unstable();
         cache.keys.dedup();
         cache.direct = cache.keys.iter().enumerate().all(|(i, &k)| k == i as i64);
-        cache.members.resize_with(cache.keys.len(), Vec::new);
     }
     let selections: Vec<_> = plans
         .iter()
@@ -332,7 +445,6 @@ pub fn run_batch(
             }
         })
         .collect();
-    let mut engine = Engine::new(plans.len(), market.cols);
     let mut outputs: Vec<_> = plans
         .iter()
         .map(|(_, keep)| Output {
@@ -341,27 +453,34 @@ pub fn run_batch(
             turnover: vec![0.0; market.rows],
         })
         .collect();
-    // Each label panel is scanned once per day, for all selected groups. Only
-    // today's memberships are retained; memory is O(plans*N), not O(plans*T*N).
-    for day in 0..market.rows {
-        let start = day * market.cols;
-        for cache in &mut labels {
-            for row in &mut cache.members {
-                row.clear();
-            }
-            for (j, &g) in cache.labels[start..start + market.cols].iter().enumerate() {
-                let index = if cache.direct {
-                    (g >= 0 && (g as usize) < cache.keys.len()).then_some(g as usize)
-                } else {
-                    cache.keys.binary_search(&g).ok()
-                };
-                if let Some(i) = index {
-                    cache.members[i].push(j);
+    if plans.is_empty() || market.rows == 0 {
+        return outputs;
+    }
+    if plans.len() == 1 {
+        let mut engine = Engine::new(1, market.cols);
+        let mut members: Vec<Vec<Vec<usize>>> = labels
+            .iter()
+            .map(|c| vec![Vec::new(); c.keys.len()])
+            .collect();
+        let (plan, keep) = &plans[0];
+        let out = &mut outputs[0];
+        for day in 0..market.rows {
+            let start = day * market.cols;
+            for (ci, cache) in labels.iter().enumerate() {
+                for row in &mut members[ci] {
+                    row.clear();
+                }
+                for (j, &g) in cache.labels[start..start + market.cols].iter().enumerate() {
+                    let index = if cache.direct {
+                        (g >= 0 && (g as usize) < cache.keys.len()).then_some(g as usize)
+                    } else {
+                        cache.keys.binary_search(&g).ok()
+                    };
+                    if let Some(i) = index {
+                        members[ci][i].push(j);
+                    }
                 }
             }
-        }
-        for (book, (plan, _)) in plans.iter().enumerate() {
-            let out = &mut outputs[book];
             let target = match plan {
                 Plan::Dense(target) => RowTarget::Dense(&target[start..start + market.cols]),
                 Plan::Groups {
@@ -369,20 +488,93 @@ pub fn run_batch(
                     short_budget,
                     ..
                 } => {
-                    let (cache, long, short) = selections[book].unwrap();
+                    let (cache, long, short) = selections[0].unwrap();
                     RowTarget::Groups {
-                        long: &labels[cache].members[long],
-                        short: short.map_or(&[], |i| &labels[cache].members[i]),
+                        long: &members[cache][long],
+                        short: short.map_or(&[], |i| &members[cache][i]),
                         long_budget: *long_budget,
                         short_budget: *short_budget,
                     }
                 }
             };
-            (out.pnl[day], out.turnover[day]) = engine.step(book, target, market, start, &dot);
+            (out.pnl[day], out.turnover[day]) =
+                engine.step_opt(0, target, market, start, &dot, *keep);
             if let Some(held) = &mut out.weights {
                 held[start..start + market.cols].copy_from_slice(engine.held());
             }
         }
+        return outputs;
+    }
+    // Multi-book parallel path: bounded 64-row blocks keep memory O(BLOCK * N)
+    // while running both daily label scans and independent books across cores.
+    const BLOCK: usize = 64;
+    let mut engines: Vec<Engine> = (0..plans.len())
+        .map(|_| Engine::new(1, market.cols))
+        .collect();
+    for begin in (0..market.rows).step_by(BLOCK) {
+        let end = (begin + BLOCK).min(market.rows);
+        let block_labels: Vec<Vec<Vec<Vec<usize>>>> = labels
+            .iter()
+            .map(|cache| {
+                let k = cache.keys.len();
+                let est = market.cols / k.max(1) + 16;
+                (begin..end)
+                    .into_par_iter()
+                    .map(|day| {
+                        let start = day * market.cols;
+                        let mut rows: Vec<Vec<usize>> =
+                            (0..k).map(|_| Vec::with_capacity(est)).collect();
+                        for (j, &g) in cache.labels[start..start + market.cols].iter().enumerate() {
+                            let index = if cache.direct {
+                                (g >= 0 && (g as usize) < k).then_some(g as usize)
+                            } else {
+                                cache.keys.binary_search(&g).ok()
+                            };
+                            if let Some(i) = index {
+                                rows[i].push(j);
+                            }
+                        }
+                        rows
+                    })
+                    .collect()
+            })
+            .collect();
+        engines
+            .par_iter_mut()
+            .zip(outputs.par_iter_mut())
+            .enumerate()
+            .for_each(|(book, (engine, out))| {
+                let (plan, keep) = &plans[book];
+                let sel = selections[book];
+                for day in begin..end {
+                    let offset = day - begin;
+                    let start = day * market.cols;
+                    let target = match plan {
+                        Plan::Dense(target) => {
+                            RowTarget::Dense(&target[start..start + market.cols])
+                        }
+                        Plan::Groups {
+                            long_budget,
+                            short_budget,
+                            ..
+                        } => {
+                            let (cache, long, short) = sel.unwrap();
+                            let day_rows = &block_labels[cache][offset];
+                            RowTarget::Groups {
+                                long: &day_rows[long],
+                                short: short.map_or(&[], |i| &day_rows[i]),
+                                long_budget: *long_budget,
+                                short_budget: *short_budget,
+                            }
+                        }
+                    };
+                    (out.pnl[day], out.turnover[day]) =
+                        engine.step_opt(0, target, market, start, &dot, *keep);
+                    if let Some(held) = &mut out.weights {
+                        held[start..start + market.cols].copy_from_slice(engine.held());
+                    }
+                }
+            });
     }
     outputs
 }
@@ -469,5 +661,111 @@ mod tests {
             &[0.25, 0.25, 0.25, 0.25, 0.25, 0.0, 0.375, 0.375]
         );
         assert_eq!(out[0].turnover, [1.0, 0.5]);
+    }
+
+    #[test]
+    fn parallel_batch_matches_serial_and_preserves_signed_zero() {
+        // Source: P-030 parallel run_batch + held_dirty signed-zero regression.
+        let (rows, cols) = (130, 12);
+        let mut returns = vec![0.0; rows * cols];
+        let mut buy = vec![true; rows * cols];
+        let mut sell = vec![true; rows * cols];
+        let mut labels = vec![0i64; rows * cols];
+        let mut dense = vec![0.0; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                let k = r * cols + c;
+                returns[k] = (((r * 7 + c * 13) % 29) as f64 - 14.0) * 0.002;
+                buy[k] = (r + c * 3) % 7 != 0;
+                sell[k] = (r * 2 + c * 5) % 11 != 0;
+                labels[k] = ((r + c) % 4) as i64;
+                dense[k] = if (r + c) % 5 == 0 {
+                    -0.1
+                } else if (r + c) % 3 == 0 {
+                    0.15
+                } else {
+                    0.0
+                };
+            }
+        }
+        let market = Market {
+            rows,
+            cols,
+            returns: &returns,
+            buy: &buy,
+            sell: &sell,
+        };
+        let dot =
+            |x: &[f64], y: &[f64]| sum(&x.iter().zip(y).map(|(a, b)| a * b).collect::<Vec<_>>());
+        let plans = vec![
+            (
+                Plan::Groups {
+                    labels: &labels,
+                    long: 0,
+                    short: -1,
+                    long_budget: 1.0,
+                    short_budget: 0.0,
+                },
+                true,
+            ),
+            (
+                Plan::Groups {
+                    labels: &labels,
+                    long: 0,
+                    short: 3,
+                    long_budget: 0.5,
+                    short_budget: 0.5,
+                },
+                true,
+            ),
+            (Plan::Dense(&dense), true),
+            (Plan::Dense(&dense), false),
+        ];
+        let batch = run_batch(&market, &plans, dot);
+        for (i, single_plan) in plans.iter().enumerate() {
+            let p = match &single_plan.0 {
+                Plan::Dense(s) => Plan::Dense(s),
+                Plan::Groups {
+                    labels,
+                    long,
+                    short,
+                    long_budget,
+                    short_budget,
+                } => Plan::Groups {
+                    labels,
+                    long: *long,
+                    short: *short,
+                    long_budget: *long_budget,
+                    short_budget: *short_budget,
+                },
+            };
+            let serial = &run_batch(&market, &[(p, single_plan.1)], dot)[0];
+            assert_eq!(
+                batch[i].pnl.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                serial.pnl.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                batch[i]
+                    .turnover
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                serial
+                    .turnover
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                batch[i]
+                    .weights
+                    .as_ref()
+                    .map(|w| w.iter().map(|v| v.to_bits()).collect::<Vec<_>>()),
+                serial
+                    .weights
+                    .as_ref()
+                    .map(|w| w.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+            );
+        }
     }
 }

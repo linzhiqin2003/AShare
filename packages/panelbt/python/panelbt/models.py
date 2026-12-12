@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field, fields
 from enum import IntEnum
-from typing import Any
+from functools import cached_property
+from operator import index
+from reprlib import recursive_repr
+from typing import Any, Literal, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -235,14 +239,15 @@ class Futures:
                 t,
             )
         if validate:
-            empty, none = np.empty((0, 0)), np.empty((0, 0), np.uint8)
+            none = np.empty((0, 0), np.uint8)
             _core.validate_futures(
                 kind.view(np.uint8),
                 multiplier,
                 expiry,
                 settlement,
-                empty if market.split is None else market.split,
-                empty if market.cash_div is None else market.cash_div,
+                market.action_cols,
+                market.action_split,
+                market.action_div,
                 none if market.delist is None else market.delist.view(np.uint8),
                 list(rates.items()),
             )
@@ -255,6 +260,99 @@ class Futures:
             **rates,
             **extra,
             exec_at_open=self.exec_at_open,
+        )
+
+
+@dataclass(frozen=True)
+class CorporateActions:
+    """Non-neutral split and cash-dividend cells in strict row-major order."""
+
+    days: IntArray
+    cols: IntArray
+    split: FloatArray
+    cash_div: FloatArray
+    shape: tuple[int, int]
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.shape, (tuple, list))
+            or len(self.shape) != 2
+            or any(
+                isinstance(x, bool) or not isinstance(x, (int, np.integer)) or x < 0
+                for x in self.shape
+            )
+        ):
+            raise ValueError("actions.shape: expected two nonnegative dimensions")
+        object.__setattr__(self, "shape", tuple(map(int, self.shape)))
+        for name in ("days", "cols", "split", "cash_div"):
+            dtype = np.int64 if name in ("days", "cols") else np.float64
+            value = getattr(self, name)
+            if np.ndim(value) != 1:
+                raise ValueError(f"actions.{name}: expected a 1-D column")
+            if dtype == np.int64 and isinstance(value, (list, tuple)) and not value:
+                value = np.empty(0, np.int64)
+            object.__setattr__(self, name, array(value, name, dtype, 1))
+        d, c = self.days, self.cols
+        if not len(d) == len(c) == len(self.split) == len(self.cash_div):
+            raise ValueError("actions: columns must have equal lengths")
+        if (
+            (d < 0).any()
+            or (d >= self.shape[0]).any()
+            or (c < 0).any()
+            or (c >= self.shape[1]).any()
+        ):
+            raise ValueError("actions: indices outside market shape")
+        if ((d[1:] < d[:-1]) | ((d[1:] == d[:-1]) & (c[1:] <= c[:-1]))).any():
+            raise ValueError("actions: expected strictly ordered (day, col) indices")
+
+    @classmethod
+    def from_dense(
+        cls, split, cash_div, *, nan_as_none=True, validate=True
+    ) -> CorporateActions:
+        from . import _core
+
+        s = array(split, "split", np.float64, 2)
+        d = array(cash_div, "cash_div", np.float64, 2)
+        return cls(*_core.extract_actions(s, d, nan_as_none, validate), shape=s.shape)
+
+    def _dense_column(self, name):
+        dense = np.full(self.shape, 1.0 if name == "split" else 0.0)
+        dense[self.days, self.cols] = getattr(self, name)
+        return dense
+
+    def to_dense(self) -> tuple[FloatArray, FloatArray]:
+        return self._dense_column("split"), self._dense_column("cash_div")
+
+
+class _ActionColumn(np.lib.mixins.NDArrayOperatorsMixin):
+    """Lazy dense compatibility view for code reading Market.split or cash_div."""
+
+    def __init__(self, actions, name):
+        self.actions, self.name = actions, name
+
+    @cached_property
+    def _array(self):
+        values = self.actions._dense_column(self.name)
+        values.flags.writeable = False
+        return values
+
+    def __array__(self, dtype=None, copy=None):
+        return np.array(self._array, dtype=dtype, copy=copy)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._array, name)
+
+    def __getitem__(self, key):
+        return self._array[key]
+
+    def __len__(self):
+        return self.actions.shape[0]
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        return getattr(ufunc, method)(
+            *(x._array if isinstance(x, _ActionColumn) else x for x in inputs), **kwargs
         )
 
 
@@ -276,16 +374,36 @@ class Market:
     open: ArrayLike | None = None
     high: ArrayLike | None = None
     low: ArrayLike | None = None
+    crypto_spot: bool = field(default=False, kw_only=True)
     validate: bool = field(default=True, kw_only=True)
+    actions: CorporateActions | None = field(default=None, kw_only=True)
     first_delist: IntArray = field(init=False, repr=False)
+    first_close: IntArray = field(init=False, repr=False)
     action_indptr: IntArray = field(init=False, repr=False)
     action_cols: IntArray = field(init=False, repr=False)
+    action_split: FloatArray = field(init=False, repr=False)
+    action_div: FloatArray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         from . import _core
 
         # Thin layer: dtype, dimensions, memory layout and matching shapes are
         # always checked here; per-cell values are checked in the kernel.
+        sparse = self.actions
+        if sparse is not None:
+            if not isinstance(sparse, CorporateActions):
+                raise ValueError("actions: expected CorporateActions")
+            for name in ("split", "cash_div"):
+                value = getattr(self, name)
+                # dataclasses.replace may pass back our own lazy compatibility view.
+                if (
+                    isinstance(value, _ActionColumn)
+                    and value.actions is sparse
+                    and value.name == name
+                ):
+                    object.__setattr__(self, name, None)
+                elif value is not None:
+                    raise ValueError("actions: cannot also supply split or cash_div")
         shape = None
         for name in (
             "exec_price",
@@ -326,20 +444,18 @@ class Market:
             raise ValueError(
                 "Market: exec_price, close, can_buy and can_sell are required"
             )
+        if not isinstance(self.crypto_spot, bool) or (
+            self.crypto_spot and self.futures is not None
+        ):
+            raise ValueError("crypto_spot: expected bool, spot-only market")
         if not isinstance(self.validate, bool):
             raise ValueError("validate: expected bool")
+        empty, none = np.empty((0, 0)), np.empty((0, 0), np.uint8)
         bars = [getattr(self, k) for k in ("open", "high", "low")]
         if self.validate and any(b is not None for b in bars):
-            for name, b in zip(("open", "high", "low"), bars, strict=True):
-                if b is not None:
-                    nonnegative(b, name, nan=True, positive=True)
-            if all(b is not None for b in bars):
-                o, h, lo = bars
-                with np.errstate(invalid="ignore"):
-                    bad = (lo > h) | (lo > o) | (o > h)
-                if np.any(bad):
-                    raise ValueError("open/high/low: expected low <= open <= high")
-        empty, none = np.empty((0, 0)), np.empty((0, 0), np.uint8)
+            _core.validate_ohlc(
+                *(empty if b is None else b for b in bars),
+            )
 
         def floats(name):
             value = getattr(self, name)
@@ -351,7 +467,14 @@ class Market:
 
         # Content checks (if requested), the first delist row and the sparse
         # daily corporate-action index are computed in parallel in Rust.
-        first, pointers, columns = _core.prepare_market(
+        if sparse is not None and sparse.shape != shape:
+            raise ValueError("actions: shape must match the market")
+        action_args = (
+            ()
+            if sparse is None
+            else (sparse.days, sparse.cols, sparse.split, sparse.cash_div)
+        )
+        prepared = _core.prepare_market(
             self.exec_price,
             self.close,
             masks("can_buy"),
@@ -362,12 +485,22 @@ class Market:
             masks("delist"),
             masks("can_short"),
             self.validate,
+            *action_args,
         )
-        for a in (first, pointers, columns):
+        for name, a in zip(
+            (
+                "first_delist",
+                "first_close",
+                "action_indptr",
+                "action_cols",
+                "action_split",
+                "action_div",
+            ),
+            prepared,
+            strict=True,
+        ):
             a.flags.writeable = False
-        object.__setattr__(self, "first_delist", first)
-        object.__setattr__(self, "action_indptr", pointers)
-        object.__setattr__(self, "action_cols", columns)
+            object.__setattr__(self, name, a)
         if self.futures is not None:
             if not isinstance(self.futures, Futures):
                 raise ValueError("futures: expected a Futures specification")
@@ -376,6 +509,10 @@ class Market:
                 "futures",
                 self.futures.validated(self.shape, self, self.validate),
             )
+
+        if sparse is not None:
+            for name in ("split", "cash_div"):
+                object.__setattr__(self, name, _ActionColumn(sparse, name))
 
     @property
     def validated(self) -> bool:
@@ -387,9 +524,27 @@ class Market:
         return self.exec_price.shape  # type: ignore[union-attr]
 
 
+_TARGET_KINDS = {
+    "weight": 0,
+    "weights": 0,
+    "shares": 1,
+    "delta_cash": 2,
+    "delta_shares": 3,
+}
+
+
+def _target_kind(kind, limits=None):
+    if kind not in _TARGET_KINDS:
+        raise ValueError("kind: expected weights, shares, delta_cash or delta_shares")
+    code = _TARGET_KINDS[kind]
+    if code >= 2 and limits is not None:
+        raise ValueError("limits are incompatible with delta targets")
+    return code
+
+
 @dataclass(frozen=True)
 class Targets:
-    """Sparse rebalance plan; an empty scheduled row closes all positions."""
+    """Sparse plan. Omitted columns keep their holdings for incremental orders."""
 
     days: ArrayLike
     indptr: ArrayLike
@@ -412,8 +567,7 @@ class Targets:
             if dtype == np.int64 and np.asarray(value).size == 0:
                 value = np.asarray(value, dtype=np.int64)
             object.__setattr__(self, name, array(value, name, dtype, 1))
-        if self.kind not in ("weights", "shares"):
-            raise ValueError("kind: expected weights or shares")
+        kind_code = _target_kind(self.kind, self.limits)
         if not isinstance(self.validate, bool):
             raise ValueError("validate: expected bool")
         if self.limits is not None:
@@ -426,7 +580,9 @@ class Targets:
         d, p, c, w = self.days, self.indptr, self.cols, self.weights
         # Pointer and index structure is always checked; day order, finite
         # weights and duplicate columns only with `validate`.
-        ordered, negative, row_max = _core.check_plan(d, p, c, w, self.validate)
+        ordered, negative, row_max = _core.check_plan(
+            d, p, c, w, self.validate, kind_code
+        )
         if not ordered:
             rows = np.repeat(np.arange(len(d)), np.diff(p))
             order = np.lexsort((c, rows))
@@ -439,7 +595,7 @@ class Targets:
                     self, "limits", array(self.limits[order], "limits", np.float64, 1)
                 )
             ordered, negative, row_max = _core.check_plan(
-                d, p, self.cols, self.weights, False
+                d, p, self.cols, self.weights, False, kind_code
             )
             if not ordered and self.validate:
                 raise ValueError(
@@ -453,6 +609,26 @@ class Targets:
     def validated(self) -> bool:
         """Whether the plan passed the content checks at construction."""
         return self.validate
+
+    def snapshot(self) -> Targets:
+        """Copy the sparse plan into immutable buffers for later or concurrent reuse.
+
+        Keep input aliases stable until this call returns. Construction recomputes
+        validation summaries from the copied values, preserving the validation mode.
+        """
+
+        def freeze(a):
+            return np.frombuffer(a.tobytes(), dtype=a.dtype)
+
+        return Targets(
+            freeze(self.days),
+            freeze(self.indptr),
+            freeze(self.cols),
+            freeze(self.weights),
+            kind=self.kind,
+            limits=None if self.limits is None else freeze(self.limits),
+            validate=self.validate,
+        )
 
     def validate_shape(self, t: int, n: int) -> None:
         if len(self.days) and self.days[-1] >= t:
@@ -468,35 +644,53 @@ class Targets:
         kind: str = "weights",
         limits: ArrayLike | None = None,
         validate: bool = True,
+        first_day: int = 0,
     ) -> Targets:
         """Dense rows: all-NaN = no target; NaN elsewhere = 0.
 
+        `first_day` gives the absolute row index of a window within the market.
         `limits` (T×N, NaN = ordinary) attaches a limit price to a cell; a
         cell with a limit is kept even when its weight is 0 (a limit exit).
         """
+        from . import _core
+
         w = array(weights, "weights", np.float64, 2)
-        days = np.flatnonzero(~np.all(np.isnan(w), axis=1))
-        keep = (w != 0) & ~np.isnan(w)
+        if (
+            isinstance(first_day, bool)
+            or not isinstance(first_day, (int, np.integer))
+            or not 0 <= int(first_day) <= 2**63 - max(1, len(w))
+        ):
+            raise ValueError("first_day: expected a nonnegative int64 window")
         lim = None
         if limits is not None:
             lim = array(limits, "limits", np.float64, 2)
             if lim.shape != w.shape:
                 raise ValueError("limits: expected the shape of weights")
-            row_on = ~np.all(np.isnan(w), axis=1)[:, None]
-            keep = keep | (~np.isnan(lim) & row_on)
-        rows, cols = np.nonzero(keep)
-        counts = np.bincount(rows, minlength=w.shape[0])[days]
-        indptr = np.concatenate(([0], np.cumsum(counts)))
-        values = np.nan_to_num(w[rows, cols], nan=0.0)
-        return cls(
-            days,
-            indptr,
-            cols,
-            values,
-            kind,
-            None if lim is None else lim[rows, cols],
-            validate=validate,
+        kind_code = _target_kind(kind, limits)
+        if not isinstance(validate, bool):
+            raise ValueError("validate: expected bool")
+        days, indptr, cols, values, lim_out, has_neg, max_sum = _core.from_dense(
+            w, np.empty((0, 0)) if lim is None else lim, validate, kind_code
         )
+        # The converter owns these indices. Set their coordinates before
+        # freezing the plan, retaining the validation summaries from Rust.
+        if first_day:
+            days += int(first_day)
+        for a in (days, indptr, cols, values):
+            a.flags.writeable = False
+        if lim is not None:
+            lim_out.flags.writeable = False
+        obj = object.__new__(cls)
+        object.__setattr__(obj, "days", days)
+        object.__setattr__(obj, "indptr", indptr)
+        object.__setattr__(obj, "cols", cols)
+        object.__setattr__(obj, "weights", values)
+        object.__setattr__(obj, "kind", kind)
+        object.__setattr__(obj, "limits", None if lim is None else lim_out)
+        object.__setattr__(obj, "validate", validate)
+        object.__setattr__(obj, "has_negative", has_neg)
+        object.__setattr__(obj, "max_row_sum", max_sum)
+        return obj
 
     def to_dense(self, t: int, n: int) -> FloatArray:
         if not isinstance(t, int) or not isinstance(n, int) or t < 0 or n < 0:
@@ -576,7 +770,107 @@ class Rules:
 
 
 @dataclass(frozen=True)
+class PortfolioRules:
+    """Causal exposure policy for spot weight plans. See SPEC.md for the clock."""
+
+    drawdown_tiers: tuple[tuple[float, float], ...] = ()
+    drawdown_recover: float | None = None
+    de_risk_on_trigger: bool = True
+    portfolio_stop: float | None = None
+    portfolio_cooldown: int = 0
+    vol_target: float | None = None
+    vol_window: int = 20
+    vol_ewma_halflife: float | None = None
+    vol_periods_per_year: float = 252.0
+    vol_min_scale: float = 0.0
+    vol_max_scale: float = 1.0
+    vol_rebalance_only: bool = True
+
+    def __post_init__(self):
+        def number(name, x):
+            if isinstance(x, bool) or not isinstance(
+                x, (float, int, np.integer, np.floating)
+            ):
+                raise ValueError(f"{name}: expected a finite number")
+            try:
+                value = float(x)
+            except OverflowError as e:
+                raise ValueError(f"{name}: expected a finite number") from e
+            if not np.isfinite(value):
+                raise ValueError(f"{name}: expected a finite number")
+            return value
+
+        try:
+            tiers = tuple(
+                (number("threshold", t), number("scale", k))
+                for t, k in self.drawdown_tiers
+            )
+        except (TypeError, ValueError) as e:
+            raise ValueError(
+                "drawdown_tiers: expected finite (threshold, scale) pairs"
+            ) from e
+        previous, scale = 0.0, 1.0
+        for t, k in tiers:
+            if not previous < t < 1 or not 0 <= k <= scale:
+                raise ValueError(
+                    "drawdown_tiers: thresholds must increase in (0, 1) and scales must not increase in [0, 1]"
+                )
+            previous, scale = t, k
+        object.__setattr__(self, "drawdown_tiers", tiers)
+        for key in ("de_risk_on_trigger", "vol_rebalance_only"):
+            if not isinstance(getattr(self, key), bool):
+                raise ValueError(f"{key}: expected bool")
+        for key, minimum in (("portfolio_cooldown", -1), ("vol_window", 2)):
+            x = getattr(self, key)
+            if (
+                isinstance(x, bool)
+                or not isinstance(x, (int, np.integer))
+                or not minimum <= int(x) < 2**63
+            ):
+                raise ValueError(f"{key}: expected an integer >= {minimum}")
+            object.__setattr__(self, key, int(x))
+        for key in (
+            "drawdown_recover",
+            "portfolio_stop",
+            "vol_target",
+            "vol_ewma_halflife",
+            "vol_periods_per_year",
+            "vol_min_scale",
+            "vol_max_scale",
+        ):
+            x = getattr(self, key)
+            if x is not None or key in (
+                "vol_periods_per_year",
+                "vol_min_scale",
+                "vol_max_scale",
+            ):
+                object.__setattr__(self, key, number(key, x))
+        if self.drawdown_recover is not None and (
+            not tiers or not 0 <= self.drawdown_recover < tiers[0][0]
+        ):
+            raise ValueError(
+                "drawdown_recover: requires tiers and 0 <= recovery < first threshold"
+            )
+        if self.portfolio_stop is None and self.portfolio_cooldown:
+            raise ValueError("portfolio_cooldown requires portfolio_stop")
+        if self.portfolio_stop is not None and not 0 < self.portfolio_stop < 1:
+            raise ValueError("portfolio_stop: expected (0, 1)")
+        for key in ("vol_target", "vol_ewma_halflife", "vol_periods_per_year"):
+            x = getattr(self, key)
+            if x is not None and x <= 0:
+                raise ValueError(f"{key}: expected a positive number")
+        if not 0 <= self.vol_min_scale <= self.vol_max_scale:
+            raise ValueError("expected 0 <= vol_min_scale <= vol_max_scale")
+
+
+@dataclass(frozen=True)
 class Config:
+    """Account settings and recording options.
+
+    By default, positions follow trade recording. Set record_positions to True
+    for a dense holdings matrix, False to omit it, or "sparse" for CSR rows.
+    """
+
     initial_cash: float = 1e7
     min_qty: ArrayLike = 100.0
     qty_step: ArrayLike = 100.0
@@ -591,6 +885,30 @@ class Config:
     cash_rate: ArrayLike = 0.0
     margin: MarginModel = field(default_factory=MarginModel)
     rules: Rules | None = None
+    reinvest_dividends: bool = False
+    record_positions: bool | Literal["sparse"] | None = None
+    portfolio_rules: PortfolioRules | None = None
+
+    def __post_init__(self):
+        mode = self.record_positions
+        if (
+            mode is not None
+            and not isinstance(mode, bool)
+            and not (isinstance(mode, str) and mode == "sparse")
+        ):
+            raise ValueError("record_positions: expected None, bool, or 'sparse'")
+        if self.portfolio_rules is not None and not isinstance(
+            self.portfolio_rules, PortfolioRules
+        ):
+            raise ValueError("portfolio_rules: expected PortfolioRules or None")
+
+    @property
+    def records_positions(self) -> bool:
+        return (
+            self.record_trades
+            if self.record_positions is None
+            else bool(self.record_positions)
+        )
 
 
 class TradeReason(IntEnum):
@@ -602,9 +920,11 @@ class TradeReason(IntEnum):
     TRAILING_STOP = 3
     MAX_HOLD = 4
     LIMIT = 5
+    PORTFOLIO_DRAWDOWN = 6
+    PORTFOLIO_STOP = 7
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Trade:
     day: int
     col: int
@@ -618,7 +938,206 @@ class Trade:
     reason: TradeReason = TradeReason.REBALANCE
 
 
-@dataclass(frozen=True)
+_TRADE_COLUMNS = tuple(f.name for f in fields(Trade))
+_TRADE_DTYPES = (np.int64, np.int64, *(np.float64,) * 7, np.uint8)
+
+
+class TradesTable(Sequence[Trade]):
+    """Read-only fill columns. Indexing boxes one fill and slicing borrows columns."""
+
+    __slots__ = _TRADE_COLUMNS
+    day: IntArray
+    col: IntArray
+    qty: FloatArray
+    price: FloatArray
+    commission: FloatArray
+    tax: FloatArray
+    other_fee: FloatArray
+    slippage_cost: FloatArray
+    impact_cost: FloatArray
+    reason: NDArray[np.uint8]
+
+    def __init__(
+        self,
+        day,
+        col,
+        qty,
+        price,
+        commission,
+        tax,
+        other_fee,
+        slippage_cost,
+        impact_cost,
+        reason,
+    ):
+        columns = (
+            day,
+            col,
+            qty,
+            price,
+            commission,
+            tax,
+            other_fee,
+            slippage_cost,
+            impact_cost,
+            reason,
+        )
+        for name, value, dtype in zip(
+            _TRADE_COLUMNS, columns, _TRADE_DTYPES, strict=True
+        ):
+            a = np.asarray(value, dtype=dtype).view()
+            if a.ndim != 1 or len(a) != len(day):
+                raise ValueError(f"{name}: expected 1-D trade columns of equal length")
+            a.flags.writeable = False
+            setattr(self, name, a)
+
+    def __len__(self) -> int:
+        return len(self.day)
+
+    def __bool__(self) -> bool:
+        return bool(len(self))
+
+    @overload
+    def __getitem__(self, key: int) -> Trade: ...
+    @overload
+    def __getitem__(self, key: slice) -> TradesTable: ...
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return TradesTable(*(getattr(self, name)[key] for name in _TRADE_COLUMNS))
+        i = index(key)
+        return Trade(
+            int(self.day[i]),
+            int(self.col[i]),
+            float(self.qty[i]),
+            float(self.price[i]),
+            float(self.commission[i]),
+            float(self.tax[i]),
+            float(self.other_fee[i]),
+            float(self.slippage_cost[i]),
+            float(self.impact_cost[i]),
+            TradeReason(int(self.reason[i])),
+        )
+
+    def __iter__(self) -> Iterator[Trade]:
+        return (self[i] for i in range(len(self)))
+
+    def to_list(self) -> list[Trade]:
+        return list(self)
+
+    def to_dict(self) -> dict[str, np.ndarray]:
+        return {name: getattr(self, name) for name in _TRADE_COLUMNS}
+
+    @classmethod
+    def empty(cls) -> TradesTable:
+        return cls(*(np.empty(0, dtype) for dtype in _TRADE_DTYPES))
+
+    @classmethod
+    def from_trades(cls, trades: Sequence[Trade]) -> TradesTable:
+        if isinstance(trades, cls):
+            return trades
+        return cls(
+            *(
+                np.fromiter(
+                    (getattr(t, name) for t in trades), dtype=dtype, count=len(trades)
+                )
+                for name, dtype in zip(_TRADE_COLUMNS, _TRADE_DTYPES, strict=True)
+            )
+        )
+
+    def __eq__(self, other):
+        if isinstance(other, TradesTable):
+            return all(
+                np.array_equal(getattr(self, k), getattr(other, k))
+                for k in _TRADE_COLUMNS
+            )
+        if isinstance(other, (list, tuple)):
+            return len(self) == len(other) and all(
+                a == b for a, b in zip(self, other, strict=True)
+            )
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"TradesTable({len(self)} fills)"
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SparsePositions:
+    """Closing holdings in CSR format, with sorted nonzero columns in each row."""
+
+    shape: tuple[int, int]
+    indptr: IntArray
+    cols: IntArray
+    shares: FloatArray
+
+    def __post_init__(self):
+        t, n = map(index, self.shape)
+        object.__setattr__(self, "shape", (t, n))
+        for key, dtype in (
+            ("indptr", np.int64),
+            ("cols", np.int64),
+            ("shares", np.float64),
+        ):
+            a = array(getattr(self, key), key, dtype, 1)
+            object.__setattr__(self, key, np.asarray(memoryview(a).toreadonly()))
+        ptr = self.indptr
+        if (
+            min(t, n) < 0
+            or ptr.size != t + 1
+            or ptr[0] != 0
+            or ptr[-1] != self.nnz
+            or self.cols.size != self.nnz
+            or np.any(ptr[1:] < ptr[:-1])
+            or np.any(self.cols < 0)
+            or np.any(self.cols >= n)
+            or np.any(self.shares == 0)
+        ):
+            raise ValueError("invalid sparse positions")
+        if self.nnz:
+            unordered = self.cols[1:] <= self.cols[:-1]
+            # A column can repeat or decrease at a boundary between days.
+            starts = ptr[1:-1]
+            unordered[starts[(starts > 0) & (starts < self.nnz)] - 1] = False
+            if unordered.any():
+                raise ValueError(
+                    "sparse position columns must increase within each row"
+                )
+
+    @property
+    def nnz(self) -> int:
+        return self.shares.size
+
+    def row(self, day: int) -> tuple[IntArray, FloatArray]:
+        """Borrow the column indices and signed quantities at one close."""
+        day = index(day)
+        if day < 0:
+            day += self.shape[0]
+        if not 0 <= day < self.shape[0]:
+            raise IndexError("position day out of range")
+        span = slice(self.indptr[day], self.indptr[day + 1])
+        return self.cols[span], self.shares[span]
+
+    def todense(self) -> FloatArray:
+        """Materialize the T by N holdings matrix."""
+        dense = np.zeros(self.shape, dtype=np.float64)
+        rows = np.repeat(np.arange(self.shape[0]), np.diff(self.indptr))
+        dense[rows, self.cols] = self.shares
+        return dense
+
+    def row_counts(self) -> IntArray:
+        """Count strictly positive holdings on each day."""
+        nonempty = self.indptr[1:] != self.indptr[:-1]
+        counts = np.zeros(self.shape[0], dtype=np.int64)
+        counts[nonempty] = np.add.reduceat(
+            self.shares > 0, self.indptr[:-1][nonempty], dtype=np.int64
+        )
+        return counts
+
+    def active_columns(self) -> IntArray:
+        """Return the sorted columns held long or short at any close."""
+        return np.unique(self.cols)
+
+
+@dataclass(frozen=True, slots=True)
 class DelistEvent:
     day: int
     col: int
@@ -627,14 +1146,14 @@ class DelistEvent:
     proceeds: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LiquidationEvent:
     day: int
     col: int
     qty: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ExpiryEvent:
     day: int
     col: int
@@ -680,6 +1199,24 @@ CRYPTO_METRICS = (
     "clearance_fee",
     "bankruptcy_deficit",
 )
+# Immutable scalar buffers are shared by every omitted plane, including across batches.
+_ZERO_F64 = np.frombuffer(bytes(8), dtype=np.float64).reshape(())
+_ZERO_I64 = np.frombuffer(bytes(8), dtype=np.int64).reshape(())
+_ZERO_BOOL = np.frombuffer(bytes(1), dtype=np.bool_).reshape(())
+
+
+# The NAV array anchors the batch shape in a compact archive.
+_DAILY_ZEROS = {
+    key: _ZERO_BOOL
+    if key == "margin_call"
+    else _ZERO_I64
+    if key.startswith("n_")
+    else _ZERO_F64
+    for key in (*METRICS, *CRYPTO_METRICS)
+    if key != "nav"
+}
+
+
 # The original counters stay separate so the unchanged long-only generator
 # continues to assert that every original branch was actually exercised.
 COUNTERS = (
@@ -747,6 +1284,11 @@ CRYPTO_COUNTERS = (
     "futures_reopen",
 )
 # Present in `Result.diagnostics` only when `Config.rules` is set.
+PORTFOLIO_COUNTERS = (
+    "portfolio_dd_triggers",
+    "portfolio_stop_triggers",
+    "portfolio_vol_scales",
+)
 RULE_COUNTERS = (
     "stop_loss",
     "take_profit",
@@ -772,8 +1314,8 @@ class Result:
     n_blocked_buy: IntArray
     n_blocked_sell: IntArray
     delist_events: list[DelistEvent] | list[list[DelistEvent]]
-    trades: list[Trade] | list[list[Trade]] | None = None
-    positions: FloatArray | None = None
+    trades: TradesTable | list[TradesTable] | None = None
+    positions: FloatArray | SparsePositions | list[SparsePositions] | None = None
     diagnostics: dict[str, int | IntArray] = field(default_factory=dict)
     impact_cost: FloatArray | None = None
     dividend_gross: FloatArray | None = None
@@ -799,6 +1341,8 @@ class Result:
     funding: FloatArray | None = None
     clearance_fee: FloatArray | None = None
     bankruptcy_deficit: FloatArray | None = None
+    wallet_balance: FloatArray | None = None
+    unrealized: FloatArray | None = None
     contribution: FloatArray | None = None
     liquidation_events: list = field(default_factory=list)
     bankruptcy_events: list = field(default_factory=list)
@@ -808,9 +1352,25 @@ class Result:
     coverage: dict = field(default_factory=dict)
     # True when the market and every plan of this run passed content checks.
     inputs_validated: bool = True
+    initial_cash: float | None = None
 
-    def to_npz(self, path) -> None:
-        """Save arrays and JSON metadata without pickle or executable payloads."""
+    def __getitem__(self, strategy: int) -> Result:
+        """Select a strategy from a batch, borrowing its array rows."""
+        if self.nav.ndim != 2:
+            raise TypeError("strategy indexing requires a batch Result")
+        i = index(strategy)
+        values = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, dict):
+                value = {k: int(v[i]) for k, v in value.items()}
+            elif isinstance(value, (np.ndarray, list)):
+                value = value[i]
+            values[f.name] = value
+        return Result(**values)
+
+    def to_npz(self, path, *, compact: bool = False) -> None:
+        """Save a pickle-free archive. Compact batches may require a v4 reader."""
         import json
         from dataclasses import asdict
 
@@ -826,9 +1386,79 @@ class Result:
             raise TypeError(type(value).__name__)
 
         meta = {k: v for k, v in vars(self).items() if k not in arrays}
+        sparse = isinstance(self.positions, (SparsePositions, list))
+        version = 3 if sparse else 2
+        if compact and self.nav.ndim == 2:
+            # Only omit the engine's immutable scalar broadcasts. Independent
+            # arrays, including negative zeros, must retain their exact bits.
+            omitted = [
+                key
+                for key, zero in _DAILY_ZEROS.items()
+                if (v := arrays.get(key)) is not None
+                and v.shape == self.nav.shape
+                and v.dtype == zero.dtype
+                and v.strides == (0, 0)
+                and not v.flags.writeable
+                and np.shares_memory(v, zero)
+            ]
+            if omitted:
+                version = 4
+                meta["zero_daily"] = omitted
+                meta["sparse_positions"] = sparse
+                for key in omitted:
+                    del arrays[key]
+        if sparse:
+            positions = meta.pop("positions")
+            rows = positions if isinstance(positions, list) else [positions]
+            for i, row in enumerate(rows):
+                for key in ("indptr", "cols", "shares"):
+                    arrays[f"positions__{i}__{key}"] = getattr(row, key)
+        trades = meta.pop("trades", None)
+        if trades is not None:
+            if self.nav.ndim == 1:
+                columns = TradesTable.from_trades(trades).to_dict()
+            else:
+                tables = [TradesTable.from_trades(row) for row in trades]
+                arrays["trades__indptr"] = np.cumsum(
+                    [0, *map(len, tables)], dtype=np.int64
+                )
+                columns = {
+                    k: np.concatenate([getattr(table, k) for table in tables])
+                    if tables
+                    else np.empty(0, dtype)
+                    for k, dtype in zip(_TRADE_COLUMNS, _TRADE_DTYPES, strict=True)
+                }
+            arrays.update({f"trades__{k}": v for k, v in columns.items()})
         arrays["metadata"] = np.array(json.dumps(meta, default=encode))
-        arrays["format_version"] = np.array(1)
-        np.savez_compressed(path, **arrays)
+        arrays["format_version"] = np.array(version)
+        if hasattr(path, "write"):
+            np.savez_compressed(path, **arrays)
+            return
+
+        # Never truncate a previous result if compression or publication fails.
+        import os
+        from pathlib import Path
+        from tempfile import NamedTemporaryFile
+        from zipfile import ZIP_DEFLATED, ZipFile
+
+        name = os.fsdecode(path)
+        target = Path(name if name.endswith(".npz") else name + ".npz")
+        if target.is_symlink():
+            target = target.resolve()
+        stream = NamedTemporaryFile(dir=target.parent, delete=False)
+        temporary = Path(stream.name)
+        try:
+            # NumPy 2.1 does not close its ZipFile on a failed member write.
+            # Own both lifetimes, closing the archive before the temporary file.
+            with stream, ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+                for key, value in arrays.items():
+                    with archive.open(f"{key}.npy", "w", force_zip64=True) as member:
+                        np.lib.format.write_array(member, value, allow_pickle=False)
+            if target.exists():
+                temporary.chmod(target.stat().st_mode & 0o777)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @classmethod
     def from_npz(cls, path) -> Result:
@@ -836,7 +1466,8 @@ class Result:
         import json
 
         with np.load(path, allow_pickle=False) as archive:
-            if archive["format_version"].item() != 1:
+            version = archive["format_version"].item()
+            if version not in (1, 2, 3, 4):
                 raise ValueError("unsupported Result archive version")
             values = json.loads(archive["metadata"].item())
             values.update(
@@ -844,7 +1475,72 @@ class Result:
                     k: archive[k]
                     for k in archive.files
                     if k not in ("metadata", "format_version")
+                    and not k.startswith(("trades__", "positions__"))
                 }
+            )
+            sparse = version == 3
+            if version == 4:
+                nav = values.get("nav")
+                omitted = values.pop("zero_daily", None)
+                sparse = values.pop("sparse_positions", None)
+                if (
+                    not isinstance(nav, np.ndarray)
+                    or nav.ndim != 2
+                    or not isinstance(sparse, bool)
+                    or sparse != ("positions" not in values)
+                    or not isinstance(omitted, list)
+                    or not omitted
+                    or any(
+                        not isinstance(k, str) or k not in _DAILY_ZEROS or k in values
+                        for k in omitted
+                    )
+                    or len(set(omitted)) != len(omitted)
+                ):
+                    raise ValueError("zero_daily: invalid compact batch metadata")
+                for key in omitted:
+                    values[key] = np.broadcast_to(_DAILY_ZEROS[key], nav.shape)
+            if sparse:
+                nav = values["nav"]
+                shape = (nav.shape[-1], values["contribution"].shape[-1])
+                positions = [
+                    SparsePositions(
+                        shape,
+                        *(
+                            archive[f"positions__{i}__{key}"]
+                            for key in ("indptr", "cols", "shares")
+                        ),
+                    )
+                    for i in range(1 if nav.ndim == 1 else len(nav))
+                ]
+                values["positions"] = positions[0] if nav.ndim == 1 else positions
+            if version >= 2 and "trades__day" in archive:
+                table = TradesTable(*(archive[f"trades__{k}"] for k in _TRADE_COLUMNS))
+                if "trades__indptr" in archive:
+                    ptr = archive["trades__indptr"]
+                    if (
+                        ptr.shape != (len(values["nav"]) + 1,)
+                        or ptr.dtype != np.int64
+                        or ptr[0] != 0
+                        or ptr[-1] != len(table)
+                        or (ptr[1:] < ptr[:-1]).any()
+                    ):
+                        raise ValueError("trades: invalid batch offsets")
+                    values["trades"] = [
+                        table[a:b] for a, b in zip(ptr[:-1], ptr[1:], strict=True)
+                    ]
+                else:
+                    values["trades"] = table
+
+        if version == 1 and values.get("trades") is not None:
+
+            def legacy_table(rows):
+                return TradesTable.from_trades([Trade(**row) for row in rows])
+
+            rows = values["trades"]
+            values["trades"] = (
+                legacy_table(rows)
+                if values["nav"].ndim == 1
+                else [legacy_table(x) for x in rows]
             )
 
         def restore(items, kind):
@@ -853,7 +1549,6 @@ class Result:
             ]
 
         for key, kind in (
-            ("trades", Trade),
             ("delist_events", DelistEvent),
             ("liquidation_events", LiquidationEvent),
             ("expiry_events", ExpiryEvent),
@@ -866,11 +1561,13 @@ class Result:
             "futures_margin",
             "delivery_fee",
         ):
-            values.setdefault(key, np.zeros_like(values["nav"]))
+            if key not in values:
+                values[key] = np.zeros_like(values["nav"])
         # Missing opt-in fields mean disabled, not an enabled all-zero panel.
         for key in CRYPTO_METRICS:
             values.setdefault(key, None)
-        values.setdefault("n_expired_target", np.zeros_like(values["n_blocked_buy"]))
+        if "n_expired_target" not in values:
+            values["n_expired_target"] = np.zeros_like(values["n_blocked_buy"])
         for key in ("diagnostics", "coverage"):
             values[key] = {
                 k: np.asarray(v, dtype=np.int64) if isinstance(v, list) else v
@@ -884,5 +1581,80 @@ class Result:
 
         if self.nav.ndim != 1:
             raise ValueError("to_frame requires a single-strategy Result")
-        names = (*METRICS, *(k for k in CRYPTO_METRICS if getattr(self, k) is not None))
+        names = (
+            *METRICS,
+            *(
+                k
+                for k in (*CRYPTO_METRICS, "wallet_balance", "unrealized")
+                if vars(self).get(k) is not None
+            ),
+        )
         return pd.DataFrame({k: getattr(self, k) for k in names}, index=index)
+
+
+@dataclass(frozen=True)
+class SummaryBatchResult:
+    """Per-strategy scalar summaries returned by `run_batch_summary`."""
+
+    final_nav: FloatArray
+    final_unit_nav: FloatArray
+    final_equity: FloatArray
+    final_cash: FloatArray
+    max_drawdown: FloatArray
+    return_mean: FloatArray
+    return_std: FloatArray
+    total_turnover: FloatArray
+    total_commission: FloatArray
+    total_tax: FloatArray
+    total_other_fee: FloatArray
+    total_slippage: FloatArray
+    total_impact: FloatArray
+    total_funding: FloatArray | None = None
+    total_clearance_fee: FloatArray | None = None
+    total_bankruptcy_deficit: FloatArray | None = None
+    diagnostics: dict[str, IntArray] = field(default_factory=dict)
+    coverage: dict[str, IntArray] = field(default_factory=dict)
+    inputs_validated: bool = True
+
+
+class _MissingWallet:
+    """Old snapshots retain all old fields but cannot reconstruct entry P&L."""
+
+    _unavailable_fields = frozenset(
+        (
+            "wallet_balance",
+            "unrealized",
+            "transferable",
+            "entry_price",
+            "notional",
+            "initial_margin",
+        )
+    )
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if hasattr(cls, "__dataclass_fields__"):
+            # Own metadata only: never mutate the regular State/Result schema.
+            cls.__dataclass_fields__ = {
+                name: value
+                for name, value in cls.__dataclass_fields__.items()
+                if name not in cls._unavailable_fields
+            }
+
+    @recursive_repr()
+    def __repr__(self):
+        if not hasattr(type(self), "__dataclass_fields__"):
+            return super().__repr__()
+        values = ", ".join(
+            f"{f.name}={getattr(self, f.name)!r}" for f in fields(self) if f.repr
+        )
+        return f"{type(self).__qualname__}({values})"
+
+    def __getattribute__(self, name):
+        if name in type(self)._unavailable_fields:
+            raise ValueError("wallet ledger unavailable after legacy snapshot restore")
+        return super().__getattribute__(name)
+
+
+class _LegacyWalletResult(_MissingWallet, Result):
+    pass

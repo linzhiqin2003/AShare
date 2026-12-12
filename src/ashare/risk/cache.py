@@ -27,6 +27,7 @@ import time
 import weakref
 import zipfile
 import zlib
+from functools import wraps
 from pathlib import Path
 from uuid import uuid4
 
@@ -85,38 +86,86 @@ def _symbols_digest(symbols):
 
 
 class _Writer:
-    """单个后台线程按提交顺序写文件；第一次失败后不再执行排队中的写入，异常交回调用方线程。"""
+    """并行压缩并写临时文件，按提交顺序发布；条件变量同时保护路径和首个错误。"""
 
     def __init__(self):
         self.pid = os.getpid()
-        self.jobs = queue.Queue(maxsize=_QUEUE_LIMIT)
+        self.jobs = queue.SimpleQueue()
+        self.condition = threading.Condition()
+        self.pending = {}
+        self.submitted = self.finished = 0
         self.error = None
-        self.thread = threading.Thread(
-            target=self._run, name="risk-cache-writer", daemon=True
-        )
-        self.thread.start()
+        self.threads = [
+            threading.Thread(target=self._run, name="risk-cache-writer", daemon=True)
+            for _ in range(4)
+        ]
+        for thread in self.threads:
+            thread.start()
+
+    def submit(self, path, job):
+        with self.condition:
+            self.condition.wait_for(
+                lambda: (
+                    self.error is not None
+                    or self.submitted - self.finished < _QUEUE_LIMIT
+                )
+            )
+            self.check()
+            sequence = self.submitted
+            self.submitted += 1
+            self.pending[path] = sequence
+            self.jobs.put((sequence, path, job))
+
+    def check(self):
+        if self.error is not None:
+            raise RuntimeError("风险模型缓存写入失败") from self.error
+
+    def wait(self, path=None):
+        with self.condition:
+            target = self.submitted - 1 if path is None else self.pending.get(path, -1)
+            self.condition.wait_for(
+                lambda: self.error is not None or self.finished > target
+            )
+            self.check()
 
     def _run(self):
-        while True:
-            job = self.jobs.get()
+        while (item := self.jobs.get()) is not None:
+            sequence, path, job = item
+
+            def ordered(write, stream, sequence=sequence):
+                write(stream)
+                with self.condition:
+                    self.condition.wait_for(
+                        lambda: self.error is not None or self.finished == sequence
+                    )
+                    self.check()
+
             try:
-                if job is None:
-                    return
-                if self.error is None:
-                    job()
+                self.check()
+                job(ordered)
             except BaseException as error:  # noqa: BLE001 - 原样交回调用方线程
-                self.error = error
-            finally:
-                self.jobs.task_done()
+                with self.condition:
+                    if self.error is None:
+                        self.error = error
+                    self.condition.notify_all()
+            else:
+                with self.condition:
+                    self.finished += 1
+                    if self.pending[path] == sequence:
+                        del self.pending[path]
+                    self.condition.notify_all()
+            del item, job
 
     def owned(self):
-        """fork 出的子进程里，继承来的写线程并不存在，队列的锁也可能停在父进程的状态。"""
         return self.pid == os.getpid()
 
     def close(self):
-        if self.owned() and self.thread.is_alive():
-            self.jobs.put(None)
-            self.thread.join()
+        if self.owned() and self.threads:
+            for _ in self.threads:
+                self.jobs.put(None)
+            for thread in self.threads:
+                thread.join()
+            self.threads.clear()
 
 
 def _savez(stream, arrays, level=1):
@@ -141,6 +190,16 @@ def _write_atomic(directory, path, write):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _locked(method):
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        self._after_fork()
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return call
 
 
 class ModelCache:
@@ -170,7 +229,8 @@ class ModelCache:
         self._symbols = None
         self._symbols_sha = None
         self._writer = None
-        self._pending = set()
+        self._lock = threading.RLock()
+        self._pid = os.getpid()
         self._failure = None
         self._raised = False  # 写失败是否已经抛给过调用方
 
@@ -182,40 +242,46 @@ class ModelCache:
 
     # 后台写入 -------------------------------------------------------------
 
+    def _after_fork(self):
+        if self._pid != os.getpid():
+            self._writer = None
+            self._lock = threading.RLock()
+            self._pid = os.getpid()
+
     def _check(self):
-        """写失败后对象保持失败状态：之后的 save/load/flush 都抛同一个错误。"""
+        """写失败后对象保持失败状态。"""
+        self._after_fork()
         writer = self._writer
-        if writer is not None and not writer.owned():
-            # fork 出的子进程：父进程排队中的写入归父进程，这里丢掉继承来的写线程和待写集合。
-            self._writer, self._pending = None, set()
-        elif writer is not None and writer.error is not None and self._failure is None:
+        if writer is not None and writer.error is not None:
             self._failure = writer.error
         if self._failure is not None:
             self._raised = True
             raise RuntimeError("风险模型缓存写入失败") from self._failure
 
-    def _submit(self, path, job):
+    def _submit(self, path, write):
         self._check()
-        if self._writer is None:
-            self._writer = _Writer()
-            weakref.finalize(self, self._writer.close)
-            _LIVE.add(self)
-        self._pending.add(path)
+        with self._lock:
+            if self._writer is None:
+                self._writer = _Writer()
+                weakref.finalize(self, self._writer.close)
+                _LIVE.add(self)
 
-        def run():
-            job()
-            self._pending.discard(path)
+            directory = self.directory
 
-        self._writer.jobs.put(run)
+            def job(ordered):
+                _write_atomic(directory, path, lambda stream: ordered(write, stream))
+
+            try:
+                self._writer.submit(path, job)
+            except RuntimeError:
+                self._check()
+                raise
 
     def flush(self):
-        """等待后台写入全部落盘；有写失败（包括以前发生过的）则抛出 RuntimeError。"""
-        self._check()
-        if self._writer is not None:
-            self._writer.jobs.join()
-            self._check()
-            self._pending.clear()
+        """等待已提交的所有文件发布。"""
+        self._wait_for(None)
 
+    @_locked
     def close(self):
         """等待落盘并停掉写线程；之后再 save 会重新起一个。"""
         try:
@@ -226,8 +292,15 @@ class ModelCache:
                 writer.close()
 
     def _wait_for(self, path):
-        if path in self._pending:
-            self.flush()
+        self._check()
+        with self._lock:
+            writer = self._writer
+        if writer is not None:
+            try:
+                writer.wait(path)
+            except RuntimeError:
+                self._failure = writer.error
+                self._check()
 
     # 代际 -----------------------------------------------------------------
 
@@ -238,6 +311,7 @@ class ModelCache:
             lambda stream: stream.write(json.dumps(value, ensure_ascii=False).encode()),
         )
 
+    @_locked
     def prepare(self, generation, symbols=None):
         """symbols 给出时（`model_series` 总会给）证券表以它为准，坏了就重写。"""
         if self.generation != generation:
@@ -262,6 +336,7 @@ class ModelCache:
                 except FileNotFoundError:
                     pass
 
+    @_locked
     def clear(self):
         """删除本目录内缓存文件；不递归删除调用方的其他目录。"""
         self.flush()
@@ -276,6 +351,7 @@ class ModelCache:
         self._symbols = self._symbols_sha = None
         return removed
 
+    @_locked
     def stats(self):
         self.flush()
         files = (
@@ -333,6 +409,7 @@ class ModelCache:
         if self.entries.get(day) == path.stem.split("-", 1)[-1]:
             del self.entries[day]
 
+    @_locked
     def load(
         self, key, *, day=None, with_model=True, exposure_loader=None, fields=None
     ):
@@ -414,6 +491,7 @@ class ModelCache:
             )
         return model, state
 
+    @_locked
     def save(self, key, model, state, *, day, latest=True, checkpoint=None):
         """登记后交给后台线程写；数组先复制，调用方之后改动不影响落盘内容。
 
@@ -434,10 +512,7 @@ class ModelCache:
             **{name: np.array(value) for name, value in state.items()},
         }
 
-        def write_day():
-            _write_atomic(self.directory, path, lambda stream: _savez(stream, arrays))
-
-        self._submit(path, write_day)
+        self._submit(path, lambda stream: _savez(stream, arrays))
         if latest:
             values = (
                 {}
@@ -450,15 +525,7 @@ class ModelCache:
             exposure = {"key": np.asarray(key), "B": np.array(model.B), **values}
             target = self.directory / ".checkpoint.cache"
 
-            def write_latest():
-                _write_atomic(
-                    self.directory,
-                    target,
-                    # 只在最后一天写一次，但每次追加都要等它落盘：用最快一级压缩。
-                    lambda stream: _savez(stream, exposure),
-                )
-
-            self._submit(target, write_latest)
+            self._submit(target, lambda stream: _savez(stream, exposure))
         self.entries[day] = key
 
     def _latest(self, key):
@@ -506,19 +573,12 @@ class ModelCache:
         checksum = hashlib.sha256(rows.tobytes() + prefixes.tobytes()).hexdigest()
         target = self.directory / ".prefix-index"
 
-        def write():
-            _write_atomic(
-                self.directory,
-                target,
-                lambda stream: np.savez(
-                    stream,
-                    rows=rows,
-                    prefixes=prefixes,
-                    checksum=np.asarray(checksum),
-                ),
-            )
-
-        self._submit(target, write)
+        self._submit(
+            target,
+            lambda stream: np.savez(
+                stream, rows=rows, prefixes=prefixes, checksum=np.asarray(checksum)
+            ),
+        )
 
     def checkpoint(self, key):
         latest = self._latest(key)

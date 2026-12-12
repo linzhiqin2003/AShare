@@ -58,6 +58,27 @@ def compact(tearsheet: dict) -> dict:
     d["rebalances"] = [
         {k: v for k, v in r.items() if k != "unfilled_detail"} for r in d["rebalances"]
     ]
+    if "cashflow" in d and d["cashflow"] is not None:
+        cf = dict(d["cashflow"])
+        cd = dict(cf["daily"])
+        cd["equity"] = _round_list(cd.get("equity"), 2)
+        cd["cumulative_cost"] = _round_list(cd.get("cumulative_cost"), 2)
+        cd["equity_drawdown"] = _round_list(cd.get("equity_drawdown"), 5)
+        cf["daily"] = cd
+        if cf.get("ref_series") is not None:
+            rs = dict(cf["ref_series"])
+            rs["drawdown"] = _round_list(rs.get("drawdown"), 5)
+            cf["ref_series"] = rs
+        if cf.get("comparisons"):
+            cf["comparisons"] = [
+                {
+                    **c,
+                    "equity": _round_list(c.get("equity"), 2),
+                    "drawdown": _round_list(c.get("drawdown"), 5),
+                }
+                for c in cf["comparisons"]
+            ]
+        d["cashflow"] = cf
     return d
 
 

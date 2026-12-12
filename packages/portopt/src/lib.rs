@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod risk;
 use numpy::{
     IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
     PyUntypedArrayMethods,
@@ -189,6 +190,7 @@ fn get_num_threads() -> usize {
 
 #[pymodule(name = "_core")]
 fn portopt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    risk::register(m)?;
     m.add_function(wrap_pyfunction!(ew_variance, m)?)?;
     m.add_function(wrap_pyfunction!(ew_covariance, m)?)?;
     m.add_function(wrap_pyfunction!(rolling_bias, m)?)?;

@@ -148,6 +148,37 @@ pub fn run(pan: Panel<'_>, op: Op, p: Options) -> Vec<f64> {
     }
 }
 
+enum RowSlice<'a> {
+    Contiguous { buf: &'a mut [f64], n: usize },
+    Strided(Vec<&'a mut [f64]>),
+}
+
+impl<'a> RowSlice<'a> {
+    #[inline]
+    fn width(&self) -> usize {
+        match self {
+            Self::Contiguous { n, .. } => *n,
+            Self::Strided(rows) => rows[0].len(),
+        }
+    }
+
+    #[inline]
+    fn for_each(self, t_start: usize, mut f: impl FnMut(usize, &mut [f64])) {
+        match self {
+            Self::Contiguous { buf, n } => {
+                for (offset, row) in buf.chunks_exact_mut(n).enumerate() {
+                    f(t_start + offset, row);
+                }
+            }
+            Self::Strided(rows) => {
+                for (offset, row) in rows.into_iter().enumerate() {
+                    f(t_start + offset, row);
+                }
+            }
+        }
+    }
+}
+
 fn dispatch<const O: usize>(pan: Panel<'_>, p: Options) -> Vec<f64> {
     let mut out = vec![0.; pan.t * pan.n];
     if out.is_empty() {
@@ -198,10 +229,89 @@ fn dispatch<const O: usize>(pan: Panel<'_>, p: Options) -> Vec<f64> {
             });
         return out;
     }
+    let total_workers = rayon::current_num_threads();
+    let workers = total_workers.min(pan.n);
+    let width = (pan.n.div_ceil(workers).div_ceil(64) * 64).min(1024);
+    // Single-block / tall-skinny panels avoid allocating a T-length Vec<&mut [f64]>,
+    // and split along the time axis for operators with bit-exact chunk boundaries.
+    if pan.n <= width {
+        let dense = pan.mask.is_empty()
+            && pan
+                .x
+                .par_chunks(65_536)
+                .all(|chunk| chunk.iter().all(|v| v.is_finite()))
+            && (pan.y.is_empty()
+                || pan
+                    .y
+                    .par_chunks(65_536)
+                    .all(|chunk| chunk.iter().all(|v| v.is_finite())));
+        let time_split = if total_workers > 1 && pan.n < total_workers && pan.t >= 4096 {
+            if O == MIN || O == MAX || O == ARGMIN || O == ARGMAX || O == IDXMIN || O == IDXMAX {
+                let align = p.window.max(1);
+                Some((align, (align * 2).max(2048)))
+            } else if O == RANK || O == QUANTILE || O == MEDIAN || O == MAD || O == PRODUCT {
+                Some((1, (p.window * 4).max(1024)))
+            } else if O == SUM || O == MEAN || O == COUNT || O == SUMIF {
+                if p.exact || p.window <= SHORT_SUM_WINDOW {
+                    Some((1, (p.window * 4).max(1024)))
+                } else {
+                    Some((512, (p.window * 4).max(2048)))
+                }
+            } else if O == DECAY_LINEAR {
+                Some((128, (p.window * 4).max(2048)))
+            } else if (O == STD || O == VAR || O == ZSCORE)
+                && dense
+                && p.window >= p.min_periods
+                && p.window > p.ddof
+            {
+                Some((512, (p.window * 4).max(2048)))
+            } else if O == CORR
+                || O == COV
+                || O == SKEW
+                || O == KURT
+                || O == SLOPE
+                || O == RESIDUAL
+                || O == RSQUARE
+                || O == REGRESSION_SLOPE
+                || O == REGRESSION_RESIDUAL
+            {
+                Some((128, (p.window * 4).max(2048)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((align, min_chunk)) = time_split {
+            let chunk_rows = pan.t.div_ceil(total_workers).max(min_chunk).div_ceil(align) * align;
+            if chunk_rows < pan.t {
+                out.par_chunks_mut(chunk_rows * pan.n)
+                    .enumerate()
+                    .for_each(|(c, buf)| {
+                        let t_start = c * chunk_rows;
+                        let rows = RowSlice::Contiguous { buf, n: pan.n };
+                        if dense {
+                            block::<O, true>(pan, p, 0, t_start, rows);
+                        } else {
+                            block::<O, false>(pan, p, 0, t_start, rows);
+                        }
+                    });
+                return out;
+            }
+        }
+        let rows = RowSlice::Contiguous {
+            buf: &mut out,
+            n: pan.n,
+        };
+        if dense {
+            block::<O, true>(pan, p, 0, 0, rows);
+        } else {
+            block::<O, false>(pan, p, 0, 0, rows);
+        }
+        return out;
+    }
     // A block owns one slice per output row, never a second output panel.
     // Its width affects scheduling only; each column keeps the same arithmetic.
-    let workers = rayon::current_num_threads().min(pan.n);
-    let width = (pan.n.div_ceil(workers).div_ceil(64) * 64).min(1024);
     let mut blocks: Vec<Vec<&mut [f64]>> = (0..pan.n.div_ceil(width))
         .map(|_| Vec::with_capacity(pan.t))
         .collect();
@@ -223,10 +333,11 @@ fn dispatch<const O: usize>(pan: Panel<'_>, p: Options) -> Vec<f64> {
                             .iter()
                             .all(|v| v.is_finite()))
             });
+        let rows = RowSlice::Strided(rows);
         if dense {
-            block::<O, true>(pan, p, first, rows);
+            block::<O, true>(pan, p, first, 0, rows);
         } else {
-            block::<O, false>(pan, p, first, rows);
+            block::<O, false>(pan, p, first, 0, rows);
         }
     });
     out
@@ -256,26 +367,27 @@ fn block<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
     if O == SUM || O == MEAN || O == COUNT || O == SUMIF {
-        sum_rows::<O, D>(pan, p, first, rows);
+        sum_rows::<O, D>(pan, p, first, t_start, rows);
         return;
     }
     if O == STD || O == VAR || O == ZSCORE {
-        std_rows::<O, D>(pan, p, first, rows);
+        std_rows::<O, D>(pan, p, first, t_start, rows);
         return;
     }
     if O == DECAY_LINEAR {
-        sums::<O, D>(pan, p, first, rows);
+        sums::<O, D>(pan, p, first, t_start, rows);
         return;
     }
     if O == EMA || O == FFILL {
-        let n = rows[0].len();
+        let n = rows.width();
         let mut state = vec![f64::NAN; n];
         let mut counts = vec![0usize; n];
         let mut last = vec![0; n];
-        for (t, row) in rows.into_iter().enumerate() {
+        rows.for_each(t_start, |t, row| {
             for (k, dest) in row.iter_mut().enumerate() {
                 *dest = f64::NAN;
                 let (x, _, ok) = values::<O, D>(pan, t, first + k);
@@ -295,34 +407,35 @@ fn block<const O: usize, const D: bool>(
                         & (O != FFILL || p.periods == 0 || t - last[k] <= p.periods),
                 );
             }
-        }
+        });
         return;
     }
     if O == MIN || O == MAX || O == ARGMIN || O == ARGMAX || O == IDXMIN || O == IDXMAX {
-        extrema::<O, D>(pan, p, first, rows);
+        extrema::<O, D>(pan, p, first, t_start, rows);
         return;
     }
     if O == RANK || O == QUANTILE || O == MEDIAN || O == MAD || O == PRODUCT {
-        ordered::<O, D>(pan, p, first, rows);
+        ordered::<O, D>(pan, p, first, t_start, rows);
         return;
     }
-    moments::<O, D>(pan, p, first, rows);
+    moments::<O, D>(pan, p, first, t_start, rows);
 }
 
 fn sums<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let n = rows[0].len();
+    let n = rows.width();
     let mut total = vec![Sum::default(); n];
     let mut weighted = vec![Sum::default(); n];
     let mut count = vec![0usize; n];
     let mut denom = vec![0.; n];
     let mut peak = vec![0f64; n];
     let mut weighted_error = vec![0f64; n];
-    for (t, row) in rows.into_iter().enumerate() {
+    rows.for_each(t_start, |t, row| {
         let start = (t + 1).saturating_sub(p.window);
         for (k, dest) in row.iter_mut().enumerate() {
             *dest = f64::NAN;
@@ -434,7 +547,7 @@ fn sums<const O: usize, const D: bool>(
                 };
             }
         }
-    }
+    });
 }
 
 #[derive(Clone)]
@@ -525,24 +638,94 @@ fn moments<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
     if O == STD || O == VAR || O == ZSCORE {
-        moment_block::<O, D, 2>(pan, p, first, rows);
+        moment_block::<O, D, 2>(pan, p, first, t_start, rows);
     } else if O == SKEW || O == KURT {
-        moment_block::<O, D, 4>(pan, p, first, rows);
+        moment_block::<O, D, 4>(pan, p, first, t_start, rows);
     } else {
-        moment_block::<O, D, 5>(pan, p, first, rows);
+        moment_block::<O, D, 5>(pan, p, first, t_start, rows);
     }
 }
 fn moment_block<const O: usize, const D: bool, const M: usize>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let mut states = vec![Moments::<M>::default(); rows[0].len()];
-    for (t, row) in rows.into_iter().enumerate() {
+    let n = rows.width();
+    let mut states = vec![Moments::<M>::default(); n];
+    if t_start > 0 {
+        // Chunk boundaries align to 128 so non-constant windows rebuild from scratch at t_start.
+        // If a column's window at t_start is constant, find the most recent non-constant 128-row
+        // boundary (or 0) so the incremental state after leaving the constant run matches bit-for-bit.
+        for (k, s) in states.iter_mut().enumerate() {
+            let j = first + k;
+            let mut sync = t_start;
+            loop {
+                rebuild::<O, D, M>(s, pan, p, sync, j);
+                let constant = if M == 5 {
+                    s.constant_y() || s.constant_x()
+                } else {
+                    s.constant_x()
+                };
+                if !constant || s.count < p.min_periods || sync == 0 {
+                    break;
+                }
+                sync = sync.saturating_sub(128);
+            }
+            if sync == t_start {
+                // Non-constant at t_start: `t_start % 128 == 0` will rebuild `s` on the first
+                // iteration; only `count`/runs up to `t_start - 1` need not trigger a false constant.
+                *s = Moments::default();
+                let warm_start = (t_start + 1).saturating_sub(p.window);
+                for r in warm_start..t_start {
+                    let (x, y, ok) = values::<O, D>(pan, r, j);
+                    if ok {
+                        s.count += 1;
+                        (s.run_x, s.last_x) = advance_run(s.run_x, s.last_x, x, true);
+                        if M == 5 {
+                            (s.run_y, s.last_y) = advance_run(s.run_y, s.last_y, y, true);
+                        }
+                    }
+                }
+            } else {
+                // Reconstruct exact state from `sync` up to `t_start - 1`.
+                if sync == 0 {
+                    *s = Moments::default();
+                }
+                let start_r = if sync == 0 { 0 } else { sync + 1 };
+                for r in start_r..t_start {
+                    if r >= p.window {
+                        let (x, y, ok) = values::<O, D>(pan, r - p.window, j);
+                        if ok {
+                            s.update::<O>(x, y, false);
+                        }
+                    }
+                    let (x, y, ok) = values::<O, D>(pan, r, j);
+                    if ok {
+                        s.update::<O>(x, y, true);
+                    }
+                    let constant = if M == 5 {
+                        s.constant_y() || s.constant_x()
+                    } else {
+                        s.constant_x()
+                    };
+                    if constant && s.count >= p.min_periods {
+                        continue;
+                    }
+                    let (_, risk) = moment_result::<O, M>(s, p, x, y, ok);
+                    if r % 128 == 0 || risk {
+                        rebuild::<O, D, M>(s, pan, p, r, j);
+                    }
+                }
+            }
+        }
+    }
+    rows.for_each(t_start, |t, row| {
         for (k, dest) in row.iter_mut().enumerate() {
             *dest = f64::NAN;
             let j = first + k;
@@ -585,7 +768,7 @@ fn moment_block<const O: usize, const D: bool, const M: usize>(
                 *dest = z;
             }
         }
-    }
+    });
 }
 fn constant_result<const O: usize, const M: usize>(s: &Moments<M>, p: Options, today: bool) -> f64 {
     if s.count < p.min_periods {
@@ -810,9 +993,10 @@ fn extrema<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let n = rows[0].len();
+    let n = rows.width();
     let w = p.window.min(pan.t);
     // A suffix for the preceding block plus the current prefix is the window.
     // Only W rows of state are stored; there is no T-by-N intermediate.
@@ -826,7 +1010,7 @@ fn extrema<const O: usize, const D: bool>(
     // Tie rule for positions: by default the newest tied extremum wins; with
     // `earliest` the oldest wins. Values (min/max) are the same either way.
     let earliest = p.earliest;
-    for (t, row) in rows.into_iter().enumerate() {
+    rows.for_each(t_start, |t, row| {
         let offset = t % p.window;
         if offset == 0 {
             prefix_ids.fill(usize::MAX);
@@ -905,12 +1089,13 @@ fn extrema<const O: usize, const D: bool>(
                 found & (D || pan.valid(t * pan.n + first + k)),
             );
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy)]
 struct Node {
     value: f64,
+    key: i64,
     row: usize,
     priority: u64,
     left: usize,
@@ -929,6 +1114,7 @@ impl OrderTree {
             nodes: vec![
                 Node {
                     value: 0.,
+                    key: 0,
                     row: 0,
                     priority: 0,
                     left: NONE,
@@ -949,7 +1135,7 @@ impl OrderTree {
     fn less(&self, a: usize, b: usize) -> bool {
         let x = self.nodes[a];
         let y = self.nodes[b];
-        x.value < y.value || (x.value == y.value && x.row < y.row)
+        x.key < y.key || (x.key == y.key && x.row < y.row)
     }
     fn merge(&mut self, a: usize, b: usize) -> usize {
         if a == NONE {
@@ -1025,6 +1211,7 @@ impl OrderTree {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
             self.nodes[i] = Node {
                 value,
+                key: total_key(value),
                 row: t,
                 priority: z ^ (z >> 31),
                 left: NONE,
@@ -1049,6 +1236,34 @@ impl OrderTree {
             }
         }
     }
+    fn count_lt(&self, value: f64) -> usize {
+        let mut r = self.root;
+        let mut count = 0;
+        while r != NONE {
+            let node = &self.nodes[r];
+            if node.value < value {
+                count += self.size(node.left) + 1;
+                r = node.right;
+            } else {
+                r = node.left;
+            }
+        }
+        count
+    }
+    fn count_le(&self, value: f64) -> usize {
+        let mut r = self.root;
+        let mut count = 0;
+        while r != NONE {
+            let node = &self.nodes[r];
+            if node.value <= value {
+                count += self.size(node.left) + 1;
+                r = node.right;
+            } else {
+                r = node.left;
+            }
+        }
+        count
+    }
     fn quantile(&self, q: f64) -> f64 {
         let at = q * (self.size(self.root) - 1) as f64;
         let lo = at.floor() as usize;
@@ -1056,17 +1271,129 @@ impl OrderTree {
         let a = self.at(lo);
         a + (self.at(hi) - a) * (at - lo as f64)
     }
+    /// Exact MAD over the tree's sorted values in O(log^2 W) via binary search
+    /// on the two monotone deviation runs below and above the median.
+    fn mad(&self) -> f64 {
+        let m = self.size(self.root);
+        let pos = 0.5 * (m - 1) as f64;
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        let a_med = self.at(lo);
+        let median = if lo == hi {
+            a_med
+        } else {
+            a_med + (self.at(hi) - a_med) * (pos - lo as f64)
+        };
+        let split = self.count_le(median);
+        let na = split;
+        let nb = m - split;
+        let k = lo + 1;
+        let mut lo_i = k.saturating_sub(nb);
+        let mut hi_i = k.min(na);
+        while lo_i < hi_i {
+            let i = lo_i + (hi_i - lo_i) / 2;
+            let j = k - i;
+            let da = (self.at(split - 1 - i) - median).abs();
+            let db = (self.at(split + j - 1) - median).abs();
+            if da < db {
+                lo_i = i + 1;
+            } else {
+                hi_i = i;
+            }
+        }
+        let i = lo_i;
+        let j = k - i;
+        let a = match (i > 0, j > 0) {
+            (true, true) => (self.at(split - i) - median)
+                .abs()
+                .max((self.at(split + j - 1) - median).abs()),
+            (true, false) => (self.at(split - i) - median).abs(),
+            (false, true) => (self.at(split + j - 1) - median).abs(),
+            (false, false) => unreachable!(),
+        };
+        if lo == hi {
+            a
+        } else {
+            let b = match (i < na, j < nb) {
+                (true, true) => (self.at(split - 1 - i) - median)
+                    .abs()
+                    .min((self.at(split + j) - median).abs()),
+                (true, false) => (self.at(split - 1 - i) - median).abs(),
+                (false, true) => (self.at(split + j) - median).abs(),
+                (false, false) => unreachable!(),
+            };
+            a + (b - a) * (pos - lo as f64)
+        }
+    }
+}
+
+#[inline]
+fn find_sorted_pos(slice: &[f64], key: i64) -> usize {
+    if slice.len() <= 64 {
+        slice
+            .iter()
+            .map(|&v| usize::from(total_key(v) < key))
+            .sum::<usize>()
+    } else {
+        slice.partition_point(|&v| total_key(v) < key)
+    }
+}
+
+/// Update a contiguous `total_key`-sorted window in place with a single minimal shift.
+#[inline]
+fn update_sorted(window: &mut [f64], mut len: usize, old: f64, value: f64, ok: bool) {
+    match (old.is_finite(), ok) {
+        (true, true) => {
+            let old_key = total_key(old);
+            let new_key = total_key(value);
+            if old_key == new_key {
+                return;
+            }
+            let at = find_sorted_pos(&window[..len], old_key);
+            debug_assert_eq!(window[at].to_bits(), old.to_bits());
+            if new_key > old_key {
+                let to = at + 1 + find_sorted_pos(&window[at + 1..len], new_key);
+                window.copy_within(at + 1..to, at);
+                window[to - 1] = value;
+            } else {
+                let to = find_sorted_pos(&window[..at], new_key);
+                window.copy_within(to..at, to + 1);
+                window[to] = value;
+            }
+        }
+        (true, false) => {
+            let at = find_sorted_pos(&window[..len], total_key(old));
+            debug_assert_eq!(window[at].to_bits(), old.to_bits());
+            window.copy_within(at + 1..len, at);
+        }
+        (false, true) => {
+            let to = find_sorted_pos(&window[..len], total_key(value));
+            window.copy_within(to..len, to + 1);
+            window[to] = value;
+            len += 1;
+            let _ = len;
+        }
+        (false, false) => {}
+    }
 }
 
 fn ordered<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let n = rows[0].len();
+    let n = rows.width();
     let capacity = p.window.min(pan.t);
-    let tree = (O == QUANTILE || O == MEDIAN) && p.window > 64;
+    // Keep cache-friendly contiguous ring/sorted buffers until O(W) shift/scan exceeds Treap cost.
+    // On wide panels (many columns), Treap nodes (56 B/node) blow L2 cache at W=252, while
+    // SIMD linear scan (RANK) and single-shift sorted array (MAD/MEDIAN/QUANTILE) fit in L1/L2.
+    let tree = match O {
+        QUANTILE | MEDIAN | MAD => p.window > 1024,
+        RANK => p.window > 4096,
+        _ => false,
+    };
     let mut trees = if tree {
         vec![OrderTree::new(capacity); n]
     } else {
@@ -1078,19 +1405,39 @@ fn ordered<const O: usize, const D: bool>(
         vec![f64::NAN; capacity * n]
     };
     let mut counts = vec![0usize; n];
-    let mut sorted = if O == QUANTILE || O == MEDIAN {
-        vec![vec![f64::INFINITY; capacity]; n]
-    } else {
-        Vec::new()
-    };
-    // MAD keeps each column's finite window sorted by total order. Both medians are
-    // read from it, so the result equals selecting on an unordered copy bit for bit.
-    let mut mad = if O == MAD {
+    // Contiguous `total_key`-sorted window per column for MAD, MEDIAN, and QUANTILE.
+    let use_sorted = !tree && (O == MAD || O == QUANTILE || O == MEDIAN);
+    let mut sorted_buf = if use_sorted {
         vec![0f64; capacity * n]
     } else {
         Vec::new()
     };
-    for (t, row) in rows.into_iter().enumerate() {
+    if t_start > 0 {
+        let warm_start = t_start.saturating_sub(capacity.saturating_sub(1));
+        for t in warm_start..t_start {
+            for k in 0..n {
+                let j = first + k;
+                let (x, _, ok) = values::<O, D>(pan, t, j);
+                let value = if ok { x } else { f64::NAN };
+                if tree {
+                    trees[k].advance(t, value);
+                    continue;
+                }
+                let values = &mut ring[k * capacity..(k + 1) * capacity];
+                let slot = t % capacity;
+                let old = values[slot];
+                values[slot] = value;
+                let prev_len = counts[k];
+                counts[k] += usize::from(ok);
+                counts[k] -= usize::from(old.is_finite());
+                if use_sorted {
+                    let window = &mut sorted_buf[k * capacity..(k + 1) * capacity];
+                    update_sorted(window, prev_len, old, value, ok);
+                }
+            }
+        }
+    }
+    rows.for_each(t_start, |t, row| {
         for (k, dest) in row.iter_mut().enumerate() {
             *dest = f64::NAN;
             let j = first + k;
@@ -1099,8 +1446,29 @@ fn ordered<const O: usize, const D: bool>(
             if tree {
                 let tr = &mut trees[k];
                 tr.advance(t, value);
-                if tr.size(tr.root) >= p.min_periods && (D || pan.valid(t * pan.n + j)) {
-                    *dest = tr.quantile(if O == MEDIAN { 0.5 } else { p.q });
+                let cnt = tr.size(tr.root);
+                if cnt >= p.min_periods && (D || pan.valid(t * pan.n + j)) {
+                    *dest = if O == RANK {
+                        if !ok {
+                            continue;
+                        }
+                        let less = tr.count_lt(x);
+                        let equal = tr.count_le(x) - less;
+                        let rank = less as f64 + (equal + 1) as f64 / 2.;
+                        if p.normalize {
+                            if cnt == 1 {
+                                0.5
+                            } else {
+                                (rank - 1.) / (cnt - 1) as f64
+                            }
+                        } else {
+                            rank
+                        }
+                    } else if O == MAD {
+                        tr.mad()
+                    } else {
+                        tr.quantile(if O == MEDIAN { 0.5 } else { p.q })
+                    };
                 }
                 continue;
             }
@@ -1108,49 +1476,12 @@ fn ordered<const O: usize, const D: bool>(
             let slot = t % capacity;
             let old = values[slot];
             values[slot] = value;
+            let prev_len = counts[k];
             counts[k] += usize::from(ok);
             counts[k] -= usize::from(old.is_finite());
-            if O == MAD {
-                let window = &mut mad[k * capacity..(k + 1) * capacity];
-                let mut len = counts[k] + usize::from(old.is_finite()) - usize::from(ok);
-                // Short windows: a branch-free count of smaller keys beats a binary search.
-                if old.is_finite() {
-                    let key = total_key(old);
-                    let at = window[..len]
-                        .iter()
-                        .map(|&v| usize::from(total_key(v) < key))
-                        .sum::<usize>();
-                    debug_assert_eq!(window[at].to_bits(), old.to_bits());
-                    window.copy_within(at + 1..len, at);
-                    len -= 1;
-                }
-                if ok {
-                    let key = total_key(value);
-                    let to = window[..len]
-                        .iter()
-                        .map(|&v| usize::from(total_key(v) < key))
-                        .sum::<usize>();
-                    window.copy_within(to..len, to + 1);
-                    window[to] = value;
-                }
-            }
-            if O == QUANTILE || O == MEDIAN {
-                let order = &mut sorted[k];
-                let old = if old.is_finite() { old } else { f64::INFINITY };
-                let value = if ok { value } else { f64::INFINITY };
-                let at = order.iter().filter(|&&v| v < old).count();
-                let to = order.iter().filter(|&&v| v < value).count();
-                if old < value {
-                    for i in at..to - 1 {
-                        order[i] = order[i + 1];
-                    }
-                    order[to - 1] = value;
-                } else if old > value {
-                    for i in (to..at).rev() {
-                        order[i + 1] = order[i];
-                    }
-                    order[to] = value;
-                }
+            if use_sorted {
+                let window = &mut sorted_buf[k * capacity..(k + 1) * capacity];
+                update_sorted(window, prev_len, old, value, ok);
             }
             if counts[k] < p.min_periods || (!D && !pan.valid(t * pan.n + j)) {
                 continue;
@@ -1159,8 +1490,12 @@ fn ordered<const O: usize, const D: bool>(
                 if !ok {
                     continue;
                 }
-                let less = values.iter().filter(|&&v| v < x).count();
-                let equal = values.iter().filter(|&&v| v == x).count();
+                let mut less = 0usize;
+                let mut equal = 0usize;
+                for &v in values.iter() {
+                    less += usize::from(v < x);
+                    equal += usize::from(v == x);
+                }
                 let rank = less as f64 + (equal + 1) as f64 / 2.;
                 if p.normalize {
                     if counts[k] == 1 {
@@ -1182,12 +1517,15 @@ fn ordered<const O: usize, const D: bool>(
                         .product()
                 }
             } else if O == QUANTILE || O == MEDIAN {
-                super::quantile(&sorted[k][..counts[k]], if O == MEDIAN { 0.5 } else { p.q })
+                super::quantile(
+                    &sorted_buf[k * capacity..k * capacity + counts[k]],
+                    if O == MEDIAN { 0.5 } else { p.q },
+                )
             } else {
-                sorted_mad(&mad[k * capacity..k * capacity + counts[k]])
+                sorted_mad(&sorted_buf[k * capacity..k * capacity + counts[k]])
             };
         }
-    }
+    });
 }
 /// The integer key whose order is `f64::total_cmp`.
 #[inline(always)]
@@ -1213,37 +1551,53 @@ fn sorted_median(s: &[f64], q: f64) -> f64 {
 /// Median absolute deviation of a nonempty window sorted by `total_cmp`, equal bit for
 /// bit to two `select` calls on unordered copies. Deviations below and above the median
 /// form two monotone runs (rounded subtraction is monotone), so the order statistics
-/// come from merging them. Inputs are finite, so the median is finite or +/-inf (an
-/// overflowing interpolation) and never NaN; both runs stay monotone either way.
+/// come from binary-searching their union in O(log W). Inputs are finite, so the median
+/// is finite or +/-inf (an overflowing interpolation) and never NaN; both runs stay
+/// monotone either way.
 fn sorted_mad(s: &[f64]) -> f64 {
+    let m = s.len();
     let median = sorted_median(s, 0.5);
     let split = s.partition_point(|&v| v <= median);
-    // Below: indices split-1 down to 0 give nondecreasing |v - median|; above: split up.
-    // Deviations are >= +0 (abs clears the sign), so `<=` agrees with `total_cmp`.
-    let (mut below, mut above) = (split, split);
-    let pos = 0.5 * (s.len() - 1) as f64;
+    let na = split;
+    let nb = m - split;
+    let pos = 0.5 * (m - 1) as f64;
     let lo = pos.floor() as usize;
-    let take = lo + 1 + usize::from(pos != lo as f64);
-    let (mut a, mut b) = (0., 0.);
-    for step in 0..take {
-        let from_below = above == s.len()
-            || (below > 0 && (s[below - 1] - median).abs() <= (s[above] - median).abs());
-        let d = if from_below {
-            below -= 1;
-            (s[below] - median).abs()
+    let hi = pos.ceil() as usize;
+    let k = lo + 1;
+    let mut lo_i = k.saturating_sub(nb);
+    let mut hi_i = k.min(na);
+    while lo_i < hi_i {
+        let i = lo_i + (hi_i - lo_i) / 2;
+        let j = k - i;
+        let da = (s[split - 1 - i] - median).abs();
+        let db = (s[split + j - 1] - median).abs();
+        if da < db {
+            lo_i = i + 1;
         } else {
-            above += 1;
-            (s[above - 1] - median).abs()
-        };
-        if step == lo {
-            a = d;
-        } else if step > lo {
-            b = d;
+            hi_i = i;
         }
     }
-    if take == lo + 1 {
+    let i = lo_i;
+    let j = k - i;
+    let a = match (i > 0, j > 0) {
+        (true, true) => (s[split - i] - median)
+            .abs()
+            .max((s[split + j - 1] - median).abs()),
+        (true, false) => (s[split - i] - median).abs(),
+        (false, true) => (s[split + j - 1] - median).abs(),
+        (false, false) => unreachable!(),
+    };
+    if lo == hi {
         a
     } else {
+        let b = match (i < na, j < nb) {
+            (true, true) => (s[split - 1 - i] - median)
+                .abs()
+                .min((s[split + j] - median).abs()),
+            (true, false) => (s[split - 1 - i] - median).abs(),
+            (false, true) => (s[split + j] - median).abs(),
+            (false, false) => unreachable!(),
+        };
         a + (b - a) * (pos - lo as f64)
     }
 }
@@ -1382,23 +1736,36 @@ fn sum_rows<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
     if p.exact {
-        exact_sum_rows::<O, D>(pan, p, first, rows);
+        exact_sum_rows::<O, D>(pan, p, first, t_start, rows);
         return;
     }
     if p.window <= SHORT_SUM_WINDOW {
-        short_sum_rows::<O, D>(pan, p, first, rows);
+        short_sum_rows::<O, D>(pan, p, first, t_start, rows);
         return;
     }
-    let n = rows[0].len();
+    let n = rows.width();
     let (mut main, mut correction, mut peak) = (vec![0.; n], vec![0.; n], vec![0f64; n]);
     let mut counts = vec![0usize; n];
     let (mut run, mut last) = (vec![0usize; n], vec![f64::NAN; n]);
     let mut redo = vec![false; n];
     let all = vec![true; n];
-    for (t, row) in rows.into_iter().enumerate() {
+    if t_start > 0 && O != COUNT {
+        // Chunk boundaries align to 512 so `t % 512 == 0` rebuilds main/correction/counts/peak
+        // from scratch at t_start; warm up only the trailing equal-run detector.
+        let warm_start = (t_start + 1).saturating_sub(p.window);
+        for r in warm_start..t_start {
+            let lanes = Lanes::new::<O>(pan, r, first, n, &all);
+            for k in 0..n {
+                let (a, ok) = lanes.get::<O, D>(k);
+                (run[k], last[k]) = advance_run(run[k], last[k], a, ok);
+            }
+        }
+    }
+    rows.for_each(t_start, |t, row| {
         let (main, correction, peak) = (&mut main[..n], &mut correction[..n], &mut peak[..n]);
         let (counts, run, last) = (&mut counts[..n], &mut run[..n], &mut last[..n]);
         if t % 512 == 0 {
@@ -1489,7 +1856,7 @@ fn sum_rows<const O: usize, const D: bool>(
                 );
             }
         }
-    }
+    });
 }
 
 /// Windows up to this length are summed directly instead of incrementally: at this
@@ -1518,9 +1885,10 @@ fn short_sum_rows<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let n = rows[0].len();
+    let n = rows.width();
     let (mut total, mut lost) = (vec![0f64; n], vec![0f64; n]);
     let mut counts = vec![0usize; n];
     let (mut run, mut last) = (vec![0usize; n], vec![f64::NAN; n]);
@@ -1528,7 +1896,20 @@ fn short_sum_rows<const O: usize, const D: bool>(
     let mut partials = Vec::with_capacity(8);
     let all = vec![true; n];
     let mut ring = vec![0f64; p.window * n];
-    for (t, row) in rows.into_iter().enumerate() {
+    let warm_start = t_start.saturating_sub(p.window.saturating_sub(1));
+    if t_start > 0 {
+        for r in warm_start..t_start {
+            let lanes = Lanes::new::<O>(pan, r, first, n, &all);
+            let slot = &mut ring[(r % p.window) * n..(r % p.window + 1) * n];
+            for k in 0..n {
+                let (a, ok) = lanes.get::<O, D>(k);
+                slot[k] = a;
+                counts[k] += usize::from(ok);
+                (run[k], last[k]) = advance_run(run[k], last[k], a, ok);
+            }
+        }
+    }
+    rows.for_each(t_start, |t, row| {
         let (total, lost) = (&mut total[..n], &mut lost[..n]);
         let (counts, run, last, row) = (
             &mut counts[..n],
@@ -1538,7 +1919,7 @@ fn short_sum_rows<const O: usize, const D: bool>(
         );
         let start = (t + 1).saturating_sub(p.window);
         // Counts are integers, so updating them incrementally is exact.
-        if t >= p.window {
+        if t >= warm_start + p.window {
             let leaving = Lanes::new::<O>(pan, t - p.window, first, n, &all);
             for (k, c) in counts.iter_mut().enumerate() {
                 *c -= usize::from(leaving.get::<O, D>(k).1);
@@ -1602,7 +1983,7 @@ fn short_sum_rows<const O: usize, const D: bool>(
                 );
             }
         }
-    }
+    });
 }
 
 /// `a + b` and its exact rounding error (Knuth's two-sum; exact for finite operands).
@@ -1620,19 +2001,35 @@ fn exact_sum_rows<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let n = rows[0].len();
+    let n = rows.width();
     let mut exact: Vec<Vec<f64>> = vec![Vec::with_capacity(4); n];
     let mut counts = vec![0usize; n];
     let (mut run, mut last) = (vec![0usize; n], vec![f64::NAN; n]);
     let mut partials = Vec::with_capacity(8);
-    for (t, row) in rows.into_iter().enumerate() {
+    let warm_start = t_start.saturating_sub(p.window.saturating_sub(1));
+    if t_start > 0 {
+        for r in warm_start..t_start {
+            for k in 0..n {
+                let j = first + k;
+                let (a, ok) = summand::<O, D>(pan, r * pan.n + j);
+                counts[k] += usize::from(ok);
+                (run[k], last[k]) = advance_run(run[k], last[k], a, ok);
+                if !grow(&mut exact[k], a) {
+                    exact[k].clear();
+                    exact[k].push(f64::NAN);
+                }
+            }
+        }
+    }
+    rows.for_each(t_start, |t, row| {
         let start = (t + 1).saturating_sub(p.window);
         for (k, dest) in row.iter_mut().enumerate() {
             let j = first + k;
             let mut intact = true;
-            if t >= p.window {
+            if t >= warm_start + p.window {
                 let (a, ok) = summand::<O, D>(pan, (t - p.window) * pan.n + j);
                 counts[k] -= usize::from(ok);
                 intact &= grow(&mut exact[k], -a);
@@ -1668,7 +2065,7 @@ fn exact_sum_rows<const O: usize, const D: bool>(
                 (counts[k] >= p.min_periods) & (D || pan.valid(t * pan.n + j)),
             );
         }
-    }
+    });
 }
 
 /// The correctly rounded sum of one window's contributions (all finite). When a partial
@@ -1855,14 +2252,28 @@ fn std_rows<const O: usize, const D: bool>(
     pan: Panel<'_>,
     p: Options,
     first: usize,
-    rows: Vec<&mut [f64]>,
+    t_start: usize,
+    rows: RowSlice<'_>,
 ) {
-    let n = rows[0].len();
+    let n = rows.width();
     let (mut s1, mut s2, mut peak, mut origin) =
         (vec![0.; n], vec![0.; n], vec![0f64; n], vec![0.; n]);
     let (mut count, mut run, mut last) = (vec![0usize; n], vec![0usize; n], vec![f64::NAN; n]);
     let mut last_reset = vec![0usize; n];
-    for (t, row) in rows.into_iter().enumerate() {
+    if t_start > 0 {
+        // Time-split std_rows only runs when D == true, t_start >= p.window, t_start % 512 == 0,
+        // and p.window >= p.min_periods && p.window > p.ddof, so both branches overwrite all
+        // accumulators at t_start; warm up only count and the equal-run detector.
+        count.fill(p.window);
+        let warm_start = (t_start + 1).saturating_sub(p.window);
+        for r in warm_start..t_start {
+            let input = &pan.x[r * pan.n + first..r * pan.n + first + n];
+            for ((&x, run_k), last_k) in input.iter().zip(&mut run).zip(&mut last) {
+                (*run_k, *last_k) = advance_run(*run_k, *last_k, x, true);
+            }
+        }
+    }
+    rows.for_each(t_start, |t, row| {
         if t >= p.window {
             let input = &pan.x[(t - p.window) * pan.n + first..(t - p.window) * pan.n + first + n];
             if pan.mask.is_empty() {
@@ -1997,7 +2408,7 @@ fn std_rows<const O: usize, const D: bool>(
                 };
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]

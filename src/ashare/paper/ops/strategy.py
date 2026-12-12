@@ -15,25 +15,45 @@
 
 选股与回测页逐位同一套函数：信号用 ``ashare.factor.Evaluator`` 在整张面板上求值（与回测页
 ``evaluate_signal`` 相同的因果算子，只是不在验证期末截断——模拟盘本来就是向前跑的），股票池
-用回测页的 ``universe_mask``，``ashare.portfolio.top_equal`` 取前 N 只等权，再经
-``ashare.portfolio.to_targets`` 规整（回测页 ``build_targets`` 的同一条路径）。
+用回测页的 ``universe_mask``，``ashare.portfolio.top_equal_targets`` 按单行生成等权稀疏目标（回测页 ``build_targets`` 的同一条路径）。
 
-模拟盘实际用到的设置是 ``universe``、``rebalance``、``top_n``、``trade_at``、``capital``；费用、整手、
-红利税、受限顺延由模拟盘内核自己的规则决定（DESIGN 8.3/8.4），这里只原样记录，便于日后对账。信号日收盘后得到的目标在下一个开市日成交（回测的
+自定义策略经 module:func 调用，参数为面板、信号日和参数字典。
+信号日收盘后得到的目标在下一个开市日成交（回测的
 ``execution_targets(lag=1)``；最后一个信号日在面板里没有下一行，用交易日历的下一开市日）。
 """
 
 from __future__ import annotations
 
+import importlib
+import inspect
 import json
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
 
 from ashare.platform.backtest import settings as contract
+
+PLUGIN_FIELDS = ("broker", "broker_options", "feed", "feed_options", "hooks", "risk")
+
+
+def _options(options):
+    if isinstance(options, list):
+        for value in options:
+            _options(value)
+    elif isinstance(options, dict):
+        for key, value in options.items():
+            if not isinstance(key, str) or re.search(
+                r"token|password|passwd|secret|api[_-]?key|private[_-]?key|authorization",
+                key,
+                re.I,
+            ):
+                raise ValueError("插件选项须用字符串键，凭据只能从环境变量读取")
+            _options(value)
+
 
 NAME = re.compile(r"\w[\w.-]{0,63}")
 VERSION = 1
@@ -54,6 +74,61 @@ class Strategy:
     created_at: str
     origin: dict
 
+    callable: str | None = None
+    params: dict = field(default_factory=dict)
+    fields: list[str] = field(default_factory=list)
+    allow_empty: bool = False
+
+    broker: str | None = None
+    broker_options: dict = field(default_factory=dict)
+    feed: str | None = None
+    feed_options: dict = field(default_factory=dict)
+    hooks: list[str] = field(default_factory=list)
+    risk: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        from ashare.broker.plugins import valid_name
+        from ashare.broker.risk import RiskConfig
+
+        if any(v is not None and not valid_name(v) for v in (self.broker, self.feed)):
+            raise ValueError("券商和行情插件名须为标识符")
+        if (
+            not isinstance(self.hooks, list)
+            or not all(map(valid_name, self.hooks))
+            or len(set(self.hooks)) != len(self.hooks)
+        ):
+            raise ValueError("hooks 须为无重复的插件名列表")
+        for options in (self.broker_options, self.feed_options, self.risk):
+            if not isinstance(options, dict):
+                raise ValueError("插件选项与风控配置须为对象")
+            _options(options)
+            try:
+                json.dumps(options, allow_nan=False)
+            except (ValueError, TypeError):
+                raise ValueError("插件配置须可序列化为 JSON") from None
+        try:
+            RiskConfig(**self.risk)
+        except TypeError:
+            raise ValueError("风控配置项无效") from None
+        if self.callable is None:
+            if (
+                self.origin.get("kind") == "callable"
+                or self.params
+                or self.fields
+                or self.allow_empty
+            ):
+                raise ValueError("自定义策略缺少 callable")
+            return
+        if self.origin.get("kind") != "callable":
+            raise ValueError("自定义策略来源须为 callable")
+        if (
+            not isinstance(self.params, dict)
+            or not isinstance(self.fields, list)
+            or not all(isinstance(f, str) and f.isidentifier() for f in self.fields)
+            or type(self.allow_empty) is not bool
+        ):
+            raise ValueError("自定义策略参数、字段或空仓设置格式错误")
+
     def to_dict(self) -> dict:
         return dict(
             version=VERSION,
@@ -64,6 +139,17 @@ class Strategy:
             enabled=self.enabled,
             created_at=self.created_at,
             origin=self.origin,
+            **{key: getattr(self, key) for key in PLUGIN_FIELDS if getattr(self, key)},
+            **(
+                dict(
+                    callable=self.callable,
+                    params=self.params,
+                    fields=self.fields,
+                    allow_empty=self.allow_empty,
+                )
+                if self.callable is not None
+                else {}
+            ),
         )
 
     @classmethod
@@ -71,6 +157,7 @@ class Strategy:
         if not isinstance(raw, dict) or raw.get("version") != VERSION:
             raise ValueError("策略定义版本不受支持")
         known = {
+            *PLUGIN_FIELDS,
             "version",
             "name",
             "source",
@@ -79,6 +166,10 @@ class Strategy:
             "enabled",
             "created_at",
             "origin",
+            "callable",
+            "params",
+            "fields",
+            "allow_empty",
         }
         if set(raw) - known:
             raise ValueError("策略定义含不认识的项目")
@@ -89,12 +180,17 @@ class Strategy:
             raise ValueError("启用标记须为布尔值")
         return cls(
             name=str(raw["name"]),
-            source=str(raw["source"]),
+            source=str(raw.get("source", "") if "callable" in raw else raw["source"]),
+            callable=raw.get("callable"),
+            params=raw.get("params", {}),
+            fields=raw.get("fields", []),
+            allow_empty=raw.get("allow_empty", False),
             settings=contract.normalize(raw["settings"]),
             initial_cash=float(cash),
             enabled=raw["enabled"],
             created_at=str(raw["created_at"]),
             origin=dict(raw["origin"]),
+            **{key: raw[key] for key in PLUGIN_FIELDS if key in raw},
         )
 
     def expression(self):
@@ -109,6 +205,52 @@ class Strategy:
             rebalance_seconds=30,
             protection_ticks=2,
         )
+
+
+def resolve_callable(spec):
+    """只解析已安装模块的顶层函数，不求值表达式或文件路径。"""
+    if not isinstance(spec, str) or not re.fullmatch(
+        r"(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*:[A-Za-z_]\w*", spec
+    ):
+        raise ValueError("callable 须为 module.path:func_name")
+    module, name = spec.split(":")
+    try:
+        fn = getattr(importlib.import_module(module), name)
+        if not callable(fn):
+            raise TypeError
+        inspect.signature(fn).bind(None, None, {})
+    except (ImportError, AttributeError, TypeError, ValueError) as error:
+        raise ValueError(f"策略函数无法导入或不接受三个参数：{spec}") from error
+    return fn
+
+
+def callable_weights(strategy, panel, day, fn):
+    panel.ensure(strategy.fields)
+    weights = fn(panel, day, strategy.params)
+    if not isinstance(weights, dict) or (
+        not strategy.allow_empty and not any(weights.values())
+    ):
+        raise ValueError("自定义策略须返回非空目标权重")
+    if weights.keys() - set(panel.symbols):
+        raise ValueError("目标含面板外证券")
+    if any(
+        isinstance(w, bool)
+        or not isinstance(w, (float, int, np.integer, np.floating))
+        or not math.isfinite(w)
+        or w < 0
+        for w in weights.values()
+    ):
+        raise ValueError("目标权重须为非负有限数")
+    total = math.fsum(weights.values())
+    if total > 1 + 1e-9:
+        raise ValueError("目标权重合计超过 1")
+    out = {s: float(w) for s, w in weights.items()}
+    decimal_total = sum((Decimal(str(v)) for v in out.values()), Decimal(0))
+    if decimal_total > 1:
+        # 合约允许 1e-9 的误差。一次扣除超额，runner_safe 仅需处理末位舍入。
+        largest = max(out, key=out.__getitem__)
+        out[largest] = float(Decimal(str(out[largest])) - (decimal_total - 1))
+    return out
 
 
 def parse_source(source: str):
@@ -210,12 +352,12 @@ def signal_alpha(panel, expression) -> np.ndarray:
 
 
 def target_weights(alpha_row, pool, top_n: int, symbols) -> dict[str, float]:
-    """前 N 只等权 → ``to_targets`` 规整后的权重（证券 → 权重，按面板列序）。"""
-    from ashare.portfolio import to_targets, top_equal
+    """按单个信号日取等权目标，按面板列序返回证券到权重的映射。"""
+    from ashare.portfolio import top_equal_targets
 
-    w = top_equal(np.asarray(alpha_row), top_n, eligible=pool)
-    columns = np.flatnonzero(w).astype(np.int64)
-    sparse = to_targets(np.array([0], dtype=np.int64), w[columns][None, :], columns)
+    sparse = top_equal_targets(
+        np.asarray(alpha_row)[None, :], np.asarray(pool)[None, :], [0], top_n
+    )
     cols = np.asarray(sparse.cols)
     weights = np.asarray(sparse.weights, dtype=np.float64)
     return {str(symbols[int(c)]): float(x) for c, x in zip(cols, weights, strict=True)}

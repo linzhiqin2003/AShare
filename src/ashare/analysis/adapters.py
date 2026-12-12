@@ -55,7 +55,9 @@ def market_from_panel(panel, exec_price="open", validate=True):
 
     from ashare.backtest import market_inputs
 
-    return panelbt.Market(**market_inputs(panel, exec_price), validate=validate)
+    return panelbt.Market(
+        **market_inputs(panel, exec_price, sparse_actions=True), validate=validate
+    )
 
 
 def ashare_config(symbols, securities=None, **overrides):

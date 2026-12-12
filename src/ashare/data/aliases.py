@@ -12,7 +12,7 @@ def alias_context(store):
             alias[k] for k in ("old", "new", "old_last", "switch")
         )
         covered = [
-            store.manifest().get(f"daily/{day}", {}).get("status") == "complete"
+            (store.get(f"daily/{day}") or {}).get("status") == "complete"
             for day in (before, after)
         ]
         if not all(covered):

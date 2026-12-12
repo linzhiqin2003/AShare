@@ -1,17 +1,20 @@
 #![forbid(unsafe_code)]
 //! Independent numerical kernels. All array inputs use row-major layout.
 
+pub mod exposures;
+pub mod moments;
+pub mod risk;
+pub mod rolling;
+
 use clarabel::algebra::CscMatrix;
 pub type SparseMatrix = CscMatrix<f64>;
 use clarabel::solver::*;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 static NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
-static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
 
 pub fn set_num_threads(threads: usize) {
     NUM_THREADS.store(threads, Ordering::Relaxed);
@@ -33,20 +36,42 @@ pub fn pool(threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     } else {
         threads
     };
-    let mut pools = POOLS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|e| e.to_string())?;
-    if let Some(pool) = pools.get(&count) {
-        return Ok(Arc::clone(pool));
+    // Keep frequently interleaved widths hot. After 16 calls without reuse,
+    // retire a width even when the caller has settled on a single pool.
+    // Eviction drops only the cache's Arc, never an in-flight installation.
+    type Entry = (u8, Arc<rayon::ThreadPool>);
+    static POOLS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = if let Some(i) = pools
+        .iter()
+        .position(|(_, p)| p.current_num_threads() == count)
+    {
+        if pools.len() == 1 {
+            return Ok(Arc::clone(&pools[i].1));
+        }
+        pools.remove(i).1
+    } else {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(count)
+                .build()
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let mut workers = pool.current_num_threads();
+    pools.retain_mut(|(age, p)| {
+        *age += 1;
+        if *age >= 16 {
+            return false;
+        }
+        workers += p.current_num_threads();
+        true
+    });
+    // Hard bound during a burst. A wider pool may occupy the cache alone.
+    while workers > 64 && !pools.is_empty() {
+        workers -= pools.remove(0).1.current_num_threads();
     }
-    let pool = Arc::new(
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(count)
-            .build()
-            .map_err(|e| e.to_string())?,
-    );
-    pools.insert(count, Arc::clone(&pool));
+    pools.push((0, Arc::clone(&pool)));
     Ok(pool)
 }
 
@@ -64,39 +89,42 @@ pub fn ew_variance(
     Ok(pool(threads)?.install(|| {
         (0..n)
             .into_par_iter()
-            .map(|j| {
-                let mut sum = 0.;
-                let mut mean = 0.;
-                for i in 0..t {
-                    let v = x[i * n + j];
-                    if v.is_finite() {
-                        sum += weights[i];
-                        mean += weights[i] * v;
-                    }
-                }
-                if sum == 0. {
-                    return 0.;
-                }
-                mean /= sum;
-                let z: Vec<f64> = (0..t)
-                    .map(|i| {
-                        let v = x[i * n + j];
-                        if v.is_finite() {
-                            (v - mean) * (weights[i] / sum).sqrt()
-                        } else {
-                            0.
-                        }
-                    })
-                    .collect();
-                let mut variance = z.iter().map(|v| v * v).sum::<f64>();
-                for lag in 1..=lags {
-                    let cross = (lag..t).map(|i| z[i] * z[i - lag]).sum::<f64>();
-                    variance += 2. * (1. - lag as f64 / (lags + 1) as f64) * cross;
-                }
-                variance.max(0.)
-            })
+            .map(|j| column_variance(x, n, j, &weights, lags))
             .collect()
     }))
+}
+
+fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) -> f64 {
+    let t = weights.len();
+    let mut sum = 0.;
+    let mut mean = 0.;
+    for i in 0..t {
+        let v = x[i * n + j];
+        if v.is_finite() {
+            sum += weights[i];
+            mean += weights[i] * v;
+        }
+    }
+    if sum == 0. {
+        return 0.;
+    }
+    mean /= sum;
+    let z: Vec<f64> = (0..t)
+        .map(|i| {
+            let v = x[i * n + j];
+            if v.is_finite() {
+                (v - mean) * (weights[i] / sum).sqrt()
+            } else {
+                0.
+            }
+        })
+        .collect();
+    let mut variance = z.iter().map(|v| v * v).sum::<f64>();
+    for lag in 1..=lags {
+        let cross = (lag..t).map(|i| z[i] * z[i - lag]).sum::<f64>();
+        variance += 2. * (1. - lag as f64 / (lags + 1) as f64) * cross;
+    }
+    variance.max(0.)
 }
 
 pub fn rolling_bias(
@@ -184,11 +212,12 @@ pub fn regress(
                 let est = &input.estimation[day * n..(day + 1) * n];
                 let offset = if input.varying { day * n * k } else { 0 };
                 let b = &input.exposures[offset..offset + n * k];
-                let mut design = DMatrix::zeros(n, k);
-                let mut response = DVector::zeros(n);
-                let mut constraint = DVector::<f64>::zeros(k);
+                let mut gram_full = vec![0.0f64; k * k];
+                let mut rhs_full = vec![0.0f64; k];
+                let mut has_col = vec![false; k];
+                let mut constraint = vec![0.0f64; k];
+                let mut valid_rows: Vec<(usize, f64)> = Vec::with_capacity(n);
                 let mut weight_sum = 0.;
-                let mut valid_count = 0;
                 for i in 0..n {
                     if est[i]
                         && r[i].is_finite()
@@ -196,54 +225,78 @@ pub fn regress(
                         && cap[i] > 0.
                         && b[i * k..(i + 1) * k].iter().all(|v| v.is_finite())
                     {
-                        weight_sum += cap[i].sqrt();
-                        valid_count += 1;
+                        let sw = cap[i].sqrt();
+                        weight_sum += sw;
+                        valid_rows.push((i, sw));
                     }
                 }
-                let mean = weight_sum / (valid_count as f64).max(1.);
-                for i in 0..n {
-                    if est[i]
-                        && r[i].is_finite()
-                        && cap[i].is_finite()
-                        && cap[i] > 0.
-                        && b[i * k..(i + 1) * k].iter().all(|v| v.is_finite())
-                    {
-                        let root = (cap[i].sqrt() / mean).sqrt();
-                        response[i] = r[i] * root;
-                        for j in 0..k {
-                            design[(i, j)] = b[i * k + j] * root;
+                let mean = weight_sum / (valid_rows.len() as f64).max(1.);
+                let inv_mean = 1.0 / mean;
+                let mut nz: Vec<(usize, f64)> = Vec::with_capacity(k);
+                for &(i, sw) in &valid_rows {
+                    let w = sw * inv_mean;
+                    let ri = r[i];
+                    let row_b = &b[i * k..(i + 1) * k];
+                    nz.clear();
+                    for (j, &val) in row_b.iter().enumerate() {
+                        if val != 0.0 {
+                            has_col[j] = true;
+                            nz.push((j, val));
                         }
-                        for &j in input.industries {
-                            constraint[j] += cap[i] * b[i * k + j];
+                    }
+                    for (a_idx, &(ja, va)) in nz.iter().enumerate() {
+                        let wva = w * va;
+                        rhs_full[ja] += wva * ri;
+                        let row_g = &mut gram_full[ja * k..(ja + 1) * k];
+                        for &(jb, vb) in &nz[a_idx..] {
+                            row_g[jb] += wva * vb;
+                        }
+                    }
+                    for &j in input.industries {
+                        let val = row_b[j];
+                        if val != 0.0 {
+                            constraint[j] += cap[i] * val;
                         }
                     }
                 }
                 // Remove empty columns before checking the constrained normal system.
-                let active: Vec<usize> = (0..k)
-                    .filter(|&j| design.column(j).iter().any(|x| *x != 0.))
-                    .collect();
+                let active: Vec<usize> = (0..k).filter(|&j| has_col[j]).collect();
                 let q = active.len();
-                let x = DMatrix::from_fn(n, q, |i, j| design[(i, active[j])]);
                 let c = DVector::from_fn(q, |j, _| constraint[active[j]]);
                 let norm = c.norm();
                 let size = q + usize::from(norm > 0.);
-                let gram = x.transpose() * &x;
-                let rhs = x.transpose() * &response;
                 let mut system = DMatrix::zeros(size, size);
                 let mut target = DVector::zeros(size);
-                system.view_mut((0, 0), (q, q)).copy_from(&gram);
-                target.rows_mut(0, q).copy_from(&rhs);
+                for (a, &ja) in active.iter().enumerate() {
+                    target[a] = rhs_full[ja];
+                    for (b_col, &jb) in active.iter().enumerate().skip(a) {
+                        let val = gram_full[ja * k + jb];
+                        system[(a, b_col)] = val;
+                        system[(b_col, a)] = val;
+                    }
+                }
                 if norm > 0. {
                     for j in 0..q {
                         system[(j, q)] = c[j] / norm;
                         system[(q, j)] = c[j] / norm;
                     }
                 }
+                // `system` is exact real symmetric, so its singular values equal |eigenvalues|.
                 let well_conditioned = if q == 0 {
                     false
                 } else {
-                    let singular = system.clone().svd(false, false).singular_values;
-                    singular.min() > singular.max() * 1e-12
+                    let evs = system.symmetric_eigenvalues();
+                    let (mut min_sv, mut max_sv) = (f64::INFINITY, 0.0f64);
+                    for &v in evs.iter() {
+                        let a = v.abs();
+                        if a < min_sv {
+                            min_sv = a;
+                        }
+                        if a > max_sv {
+                            max_sv = a;
+                        }
+                    }
+                    min_sv > max_sv * 1e-12
                 };
                 let normal = if well_conditioned {
                     system.full_piv_lu().solve(&target)
@@ -255,6 +308,18 @@ pub fn regress(
                 } else if q == 0 {
                     DVector::zeros(0)
                 } else {
+                    // Rare rank-deficient fallback: materialize weighted active design for SVD.
+                    let m = valid_rows.len();
+                    let mut x = DMatrix::zeros(m, q);
+                    let mut response = DVector::zeros(m);
+                    for (row_idx, &(i, sw)) in valid_rows.iter().enumerate() {
+                        let root = (sw * inv_mean).sqrt();
+                        response[row_idx] = r[i] * root;
+                        let row_b = &b[i * k..(i + 1) * k];
+                        for (a, &ja) in active.iter().enumerate() {
+                            x[(row_idx, a)] = row_b[ja] * root;
+                        }
+                    }
                     // Orthogonal Householder null space preserves the minimum-norm solution.
                     let transform = if norm > 0. {
                         let pivot = (0..q)
@@ -285,7 +350,16 @@ pub fn regress(
                     coef[column] = beta[j];
                 }
                 let residual = (0..n)
-                    .map(|i| r[i] - (0..k).map(|j| b[i * k + j] * coef[j]).sum::<f64>())
+                    .map(|i| {
+                        let row_b = &b[i * k..(i + 1) * k];
+                        let mut fit = 0.0;
+                        for (j, &val) in row_b.iter().enumerate() {
+                            if val != 0.0 {
+                                fit += val * coef[j];
+                            }
+                        }
+                        r[i] - fit
+                    })
                     .collect();
                 (coef, residual)
             })
@@ -310,9 +384,15 @@ pub struct ConicProblem {
 }
 pub type SolveResult = (Vec<f64>, String, f64, f64, f64, f64, u32, Vec<String>);
 
-pub fn solve(problem: &ConicProblem, tolerance: f64) -> Result<SolveResult, String> {
-    let cones: Vec<SupportedConeT<f64>> = problem
-        .cones
+fn solve_refs(
+    p: &CscMatrix<f64>,
+    q: &[f64],
+    a: &CscMatrix<f64>,
+    b: &[f64],
+    cone_specs: &[(u8, usize)],
+    tolerance: f64,
+) -> Result<SolveResult, String> {
+    let cones: Vec<SupportedConeT<f64>> = cone_specs
         .iter()
         .map(|&(kind, size)| match kind {
             0 => ZeroConeT(size),
@@ -336,10 +416,8 @@ pub fn solve(problem: &ConicProblem, tolerance: f64) -> Result<SolveResult, Stri
             equilibrate_enable: equilibrate,
             ..DefaultSettings::default()
         };
-        let mut solver = DefaultSolver::new(
-            &problem.p, &problem.q, &problem.a, &problem.b, &cones, settings,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut solver =
+            DefaultSolver::new(p, q, a, b, &cones, settings).map_err(|e| e.to_string())?;
         solver.solve();
         let solution = solver.solution;
         let status = solution.status;
@@ -365,6 +443,17 @@ pub fn solve(problem: &ConicProblem, tolerance: f64) -> Result<SolveResult, Stri
     ))
 }
 
+pub fn solve(problem: &ConicProblem, tolerance: f64) -> Result<SolveResult, String> {
+    solve_refs(
+        &problem.p,
+        &problem.q,
+        &problem.a,
+        &problem.b,
+        &problem.cones,
+        tolerance,
+    )
+}
+
 pub fn solve_many(
     template: &ConicProblem,
     qs: &[Vec<f64>],
@@ -375,12 +464,7 @@ pub fn solve_many(
     pool(threads)?.install(|| {
         qs.par_iter()
             .zip(bs.par_iter())
-            .map(|(q, b)| {
-                let mut problem = template.clone();
-                problem.q = q.clone();
-                problem.b = b.clone();
-                solve(&problem, tolerance)
-            })
+            .map(|(q, b)| solve_refs(&template.p, q, &template.a, b, &template.cones, tolerance))
             .collect()
     })
 }
@@ -500,39 +584,27 @@ pub fn ew_moments_segment(
         return Err("window, shift or segment bounds have the wrong shape".into());
     }
     let m = ew_moment_count(lags);
-    let decay = (-1. / half_life).exp2();
     let mut state = vec![0.; n * m];
     pool(threads)?.install(|| {
-        state.par_chunks_mut(m).enumerate().for_each(|(j, s)| {
-            let offset = shift[j];
-            for i in first..=last {
-                for value in s.iter_mut() {
-                    *value *= decay;
-                }
-                let newest = window[i * n + j];
-                if !newest.is_finite() {
-                    continue;
-                }
-                let x = newest - offset;
-                s[0] += 1.;
-                s[1] += x;
-                s[2] += x * x;
-                for lag in 1..=lags {
-                    if i < lag || i - lag < floor {
-                        break;
-                    }
-                    let earlier = window[(i - lag) * n + j];
-                    if earlier.is_finite() {
-                        let y = earlier - offset;
-                        let base = 3 + 4 * (lag - 1);
-                        s[base] += 1.;
-                        s[base + 1] += x;
-                        s[base + 2] += y;
-                        s[base + 3] += x * y;
+        state
+            .par_chunks_mut(m * moments::TILE)
+            .enumerate()
+            .for_each(|(tile, out)| {
+                let start = tile * moments::TILE;
+                let panel = moments::Tile {
+                    window,
+                    n,
+                    start,
+                    shift: &shift[start..start + out.len() / m],
+                };
+                let tile_state = panel.segment(first, last, floor, half_life, lags);
+                let width = panel.shift.len();
+                for (j, s) in out.chunks_exact_mut(m).enumerate() {
+                    for (k, v) in s.iter_mut().enumerate() {
+                        *v = tile_state[k * width + j];
                     }
                 }
-            }
-        })
+            });
     });
     Ok(state)
 }

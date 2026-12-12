@@ -23,7 +23,7 @@ from dataclasses import replace
 import numpy as np
 import polars as pl
 
-from .data import MemoryPanel
+from .data import _CastView, _readonly_field, _ReadOnlyPanel
 from .fundamental import FundamentalConfig
 
 PANEL_FIELDS = {
@@ -41,15 +41,65 @@ PANEL_FIELDS = {
 CLASSIFICATIONS = ("SW2021", "SW2014")
 
 
+def _industry_dtype(count):
+    for dtype in (np.int8, np.int16, np.int32):
+        if count <= np.iinfo(dtype).max:
+            return dtype
+    return np.int64
+
+
+def _legacy_wide_codes(codes):
+    # 老版本的大整数按 binary64 的 53 位有效精度就近取偶，再转 int64。
+    # 越界浮点值转 int64 的结果依 NumPy 平台而异，沿用本机的转换。
+    with np.errstate(invalid="ignore"):
+        overflow = np.asarray(2.0**63).astype(np.int64).item()
+    rounded = np.empty(len(codes), dtype=np.int64)
+    for i, value in enumerate(codes):
+        code = int(value)
+        shift = code.bit_length() - 53
+        if shift > 0:
+            unit = 1 << shift
+            mantissa, remainder = divmod(code, unit)
+            if remainder * 2 > unit or (remainder * 2 == unit and mantissa % 2):
+                mantissa += 1
+            code = mantissa << shift
+        rounded[i] = code if code < 1 << 63 else overflow
+    return np.unique(rounded, return_inverse=True)
+
+
+def _industry_codes_compact(raw):
+    raw = np.asarray(raw)
+    if raw.dtype.kind in "iu":
+        maximum = int(raw.max(initial=0))
+        if maximum <= 2_000_000 and (raw.dtype.kind == "u" or raw.min(initial=0) >= 0):
+            # 直接登记出现过的代码。0 始终缺失，连按 present 提取全表也可省去。
+            seen = np.zeros(maximum + 1, dtype=bool)
+            seen[raw] = True
+            seen[0] = False
+            codes = np.flatnonzero(seen).astype(np.int64, copy=False)
+            lookup = np.full(maximum + 1, -1, dtype=_industry_dtype(len(codes)))
+            lookup[codes] = np.arange(len(codes), dtype=lookup.dtype)
+            return np.asarray(lookup[raw]), codes
+        present = raw > 0
+        values = raw[present]
+    else:
+        raw = np.asarray(raw, dtype=np.float64)
+        present = np.isfinite(raw) & (raw > 0)
+        values = raw[present].astype(np.int64)
+    codes = np.unique(values)
+    indices = np.searchsorted(codes, values)
+    if raw.dtype.kind in "iu" and codes.size and int(codes[-1]) > 2**53:
+        codes, remap = _legacy_wide_codes(codes)
+        indices = remap[indices]
+    out = np.full(raw.shape, -1, dtype=_industry_dtype(len(codes)))
+    out[present] = indices
+    return out, codes.astype(np.int64, copy=False)
+
+
 def industry_codes(raw):
-    """申万代码面板 → (0..K-1 编号面板，缺失 -1；升序的原始代码)。"""
-    raw = np.asarray(raw, dtype=np.float64)
-    present = np.isfinite(raw) & (raw > 0)
-    values = np.where(present, raw, 0).astype(np.int64)
-    codes = np.unique(values[present])
-    out = np.full(raw.shape, -1, dtype=np.int64)
-    out[present] = np.searchsorted(codes, values[present])
-    return out, codes
+    """申万代码面板 → (int64 编号面板，缺失 -1；升序的原始代码)。"""
+    out, codes = _industry_codes_compact(raw)
+    return out.astype(np.int64, copy=False), codes
 
 
 def industry_names(data, codes):
@@ -78,23 +128,23 @@ def industry_names(data, codes):
 
 
 def risk_inputs(panel, *, names=None, config=None, **overrides):
-    """已读好的面板 → (MemoryPanel, FundamentalConfig)。
+    """已读好的面板 → (只读风险面板, FundamentalConfig)。
 
     panel：有 dates、symbols、version，按字段名取 T×N 数组（`ashare.data.Panel`）。
     names：行业代码 → 名称的函数（输入升序代码，返回同长名称）；None 时用代码作名称。
     config：基础配置，行业编码和名称会被替换；overrides 是其他 FundamentalConfig 参数。
     """
-    fields = {}
-    for target, name in PANEL_FIELDS.items():
-        value = panel[name]
-        fields[target] = (
-            np.asarray(value).astype(bool)
-            if target.startswith("is_")
-            else np.asarray(value, dtype=np.float64)
+    fields = {
+        target: _readonly_field(
+            panel[name], bool if target.startswith("is_") else np.float64
         )
-    fields["industry"], codes = industry_codes(panel["industry"])
+        for target, name in PANEL_FIELDS.items()
+    }
+    industry, codes = _industry_codes_compact(panel["industry"])
+    industry.flags.writeable = False
+    fields["industry"] = _CastView(industry, np.int64)
     labels = tuple(str(int(c)) for c in codes) if names is None else tuple(names(codes))
-    source = MemoryPanel(panel.dates, tuple(panel.symbols), panel.version, fields)
+    source = _ReadOnlyPanel(panel.dates, tuple(panel.symbols), panel.version, fields)
     base = FundamentalConfig() if config is None else config
     return source, replace(
         base,

@@ -57,6 +57,10 @@ class Costs:
     commission_ppm: int = 250
     minimum: int = 50_000
     sell_tax_ppm: int = 500
+    buy_tax_ppm: int = 0
+    fee_rate_buy_ppm: int = 0
+    fee_rate_sell_ppm: int = 0
+    commission_max_ppm: int | None = None
 
 
 @dataclass(frozen=True)
@@ -92,10 +96,47 @@ class MarketConfig:
     utc_offset_seconds: int = 28_800
     instruments: dict[str, Instrument] = field(default_factory=dict)
 
+    dividend_tax_ppm: int = 0
+
     @classmethod
     def ashare(cls, **kwargs: Any) -> MarketConfig:
         """A-share cash profile with deliberately simple provisional costs/lots."""
         return cls(**kwargs)
+
+
+def native_costs(costs: Costs) -> dict:
+    """Preserve the original version-3 representation of default terms."""
+    terms = asdict(costs)
+    for key in ("buy_tax_ppm", "fee_rate_buy_ppm", "fee_rate_sell_ppm"):
+        if type(terms[key]) is int and terms[key] == 0:
+            del terms[key]
+    if terms["commission_max_ppm"] is None:
+        del terms["commission_max_ppm"]
+    return terms
+
+
+def native_profile(config: MarketConfig, symbol: str) -> dict:
+    profile = config.instruments.get(symbol) or Instrument(
+        tick=config.tick,
+        t_plus_one=config.t_plus_one,
+        costs=config.costs,
+        lots=config.lots,
+    )
+    return asdict(profile) | dict(name=symbol, costs=native_costs(profile.costs))
+
+
+def native_config(
+    config: MarketConfig, symbols: list[str], initial_cash: float
+) -> dict:
+    settings = asdict(config) | dict(
+        costs=native_costs(config.costs),
+        symbols=len(symbols),
+        initial_cash=money(initial_cash),
+        instruments=[native_profile(config, s) for s in symbols],
+    )
+    if type(config.dividend_tax_ppm) is int and config.dividend_tax_ppm == 0:
+        del settings["dividend_tax_ppm"]
+    return settings
 
 
 class Broker:
@@ -122,11 +163,7 @@ class Broker:
         requested = list(symbols)
         self.config = config or MarketConfig()
         self.symbols = list(symbols)
-        settings = asdict(self.config) | {
-            "symbols": len(symbols),
-            "initial_cash": money(initial_cash),
-            "instruments": [self._instrument(s) for s in symbols],
-        }
+        settings = native_config(self.config, symbols, initial_cash)
         if journal is not None and (Path(journal) / "manifest.json").exists():
             manifest = json.loads((Path(journal) / "manifest.json").read_bytes())
             if manifest.get("version") != 3:
@@ -152,6 +189,8 @@ class Broker:
         self._pending: list[Event] = []
         self.history: list[Event] = []
         self.request_id = 0
+        # Pre-rounding share targets at the last execution attempt.
+        self.last_target_shares: dict[str, Decimal] = {}
         self.daily_states: dict[str, Event] = {}
         self.journal = None
         if journal is not None:
@@ -166,13 +205,7 @@ class Broker:
                 self.append_symbols(additions)
 
     def _instrument(self, symbol: str) -> Event:
-        profile = self.config.instruments.get(symbol) or Instrument(
-            tick=self.config.tick,
-            t_plus_one=self.config.t_plus_one,
-            costs=self.config.costs,
-            lots=self.config.lots,
-        )
-        return asdict(profile) | {"name": symbol}
+        return native_profile(self.config, symbol)
 
     def _sync_symbols(self) -> None:
         self.symbols = [
@@ -192,16 +225,20 @@ class Broker:
         self._sync_symbols()
         return result
 
-    def _capture(self) -> list[Event]:
+    def _capture(self, *, replaying: bool = False) -> list[Event]:
         events = json.loads(self._core.events())
         if events:
             day = events[-1]["day"]
-            self.history = [e for e in self.history if e["day"] == day]
-            self._pending = [e for e in self._pending if e["day"] == day]
-            self.daily_states = {
-                k: v for k, v in self.daily_states.items() if int(k) == day
-            }
-        self._pending.extend(events)
+            # A replay has no consumers until recovery finishes. The core tags
+            # every event in a batch with one day, so only rescan on rollover.
+            if not replaying or not self.history or self.history[-1]["day"] != day:
+                self.history = [e for e in self.history if e["day"] == day]
+                self.daily_states = {
+                    k: v for k, v in self.daily_states.items() if int(k) == day
+                }
+            if not replaying:
+                self._pending = [e for e in self._pending if e["day"] == day]
+                self._pending.extend(events)
         self.history.extend(events)
         if any(e["type"] == "settled" for e in events):
             summary = self.summary()
@@ -245,10 +282,16 @@ class Broker:
             self.journal.apply(encoded)
         else:
             self._core.apply(encoded)
-        self.request_id += 1
-        events = self._capture()
-        if event["type"] == "append":
-            self._sync_symbols()
+        try:
+            self.request_id += 1
+            events = self._capture()
+            if event["type"] == "append":
+                self._sync_symbols()
+        except BaseException:
+            # The input is committed, but the snapshot metadata may be stale.
+            if self.journal is not None:
+                self.journal.broken = True
+            raise
         return {
             "request_id": self.request_id,
             "accepted": not any(e["type"] == "rejected" for e in events),
@@ -269,9 +312,14 @@ class Broker:
             raise ValueError("quotes must be C-contiguous int64 N x 18")
         if self.journal is not None:
             self.journal.feed(quotes, received_at)
+            try:
+                self._capture()
+            except BaseException:
+                self.journal.broken = True
+                raise
         else:
             self._core.feed(quotes, received_at)
-        self._capture()
+            self._capture()
 
     def session(self, time: int, day: int, phase: Phase) -> Event:
         return self.apply({"type": "session", "time": time, "day": day, "phase": phase})
@@ -342,18 +390,19 @@ class Broker:
         equity = self.account()["equity"]
         plans = []
         results = []
+        self.last_target_shares.clear()
         for i, symbol in enumerate(self.symbols):
             quote = state["quotes"][i]
-            if quote is None or quote[15]:
+            if quote is None:
+                continue
+            shares = Decimal(str(weights.get(symbol, 0))) * equity / quote[2]
+            self.last_target_shares[symbol] = shares
+            if quote[15]:
                 continue
             profile = state["config"]["instruments"][i]
             step = profile["lots"]["step"]
             minimum = max(step, profile["lots"]["minimum"])
-            target = (
-                int(Decimal(str(weights.get(symbol, 0))) * equity / quote[2])
-                // step
-                * step
-            )
+            target = int(shares) // step * step
             delta = target - state["positions"][i]["total"]
             resting = [
                 o for o in state["orders"] if o["symbol"] == i and o["status"] == "open"
@@ -405,12 +454,9 @@ class Broker:
                 plans.append([side, i, qty, protection, profile])
 
         def required(plan: list) -> int:
-            _, _, qty, price, profile = plan
-            return qty * price + max(
-                profile["costs"]["minimum"],
-                (qty * price * profile["costs"]["commission_ppm"] + 999_999)
-                // 1_000_000,
-            )
+            _, symbol, qty, price, _ = plan
+            value = qty * price
+            return value + self._core.buy_fees(symbol, value)
 
         buys = [p for p in plans if p[0] == "buy"]
         cash = self.account()["cash"]
