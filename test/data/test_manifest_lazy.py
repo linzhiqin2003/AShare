@@ -327,3 +327,42 @@ def test_alias_context_and_canonical_scan(tables, make_store, monkeypatch):
     ].to_list() == [1.0, 1.0]
     assert alias["old"] not in factors["ts_code"]
     assert store._manifest.cache is None
+
+
+def test_last_reader_releases_wal_without_cyclic_gc(tmp_path):
+    """短命读者不得把读事务留给 SQLite 连接的下一轮循环回收。"""
+    writer = Store(tmp_path)
+    writer.mark("daily/a", {"idx": 1})
+    reader = Store.open_reader(tmp_path, "cn")
+    alias = reader.snapshot()
+    writer.mark("daily/a", {"idx": 2})
+    del reader
+    assert alias._manifest.get("daily/a") == {"idx": 1}
+    db = writer._manifest.db
+    _, pages, done = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    assert pages > done
+    # 即使还有连接对象的外部引用，最后一个清单持有者释放后也应关闭。
+    connection = alias._manifest.db
+    del alias
+    _, pages, done = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    assert pages == done
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+    assert writer.get("daily/a") == {"idx": 2}
+
+
+@pytest.mark.parametrize("mode", ["writer", "readonly", "pinned"])
+def test_manifest_closes_owned_connection(tmp_path, mode):
+    store = Store(tmp_path)
+    if mode != "writer":
+        store._manifest.db.close()
+        store = (
+            Store(tmp_path, readonly=True)
+            if mode == "readonly"
+            else Store.open_reader(tmp_path, "cn")
+        )
+    db = store._manifest.db
+    assert db.execute("SELECT 1").fetchone() == (1,)
+    del store
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        db.execute("SELECT 1")

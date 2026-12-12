@@ -67,10 +67,10 @@ class Manifest:
                 self.cache = json.loads(legacy.read_text()) if legacy.exists() else {}
                 return
             # 已关闭的库不创建 WAL/SHM；有活跃 WAL 时使用 SQLite 的只读快照。
-            self.db = _readonly_db(self.path, immutable=not _has_wal(self.path))
+            self._own_db(_readonly_db(self.path, immutable=not _has_wal(self.path)))
             return
         root.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.path, timeout=60, check_same_thread=False)
+        self._own_db(sqlite3.connect(self.path, timeout=60, check_same_thread=False))
         self.db.create_function("local_rowid", 2, self._replaced_rowids.get)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -100,6 +100,12 @@ class Manifest:
                     )
                 self.db.execute("INSERT INTO metadata VALUES ('imported', '1')")
 
+    def _own_db(self, db):
+        # 连接本身有循环引用。让最后一个共享清单的句柄释放读事务，
+        # 不等下一轮循环回收，否则旧快照会一直阻止 WAL 回写。
+        self.db = db
+        self._close_db = weakref.finalize(self, db.close)
+
     def pin_reader(self):
         """为新建的只读句柄固定修订，不解码分区，源目录也不新增 WAL/SHM。"""
         if self.db is None:
@@ -120,16 +126,16 @@ class Manifest:
                     and before.st_ctime_ns == after.st_ctime_ns
                     and not _has_wal(self.path)
                 ):
-                    self.db.close()
-                    self.db = _readonly_db(target, immutable=True)
+                    self._close_db()
+                    self._own_db(_readonly_db(target, immutable=True))
                     if os.name == "nt":
                         # Windows 必须先关闭连接才能删除临时库。
-                        cleanup.callback(self.db.close)
+                        cleanup.callback(self._close_db)
                         weakref.finalize(self, cleanup.pop_all().close)
                     return
         # BEGIN 本身不会建立快照，读一次 schema 才能在第一次查分区前固定 WAL。
-        self.db.close()
-        self.db = _readonly_db(self.path)
+        self._close_db()
+        self._own_db(_readonly_db(self.path))
         self.db.execute("BEGIN")
         self.db.execute("SELECT rootpage FROM sqlite_schema LIMIT 1").fetchone()
 
