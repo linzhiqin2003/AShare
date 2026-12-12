@@ -271,7 +271,7 @@ case("P05 cache axes", G, "            axes,\n", "")
 case(
     "P06 cache mask",
     G,
-    "None if mask is None else hashlib.sha256(mask.tobytes()).hexdigest(),",
+    "None if mask is None else hashlib.sha256(mask).hexdigest(),",
     "None,",
 )
 case("P07 cache universe", G, "            universe_id,\n", "")
