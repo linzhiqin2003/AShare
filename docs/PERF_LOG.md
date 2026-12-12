@@ -95,6 +95,8 @@
 
 ## 分组回测与平台共享（2026-11-14，基于 `a5ea630`，未提交）
 
+后续 [P-081 头部 Rank IC 的选样与内存](perf_log.d/P-081-group-top.md)（`90fb6f4`，2026-12-12）用分界值和原列顺序取前十分之一。样本内 384×5,929、含两层子池的完整回测 219.55→115.84 ms，追踪峰值 54.78→47.92 MB，9 对结果摘要一致。
+
 每项分别开关并交替测量；不将内核、Python 准备和平台总耗时相加。完整验收和保守取舍见
 [GROUPBT_SHARED_REPORT.md](GROUPBT_SHARED_REPORT.md)，并发矩阵见 [PLATFORM.md](PLATFORM.md)。
 
