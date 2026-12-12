@@ -10,7 +10,8 @@ import numpy as np
 import panelbt as bt
 from panelbt.markets import ASHARE
 
-from ashare.data.cb_rules import LOT, CBMarket, PutEvent, cb_market
+from ashare.data import CB_LOT as LOT
+from ashare.data import CBMarket, PutEvent, cb_market
 
 from .market import boards, market_inputs, required_fields
 
