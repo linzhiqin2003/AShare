@@ -75,14 +75,15 @@ class PanelCache:
     def ensure(self, fields):
         wanted = set(fields) - self.arrays.keys()
         raw = wanted - {"industry_l1", "benchmark_open", "benchmark_close"}
-        if "industry_l1" in wanted:
+        if "industry_l1" in wanted and "industry" not in self.arrays:
             raw.add("industry")
         if raw:
             panel = self.data.panel(sorted(raw), end=self.end)
             self.arrays.update({name: panel[name] for name in raw})
         if "industry_l1" in wanted:
             a = self.arrays["industry"].astype(np.int64)
-            self.arrays["industry_l1"] = np.where(a > 0, a, -1)
+            a[a <= 0] = -1
+            self.arrays["industry_l1"] = a
         benchmark = wanted & {"benchmark_open", "benchmark_close"}
         if benchmark:
             import polars as pl

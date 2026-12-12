@@ -36,8 +36,13 @@ INDEX_POOLS = {
     "csi500": "member_csi500",
     "csi1000": "member_csi1000",
 }
-BASE_FIELDS = ("close", "volume", "split", "cash_dividend", "delist", "is_listed")
+BASE_FIELDS = ("close", "volume", "delist", "is_listed")
 CONTEXT_FIELDS = ("industry", "is_suspended", "has_quote")
+
+
+def _has_actions(panel):
+    data = getattr(panel, "data", None)
+    return hasattr(data, "has_corporate_actions") and data.has_corporate_actions()
 
 
 class WindowPanel:
@@ -53,18 +58,33 @@ class WindowPanel:
             raise KeyError(name)
         return self.panel.arrays[name][self.start : self.stop]
 
+    def corporate_actions(self):
+        """窗口内的稀疏公司行为，事件日以窗口首行为零。"""
+        if not _has_actions(self.panel):
+            return None
+        days, cols, split, cash_div = self.panel.data._action_columns
+        lo, hi = np.searchsorted(days, (self.start, self.stop))
+        days = days[lo:hi]
+        if self.start:
+            days = days - self.start
+        columns = days, cols[lo:hi], split[lo:hi], cash_div[lo:hi]
+        for column in columns:
+            column.flags.writeable = False
+        return columns
 
-def fields(settings):
+
+def fields(settings, panel=None):
     """这次回测要读的面板字段；开盘成交优先用面板算好的可买可卖掩码。"""
     universe = settings["universe"]
     pools = (INDEX_POOLS[universe],) if universe in INDEX_POOLS else UNIVERSES[universe]
     price = (settings["trade_at"],)
     rules = MASKS if settings["trade_at"] == "open" else RULES
-    return set(BASE_FIELDS + CONTEXT_FIELDS + price + rules + pools)
+    actions = () if _has_actions(panel) else ("split", "cash_dividend")
+    return set(BASE_FIELDS + CONTEXT_FIELDS + price + rules + pools + actions)
 
 
 def ensure_fields(panel, settings):
-    wanted = fields(settings)
+    wanted = fields(settings, panel)
     try:
         panel.ensure(wanted)
     except FileNotFoundError:
@@ -400,19 +420,17 @@ def rebalance_rows(report):
 
 def trade_arrays(result, symbols):
     """逐笔成交；证券代码随结果保存，数据更新改变证券轴后旧结果仍对得上。"""
-    trades = result.trades or ()
+    trades = panelbt.TradesTable.from_trades(result.trades or ())
     symbols = np.asarray(symbols).astype(str)
     return dict(
-        day=np.array([t.day for t in trades], dtype=np.int32),
-        symbol=symbols[np.array([t.col for t in trades], dtype=np.int64)],
-        qty=np.array([t.qty for t in trades], dtype=np.float64),
-        price=np.array([t.price for t in trades], dtype=np.float64),
-        commission=np.array([t.commission for t in trades], dtype=np.float64),
-        tax=np.array([t.tax for t in trades], dtype=np.float64),
-        other=np.array([t.other_fee for t in trades], dtype=np.float64),
-        slippage=np.array(
-            [t.slippage_cost + t.impact_cost for t in trades], dtype=np.float64
-        ),
+        day=trades.day.astype(np.int32),
+        symbol=symbols[trades.col],
+        qty=trades.qty,
+        price=trades.price,
+        commission=trades.commission,
+        tax=trades.tax,
+        other=trades.other_fee,
+        slippage=trades.slippage_cost + trades.impact_cost,
     )
 
 

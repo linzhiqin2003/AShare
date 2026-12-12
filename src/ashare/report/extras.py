@@ -11,6 +11,7 @@ import math
 from fractions import Fraction
 
 import numpy as np
+from panelbt import TradesTable
 
 from . import metrics as m
 from .metrics import rnd
@@ -144,80 +145,116 @@ def month_points(dates, month_last: dict, first_partial: bool, last_partial: boo
 
 
 # ====================================================================== 个股贡献
-def marks(market, T: int, N: int) -> np.ndarray:
-    """引擎的估值价：收盘价；没有收盘价的日子沿用上一个估值价，并按当天的现金分红和送转调整
-    （与 `panelbt` 内核的 `last` / `past_close` 相同）。"""
-    close = np.asarray(market.close, dtype=float)
-    div = getattr(market, "cash_div", None)
-    split = getattr(market, "split", None)
-    div = None if div is None else np.asarray(div, dtype=float)
-    split = None if split is None else np.asarray(split, dtype=float)
-    out = np.empty((T, N))
-    last = np.full(N, np.nan)
+def marks(market, T: int, N: int, *, columns=None) -> np.ndarray:
+    """引擎的估值价：缺收盘价时沿用前值，并按当天分红和送转调整。
+
+    columns 可选，指定要估值的原始证券列；默认返回完整的 (T, N)。
+    """
+    axis = slice(None) if columns is None else columns
+    width = N if columns is None else len(columns)
+    close = np.asarray(market.close)
+    actions = getattr(market, "actions", None)
+    if actions is None:
+        div = getattr(market, "cash_div", None)
+        split = getattr(market, "split", None)
+        div = None if div is None else np.asarray(div)
+        split = None if split is None else np.asarray(split)
+    else:
+        days, cols, div, split = (
+            actions.days,
+            actions.cols,
+            actions.cash_div,
+            actions.split,
+        )
+        if columns is not None:
+            local = np.full(N, -1, dtype=np.intp)
+            local[columns] = np.arange(width)
+            cols = local[cols]
+            keep = cols >= 0
+            days, cols, div, split = days[keep], cols[keep], div[keep], split[keep]
+        ptr = np.searchsorted(days, np.arange(T + 1))
+
+    out = np.empty((T, width))
+    last = np.full(width, np.nan)
     for t in range(T):
-        if t > 0:
+        if t and actions is None:
             if div is not None:
-                last = np.where(last > 0, np.maximum(last - div[t], 0.0), last)
+                cash_div = np.asarray(div[t, axis], dtype=float)
+                last = np.where(last > 0, np.maximum(last - cash_div, 0.0), last)
             if split is not None:
-                last = last / split[t]
-        c = close[t]
-        last = np.where(np.isfinite(c), c, last)
+                last = last / np.asarray(split[t, axis], dtype=float)
+        elif t and ptr[t] < ptr[t + 1]:
+            events = slice(ptr[t], ptr[t + 1])
+            event_cols = cols[events]
+            prev = last[event_cols]
+            last[event_cols] = (
+                np.where(prev > 0, np.maximum(prev - div[events], 0.0), prev)
+                / split[events]
+            )
+        quote = np.asarray(close[t, axis], dtype=float)
+        last = np.where(np.isfinite(quote), quote, last)
         out[t] = last
     return out
 
 
-def security_flows(result, market, T: int, N: int):
-    """逐笔现金流（每个元素对应一个 (日, 证券)）。
-
-    返回 dict：day、col（int 数组）、trade（买入为 −成交额、卖出为 +成交额，含滑点）、
-    fees（佣金 + 税 + 其他费用，正数）、dividend（税后分红，可为负）、delist（退市清算所得）。
-    """
-    days, cols, trade, fees, div, delist = [], [], [], [], [], []
-    for tr in result.trades or []:
-        days.append(tr.day)
-        cols.append(tr.col)
-        amt = abs(tr.qty) * tr.price
-        trade.append(-amt if tr.qty > 0 else amt)
-        fees.append(tr.commission + tr.tax + tr.other_fee)
-        div.append(0.0)
-        delist.append(0.0)
-    for ev in result.delist_events or []:
-        days.append(ev.day)
-        cols.append(ev.col)
-        trade.append(0.0)
-        fees.append(0.0)
-        div.append(0.0)
-        delist.append(ev.proceeds)
-    cd = getattr(market, "cash_div", None)
-    if cd is not None:
-        cd = np.asarray(cd, dtype=float)
-        pos = np.asarray(result.positions, dtype=float)
-        prev = np.vstack([np.zeros((1, N)), pos[:-1]])
-        gross = prev * cd
-        tt, cc = np.nonzero(gross)
-        g = gross[tt, cc]
-        dtax = np.asarray(
-            result.dividend_tax if result.dividend_tax is not None else np.zeros(T),
-            dtype=float,
+def _dividend_flows(result, market, T):
+    actions = getattr(market, "actions", None)
+    if actions is not None:
+        take = (actions.days > 0) & (actions.cash_div != 0)
+        days, cols, cash_div = (
+            actions.days[take],
+            actions.cols[take],
+            actions.cash_div[take],
         )
-        pos_sum = np.zeros(T)
-        np.add.at(pos_sum, tt, np.maximum(g, 0.0))
-        with np.errstate(invalid="ignore", divide="ignore"):
-            rate = np.where(pos_sum > 0, dtax / pos_sum, 0.0)
-        net = g - np.where(g > 0, g * rate[tt], 0.0)
-        days += tt.tolist()
-        cols += cc.tolist()
-        trade += [0.0] * len(g)
-        fees += [0.0] * len(g)
-        div += net.tolist()
-        delist += [0.0] * len(g)
+    else:
+        cd = getattr(market, "cash_div", None)
+        if cd is None:
+            return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0)
+        cd = np.asarray(cd)
+        days, cols = np.nonzero(cd[1:])
+        days += 1
+        cash_div = cd[days, cols]
+    shares = np.asarray(result.positions)[days - 1, cols]
+    gross = np.asarray(shares, dtype=float) * np.asarray(cash_div, dtype=float)
+    take = gross != 0
+    days, cols, gross = days[take], cols[take], gross[take]
+    dtax = result.dividend_tax if result.dividend_tax is not None else np.zeros(T)
+    pos_sum = np.zeros(T)
+    np.add.at(pos_sum, days, np.maximum(gross, 0.0))
+    rate = np.divide(dtax, pos_sum, where=pos_sum > 0, out=np.zeros(T))
+    return days, cols, gross - np.where(gross > 0, gross * rate[days], 0.0)
+
+
+def security_flows(result, market, T: int, N: int):
+    """逐笔现金流，按成交、退市、分红排列，col 始终使用原始证券轴。
+
+    返回 day、col、trade（买入为负）、fees（费用为正）、dividend（税后分红）、
+    delist（退市清算所得）。
+    """
+    trades = TradesTable.from_trades(result.trades or ())
+    events = result.delist_events or ()
+    days, cols, net = _dividend_flows(result, market, T)
+    day = np.concatenate(
+        (trades.day, np.fromiter((e.day for e in events), np.int64), days)
+    )
+    col = np.concatenate(
+        (trades.col, np.fromiter((e.col for e in events), np.int64), cols)
+    )
+    n = len(trades)
+    after_events = n + len(events)
+    trade, fees, div, delist = (np.zeros(len(day)) for _ in range(4))
+    amt = np.abs(trades.qty) * trades.price
+    trade[:n] = np.where(trades.qty > 0, -amt, amt)
+    fees[:n] = trades.commission + trades.tax + trades.other_fee
+    delist[n:after_events] = [e.proceeds for e in events]
+    div[after_events:] = net
     return {
-        "day": np.asarray(days, dtype=np.int64),
-        "col": np.asarray(cols, dtype=np.int64),
-        "trade": np.asarray(trade, dtype=float),
-        "fees": np.asarray(fees, dtype=float),
-        "dividend": np.asarray(div, dtype=float),
-        "delist": np.asarray(delist, dtype=float),
+        "day": day,
+        "col": col,
+        "trade": trade,
+        "fees": fees,
+        "dividend": div,
+        "delist": delist,
     }
 
 
@@ -247,15 +284,28 @@ def contributions(
 ) -> dict:
     """windows：[(键, a, b, partial)]，a 是期初行（基准日）、b 是期末行。"""
     T, N = pos.shape
-    mk = marks(market, T, N)
-    value = np.where(pos != 0, pos * np.nan_to_num(mk), 0.0)
     flows = security_flows(result, market, T, N)
-    held = pos > 0
-    cum_held = np.vstack([np.zeros((1, N), dtype=np.int64), np.cumsum(held, axis=0)])
+    active = pos.any(axis=0)
+    active[flows["col"]] = True
+    cols = np.flatnonzero(active)
+    columns = None if len(cols) == N else cols
+    pos_sub = pos if columns is None else pos[:, cols]
+    value = marks(market, T, N, columns=columns)
+    np.nan_to_num(value, copy=False)
+    np.multiply(pos_sub, value, out=value)
+    value[pos_sub == 0] = 0.0
+    cum_held = np.empty((T + 1, len(cols)), dtype=np.int64)
+    cum_held[0] = 0
+    np.cumsum(pos_sub > 0, axis=0, out=cum_held[1:])
+
+    # 区间端点才恢复原证券轴，保留 NumPy 对全宽向量的浮点求和顺序。
+    value_a, value_b = np.zeros(N), np.zeros(N)
+    days = np.zeros(N, dtype=np.int64)
     out = []
     for key, a, b, partial in windows:
-        p = window_pnl(flows, value[a], value[b], a, b, N)
-        days = cum_held[b + 1] - cum_held[a + 1]
+        value_a[cols], value_b[cols] = value[a], value[b]
+        p = window_pnl(flows, value_a, value_b, a, b, N)
+        days[cols] = cum_held[b + 1] - cum_held[a + 1]
         e0 = equity[a]
         touched = np.flatnonzero((days > 0) | (p["contribution"] != 0))
         order = sorted(touched, key=lambda i: (-p["contribution"][i], symbols[i]))
@@ -407,7 +457,7 @@ def concentration(pos, mark, long_value, equity, dates, ind_ids, n_labels) -> di
     """逐日：前十大持仓权重之和、有效持仓数 1 / Σ(wᵢ / Σw)²、第一大行业权重。
 
     权重口径与 `holdings_latest`、`industry_weights` 相同：持股数 × 估值价，按引擎的 long_value
-    缩放后除以权益。
+    缩放后除以权益。pos、mark、ind_ids 使用同一证券轴，可以只传曾持仓的列。
     """
     T, _ = pos.shape
     top10 = np.full(T, np.nan)
