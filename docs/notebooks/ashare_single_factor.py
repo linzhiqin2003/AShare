@@ -28,7 +28,11 @@ if not (ASHARE_DIR / "src" / "ashare").is_dir():
 DATA_DIR = Path(os.environ.get("ASHARE_DATA_DIR", ASHARE_DIR.parent / "ashare-data"))
 if str(ASHARE_DIR / "src") not in sys.path:
     sys.path.insert(0, str(ASHARE_DIR / "src"))
-os.environ.setdefault("ASHARE_DATA_DIR", str(DATA_DIR))
+
+
+def _default_data_root() -> Path:
+    configured = os.environ.get("ASHARE_DATA_DIR")
+    return Path(configured) if configured else DATA_DIR
 
 ANN_FACTOR = 240  # 与 ashare.factor.groupbt.PERIODS 一致
 
@@ -333,7 +337,7 @@ def run_single_factor(
         raise ValueError(f"top_n_list 中的数量必须为正整数，得到 {top_n_list!r}")
 
     if panel is None:
-        data = ashare.data.open()
+        data = ashare.data.open(_default_data_root())
         fields = sorted(
             set(FACTOR_FIELDS)
             | set(groupbt.FIELDS)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-12（合入 PR #11–#13 `P-058`/`P-059`/`P-062` + 修复单因子 Notebook 环境变量泄漏）
+- **合入 PR #12（`67e4535`，`P-058` 研究平台按需解压序列）**：新增 `Store.open_series()` 上下文按图视图/收尾/对照所需字段惰性解压 NPZ；对比页直接复用已读样本内序列计算相关矩阵并避免并发版本错位；严格递增同日期轴跳过 `intersect1d`（乱序/重复/缺日仍走原路径）。6 场景耗时中位数降 33.6%–53.0%、峰值分配降 1.1%–69.4%，输出 SHA-256 逐位一致。
+- **合入 PR #11（`9250342`，`P-059` 模拟盘账本恢复与防污染修复）**：保持全链 WAL 校验，按快照偏移仅重放已校验尾段，恢复期间按跨日重筛历史并结束时一次生成待投递队列；修复校验和通过但缺字段的快照先覆盖内核再回退导致的污染。5 场景耗时降 17.2%–82.2%、峰值分配降最高 28.3%。
+- **合入 PR #13（`84c03b5`，`P-062` 平台事件流单快照读取）**：`Store.poll_events` 以单条索引 `LEFT JOIN` 同时读取任务状态与至多 128 条事件，消除空读与读状态间隙丢失终态事件的竞态，首屏移出事件循环、满页立即续传（64 变体空轮询 `3.18 → 0.83 ms`、301 条续传 `561 → 51 ms`）。
+- **修复 `docs/notebooks/ashare_single_factor.py` 导入期 `ASHARE_DATA_DIR` 泄漏**：移除模块导入时的 `os.environ.setdefault("ASHARE_DATA_DIR", ...)`，改为 `run_single_factor(..., panel=None)` 时经 `_default_data_root()` 显式传给 `ashare.data.open()`，根治随机测试顺序下偶发污染 `test_developer_environment_does_not_leak_into_tests` 的问题，并补回归测试。
+
 ## 2026-12-12（合入 PR #10 稳定性与内存留存修复 `P-055..P-057` + 阿里云 OSS 共享数据同步）
 - **合入 PR #10（`d73a290`，稳定性、防损坏修复与 `P-055..P-057`）**：
   - `paperbroker` WAL 提交后异常锁死故障句柄防旧快照覆盖新进度；`panelbt.Result.to_npz` 同目录临时文件原子替换（含 NumPy 2.1 ZIP 异常处理）+ `run_batch(max_position_bytes=...)` + `Targets.snapshot()`。
