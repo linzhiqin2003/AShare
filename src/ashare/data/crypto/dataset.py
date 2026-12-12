@@ -1,5 +1,6 @@
 """按月不可变面板、读取、数组、日线与截断安全的成交额排名。"""
 
+import hashlib
 import json
 
 import numpy as np
@@ -7,6 +8,7 @@ import polars as pl
 
 from ashare.paths import dataset_dir
 
+from .._ipc import update_ipc_hash
 from ..store import atomic_json, lock
 from .coverage import coverage
 from .storage import digest, encoded
@@ -39,11 +41,9 @@ def write_panel(
     inferred = bool(recent and recent["allow_inferred_funding"])
     # JSON 不写 NaN；原始规则中缺清算费等参数保持 null，由 C3 明确处理。
     payload = encoded(inputs)
-    import io
-
-    buf = io.BytesIO()
-    frame.write_ipc(buf)
-    version = digest(payload + buf.getvalue())
+    identity = hashlib.sha256(payload)
+    update_ipc_hash(identity, frame)
+    version = identity.hexdigest()
     folder = root / "panels" / version
     with lock(root / ".panel.lock"):
         if not (folder / "meta.json").exists():
