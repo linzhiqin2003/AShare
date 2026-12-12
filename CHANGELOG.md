@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-12（x86 AVX-512 `log1p` 根因修复 + PR #9 `P-050..P-052` + PR #8 `P-053..P-054` + PR #5）
+- **修复 GitHub Linux x86 AVX-512 CI 偶发 1-ULP 失败（`portopt._rolling`、`ashare.risk.rolling`、`ashare.risk.fundamental`）**：定位 `test_rolling_batch_checkpoint_bits[131-291]` 在 AVX-512 机器上 `cmra_prefix[194, 127]` 出现 `0x96`/`0x95` 1-ULP 偏差的根因——NumPy 2.5.4 `DOUBLE_log1p_X86_V4` 用无符号右移检查步长，负步长（1D 或单行 2D `risk_free[:, ::-1]`）回退标量 glibc `log1p`，而多行 2D 被 `NpyIter` 缓冲为正步长走 Intel SVML `__svml_log1p8_ha`（且 1 元素逆序切片虽标 `C_CONTIGUOUS` 仍保留负步长）。统一经正步长 C 连续缓冲区调用 `np.log1p` 并补确定性回归测试。
+- **合入 PR #9（`P-050..P-052`，稀疏选股、按需简版估值与稠密窗口零拷贝错位，100% 逐字节无损）**：
+  - **P-050（`top_equal_targets`）**：平台与模拟盘共用 Rust `panelops.targets` 分块稀疏等权选股并保留旧版浮点求和修正；真实 2016–2024（2,187×5,929）日度前 100 选股 `799 → 68 ms`（−91.5%）、峰值 RSS `619 → 272 MiB`；全市场日频窗口回测 `1,136 → 221 ms`（−80.5%）、月频 `192 → 51 ms`（−73.4%）。
+  - **P-051（`_sample_marks`）**：简版报告只在采样日与期末按 64 日分块向前回溯实持列收盘价并缓存，全市场月频简版报告 `149.5 → 44.7 ms`（−70.1%），tracemalloc 峰值 `54.2 → 4.95 MiB`（−91%）。
+  - **P-052（`Targets.from_dense(first_day=...)`）**：稠密信号错位先裁尾再仅移动稀疏行号，省掉整张 `T×N` 移位副本与二次校验，4,846×5,929 低频错位 `13.0 → 6.0 ms`（−54.1%）、峰值 `574 → 368 MiB`。
+- **合入 PR #8（`P-053..P-054`，批量紧凑 v4 归档与有界 Rayon 线程池缓存，100% 逐字节无损）**：
+  - **P-053（v4 紧凑批量归档）**：`Result.to_npz(path, compact=True)` 省略引擎共享只读零广播日平面（读端兼容 v1–v4 并保持只读零广播），128×4,000×64 读回内存 `113.83 → 43.03 MiB`、读取 `156.63 → 118.71 ms`。
+  - **P-054（有界显式 Rayon 线程池缓存）**：`panelbt-core::with_pool` 在 `threads=0` 直接复用当前 Rayon 池、显式线程数按 4 槽 LRU 缓存，变化批次 K 线程数 `16→120` 压回恒定 `16`，热态中位数 `10.85 → 4.56 ms`。
+- **合入 PR #5（`docs/notebooks/single_factor_check.ipynb` + `ashare_single_factor.py`）并关闭已被替代的 PR #4**：合入前清理个人绝对路径与外部内部引用、改为 `plotly` 惰性导入、`scipy.stats.rankdata` 平均秩消除同值 RankIC 偏差、换手按有效收益日对齐并修复单边初始换手与空/单点 IR 边界、统一 `[0, stop)` 面板切片消除私有 API 依赖与 `end` 后前视风险，补充 `test/test_single_factor_notebook.py`（6 项回归测试）。
+
 ## 2026-12-12（券商插件化体系 + Rust 组合路径规则与事件策略 + 可转债全生命周期回测）
 - **券商 / 行情 / 钩子 Mod 插件化体系（`ashare.broker` + `ashare.paper`，详见 `docs/BROKER_PLUGINS.md`、`docs/DESIGN.md` 9.2）**：
   - 定义统一 9 态订单状态机（`OrderStatus`）、不可变领域模型与 `BrokerAdapter` / `FeedAdapter` / `HookPlugin` 协议（显式连接态不自重连、`BrokerQueryError` 严格区分查询失败与空结果、`client_order_id ≤ 24 ASCII` 幂等提交）。

@@ -67,6 +67,11 @@ A 股量化研究框架。方案见 `docs/DESIGN.md`，改设计先改它，再�
 - 2026-12-12 三路能力拓展（`gpt-6.3-astra` 三 worktree 并行 + 独立审计合入 `main`）：
   - **券商/行情/钩子插件化（`ashare.broker` + `ashare.paper`，`docs/BROKER_PLUGINS.md`）**：9 态订单状态机、`entry_points` 四组严格发现（内置 `paper`/`tushare_rt`/`replay`/`minute`/`audit_log`）、前置 7 项风控 `RiskGuard`（实盘默认 `dry_run=True` + 崩溃幂等 + 人工全撤/暂停）、`python -m ashare.paper plugins list` 与外部券商插件 `daily reconcile` 影子对账（`unexplained_diff=0.0`），202/202 全绿
   - **组合路径规则与轻量事件策略（`panelbt`，`SPEC.md`）**：Rust 单态零开销 `PortfolioRules`（回撤阶梯/滞回/组合止损冷却/滚动与 EWMA 目标波动率，贯穿 `run`/`run_batch`/`run_batch_summary`/`Simulator` `PBTSTEP5` 并与纯 Python 参考逐位对拍）+ 稀疏 $O(H)$ 事件接口 `Strategy`/`Context`/`run_strategy`/`StrategyRunner`（500d×2000 股 34.9 ms、严格因果不前视），41 Rust + 398 Python 全绿
-  - **可转债全生命周期回测（`cb_rules` + `ashare.backtest.cb`，`docs/CB_BACKTEST.md`）**：票息现金流与利息税（防到期重计）、回售 `PutEvent`、转股期掩码、三模式（`exit`/`redemption`/`convert` 经济转股 Decimal 折股 + T+1 卖股含两代印花税）、`cb_stock_market` 联合面板、`double_low_weights` 与 `discount_arb_backtest`（真实 2020–2024 1,212 日独立对账误差 `< 1e-6` 元），45/45 全绿；尚未推送远程
+  - **可转债全生命周期回测（`cb_rules` + `ashare.backtest.cb`，`docs/CB_BACKTEST.md`）**：票息现金流与利息税（防到期重计）、回售 `PutEvent`、转股期掩码、三模式（`exit`/`redemption`/`convert` 经济转股 Decimal 折股 + T+1 卖股含两代印花税）、`cb_stock_market` 联合面板、`double_low_weights` 与 `discount_arb_backtest`（真实 2020–2024 1,212 日独立对账误差 `< 1e-6` 元），45/45 全绿；已过 Linux `ci-local` 4/4 并推送 `origin/main`（`a272ed9`）
+- 2026-12-12 CI 根因修复与 PR 清理合入：
+  - 修复 GitHub Linux x86 AVX-512 `test_rolling_batch_checkpoint_bits` 1-ULP 失败（`portopt._rolling` / `ashare.risk.{rolling,fundamental}` 统一正步长 C 连续 `np.log1p` 入口 + 确定性回归测试）
+  - 合入 PR #9（`P-050..P-052`：平台/模拟盘共用稀疏选股 `top_equal_targets` 日度选股 −91.5%、简版报告按需估值 `_sample_marks` −70.1%、稠密错位 `Targets.from_dense(first_day=...)` −54.1%，全线逐字节一致）
+  - 合入 PR #8（`P-053..P-054`：`Result.to_npz(..., compact=True)` v4 只读零广播归档 + `panelbt-core` 复用当前 Rayon 池与 4 槽 LRU 显式池缓存）
+  - 审查修复并合入 PR #5（`docs/notebooks/single_factor_check.ipynb` + `ashare_single_factor.py` + `test/test_single_factor_notebook.py`），关闭已被替代的 PR #4（PR #3 暂不动）
 - 机器资源：派 Codex 一律 `nice -n 15 taskpolicy -b`，优先 `gpt-6.3-astra`（复杂任务不再用 `gpt-6.2-astra`），全量测试同一时间只跑一组；卡顿时跑 `~/.local/bin/calm-agents`
 - 下一步：WorldQuant BRAIN 顾问本地灵感工坊（BRAIN 指标卡 + 本地撞车去重 + Tushare PIT 财报/研报预测/资金流补厚）、P4 模拟盘常驻与实盘时段联调
