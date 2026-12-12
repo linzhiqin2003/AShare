@@ -45,7 +45,7 @@ def measure(name, func, *, repeats=5):
 
 
 def run(root):
-    app = create_app(root / "results", data_root=root / "data")
+    app = create_app(root / "results", data_root=root / "synthetic")
     with TestClient(
         app, base_url="http://127.0.0.1", headers={"Accept-Encoding": "identity"}
     ) as client:
