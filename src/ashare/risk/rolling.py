@@ -4,6 +4,18 @@ import numpy as np
 import portopt
 
 
+def _log1p_contiguous(x):
+    """在正步长 C 连续缓冲区上计算 np.log1p，避免 x86 AVX-512 负步长/标量路径 1 ULP 偏差。"""
+    arr = np.ascontiguousarray(x)
+    if arr.ndim == 0:
+        return np.log1p(arr.reshape(1))[0]
+    if any(s < 0 for s in arr.strides) or (
+        arr.size == 1 and any(s != arr.itemsize for s in arr.strides)
+    ):
+        arr = arr.copy(order="C")
+    return np.log1p(arr)
+
+
 class RollingDescriptors:
     def __init__(self, source, returns, config, listing_ages):
         self.source, self.returns, self.config, self.ages = (
@@ -54,8 +66,13 @@ class RollingDescriptors:
         try:
             rf = self.source["risk_free"][day]
         except KeyError:
+            rf = None
+        if rf is None:
             rf = 0.0
-        value = np.log1p(np.maximum(y + rf, -0.999999999)) - np.log1p(rf)
+            rf_log = np.log1p(0.0)
+        else:
+            rf_log = _log1p_contiguous(rf)
+        value = _log1p_contiguous(np.maximum(y + rf, -0.999999999)) - rf_log
         return np.array([valid.astype(float), np.where(valid, value, 0.0)]), valid
 
     def _turnover(self, day):

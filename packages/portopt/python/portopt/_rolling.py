@@ -22,6 +22,24 @@ COUNTS = (
 )
 
 
+def _log1p_contiguous(x):
+    """Evaluate np.log1p on a positive-stride C-contiguous buffer.
+
+    NumPy's x86 AVX-512 DOUBLE_log1p_X86_V4 falls back to scalar libm on
+    negative strides, and NumPy marks 1-element reversed slices as C-contiguous
+    without clearing their negative stride. Normalize strides before calling
+    log1p so single-row and multi-row calls always take the same ufunc path.
+    """
+    arr = np.ascontiguousarray(x)
+    if arr.ndim == 0:
+        return np.log1p(arr.reshape(1))[0]
+    if any(s < 0 for s in arr.strides) or (
+        arr.size == 1 and any(s != arr.itemsize for s in arr.strides)
+    ):
+        arr = arr.copy(order="C")
+    return np.log1p(arr)
+
+
 def rolling_descriptors_batch(
     state,
     returns,
@@ -66,18 +84,25 @@ def rolling_descriptors_batch(
     single_precision = [a.dtype == np.float32 for a in (window, cap, turnover)]
 
     def logs(lag):
-        # NumPy's platform log1p can differ by one ulp from scalar libm.
-        # Evaluate only the incoming and expired rows, retaining checkpoint bits.
+        # NumPy's platform log1p can differ by one ulp from scalar libm, and
+        # x86 AVX-512 SVML falls back to scalar libm on negative strides.
+        # Materialize C-contiguous operands so single-row and multi-row batches
+        # always take the same ufunc dispatch path and preserve checkpoint bits.
         lo = max(first - lag, 1)
         hi = end_day + 1 - lag
         length = end_day + 1 - first
         if hi <= lo:
             return np.zeros((length, n))
         y = window[lo - start : hi - start]
-        rf = 0.0 if risk_free is None else risk_free[lo:hi]
-        if np.ndim(rf) == 1:
-            rf = np.asarray(rf)[:, None]
-        values = np.log1p(np.maximum(y + rf, -0.999999999)) - np.log1p(rf)
+        if risk_free is None:
+            rf = 0.0
+            rf_log = np.log1p(0.0)
+        else:
+            rf = np.asarray(risk_free[lo:hi])
+            if rf.ndim == 1:
+                rf = rf[:, None]
+            rf_log = _log1p_contiguous(rf)
+        values = _log1p_contiguous(np.maximum(y + rf, -0.999999999)) - rf_log
         if len(values) == length:
             return np.ascontiguousarray(values, dtype=float)
         result = np.zeros((length, n))

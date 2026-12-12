@@ -480,3 +480,72 @@ def test_portopt_single_day_and_batch_entry_points():
     expected = exposures_at(p, r, 64, c)
     for a, b in zip(actual, (expected[0], *expected[2:]), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_rolling_log1p_contiguous_dispatch_across_strided_and_1d_rf(monkeypatch):
+    """回归：GitHub x86 AVX-512 上 NumPy DOUBLE_log1p_X86_V4 对负步长回退标量 libm，
+    导致 1D 参考路径与 2D 缓冲批处理在 cmra_prefix 上出现 1 ULP 偏差。
+    所有 log1p 调用（含 1D/2D 逆序 risk_free 与 Fortran 序 returns）必须走同一步长分支。"""
+    real_log1p = np.log1p
+
+    def avx512_dispatch_sim(x, *args, **kwargs):
+        out = real_log1p(x, *args, **kwargs)
+        if np.ndim(x) > 0:
+            arr = np.asarray(x)
+            # 模拟 DOUBLE_log1p_X86_V4：负步长 1D/单行 2D 回退标量 libm（与 SVML 差 1 ULP）。
+            is_negative_inner = any(s < 0 for s in arr.strides)
+            single_inner = arr.ndim == 1 or (arr.ndim == 2 and arr.shape[0] == 1)
+            if is_negative_inner and single_inner:
+                return np.nextafter(out, np.inf)
+        elif isinstance(x, np.floating):
+            # 0D NumPy 标量若不经连续数组包装，也可能与数组向量路径存在 1 ULP 偏差。
+            return np.nextafter(out, np.inf)
+        return out
+
+    monkeypatch.setattr(np, "log1p", avx512_dispatch_sim)
+
+    t, n = 40, 31
+    rng = np.random.default_rng(4032)
+    c = config(min_listing_days=1, beta_window=15, momentum_window=17, momentum_skip=4)
+
+    # 1. 2D 负步长 risk_free + Fortran 序 returns：参考、逐日 at、批量 batch 逐位一致
+    p = source(t, n)
+    r = np.asfortranarray(rng.normal(0, 0.021, (t, n)))
+    p.fields["risk_free"] = rng.normal(0.0002, 0.00001, (t, n))[:, ::-1]
+    ages = p["is_listed"].cumsum(0, dtype=np.int32)
+    ref, daily, batched = (RollingDescriptors(p, r, c, ages) for _ in range(3))
+    out_batch = batched.batch(range(t), threads=2)
+    for day in range(t):
+        exp = ref._at_reference(day)
+        got_day = daily.at(day)
+        for name, expected in exp.items():
+            np.testing.assert_array_equal(
+                out_batch[name][day].view(np.int64), expected.view(np.int64)
+            )
+            np.testing.assert_array_equal(
+                got_day[name].view(np.int64), expected.view(np.int64)
+            )
+    for name, expected in ref.checkpoint().items():
+        assert batched.checkpoint()[name].tobytes() == expected.tobytes(), name
+        assert daily.checkpoint()[name].tobytes() == expected.tobytes(), name
+
+    # 2. 1D 逆序 risk_free（时间序列）：参考、逐日 at、批量 batch 逐位一致
+    p1 = source(t, n)
+    r1 = rng.normal(0, 0.021, (t, n))
+    p1.fields["risk_free"] = rng.normal(0.0002, 0.00001, (t,))[::-1]
+    ages1 = p1["is_listed"].cumsum(0, dtype=np.int32)
+    ref1, daily1, batched1 = (RollingDescriptors(p1, r1, c, ages1) for _ in range(3))
+    out_batch1 = batched1.batch(range(t), threads=2)
+    for day in range(t):
+        exp = ref1._at_reference(day)
+        got_day = daily1.at(day)
+        for name, expected in exp.items():
+            np.testing.assert_array_equal(
+                out_batch1[name][day].view(np.int64), expected.view(np.int64)
+            )
+            np.testing.assert_array_equal(
+                got_day[name].view(np.int64), expected.view(np.int64)
+            )
+    for name, expected in ref1.checkpoint().items():
+        assert batched1.checkpoint()[name].tobytes() == expected.tobytes(), name
+        assert daily1.checkpoint()[name].tobytes() == expected.tobytes(), name

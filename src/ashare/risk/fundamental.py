@@ -277,12 +277,19 @@ def orthogonalize(values, controls, cap, estimation):
 
 def _log_excess(source, returns, start, end):
     """简单超额收益还原为 log(1+r)−log(1+rf)，不把两种定义混用。"""
+    from .rolling import _log1p_contiguous
+
     excess = returns[start:end]
     try:
-        rf = source["risk_free"][start:end]
+        rf = np.asarray(source["risk_free"][start:end])
     except KeyError:
         rf = 0.0
-    return np.log1p(np.maximum(excess + rf, -0.999999999)) - np.log1p(rf)
+        rf_log = np.log1p(0.0)
+    else:
+        if rf.ndim == 1:
+            rf = rf[:, None]
+        rf_log = _log1p_contiguous(rf)
+    return _log1p_contiguous(np.maximum(excess + rf, -0.999999999)) - rf_log
 
 
 @dataclass
