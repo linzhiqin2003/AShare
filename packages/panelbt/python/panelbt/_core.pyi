@@ -61,6 +61,22 @@ def simulate_futures_products_batch(
     validate: bool,
     threads: int,
 ) -> list[_ProductOutput]: ...
+
+_PortfolioSpec = tuple[
+    tuple[tuple[float, float], ...],
+    float | None,
+    bool,
+    float | None,
+    int,
+    float | None,
+    int,
+    float | None,
+    float,
+    float,
+    float,
+    bool,
+]
+
 def run(
     floats: list[NDArray],
     masks: list[NDArray],
@@ -75,6 +91,7 @@ def run(
     context: tuple[bool, bool],
     threads: int,
     rule_spec: Any = None,
+    portfolio_spec: _PortfolioSpec | None = None,
 ) -> list[dict[str, Any]]: ...
 def run_batch(
     floats: list[NDArray],
@@ -90,6 +107,7 @@ def run_batch(
     context: tuple[bool, bool],
     threads: int,
     rule_spec: Any = None,
+    portfolio_spec: _PortfolioSpec | None = None,
 ) -> dict[str, Any]: ...
 def prepare_market(
     price: NDArray,
@@ -141,3 +159,39 @@ def check_plan(
     validate: bool,
     kind: int = 0,
 ) -> tuple[bool, bool, float]: ...
+def run_batch_summary(
+    floats: list[NDArray],
+    masks: list[NDArray],
+    plans: list[tuple[NDArray, NDArray, NDArray, NDArray, int, NDArray]],
+    vectors: list[NDArray],
+    scalars: list[float],
+    flags: list[bool],
+    first_delist: NDArray,
+    actions: tuple[NDArray, NDArray, NDArray, NDArray, NDArray],
+    future: tuple[NDArray, NDArray, NDArray, list[NDArray]],
+    validated: list[bool],
+    context: tuple[bool, bool],
+    threads: int,
+    rule_spec: Any = None,
+    portfolio_spec: _PortfolioSpec | None = None,
+) -> dict[str, Any]: ...
+
+class Simulator:
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def held_cols(self) -> NDArray: ...
+    def arrays(self) -> tuple[NDArray, ...]: ...
+    def scalars(self) -> tuple[int, float, float, bool, bool]: ...
+    def state_info(self, legacy_wallet: bool) -> tuple[Any, ...]: ...
+    def opening_feasible(
+        self, target: NDArray, prices: NDArray, flow: float
+    ) -> bool: ...
+    def step(
+        self,
+        cols: NDArray | None,
+        weights: NDArray | None,
+        limits: NDArray | None,
+        flow: float | None,
+    ) -> tuple[Any, ...]: ...
+    def result(self) -> dict[str, Any]: ...
+    def snapshot(self, digest: bytes | None = None) -> bytes: ...
+    def load(self, blob: bytes, digest: bytes | None = None) -> None: ...

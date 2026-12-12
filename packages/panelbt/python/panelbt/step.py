@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from . import _core
-from .api import _prepare, _result, _rules
+from .api import _portfolio_args, _prepare, _result, _rules
 from .models import (
     CRYPTO_METRICS,
     METRICS,
@@ -295,6 +295,7 @@ class Simulator:
             market.validated,
             rules,
             b"",
+            _portfolio_args(config),
         )
         self._legacy_wallet = False
         self._core = _core.Simulator(*self._args)
@@ -317,6 +318,11 @@ class Simulator:
     def day(self) -> int:
         """The next row to step (equals `n_days` when finished)."""
         return self._core.scalars()[0]
+
+    @property
+    def held_cols(self) -> IntArray:
+        """Read-only copy of the current nonzero columns, in sparse book order."""
+        return _view(self._core.held_cols())
 
     def opening_feasible(self, target, prices, *, flow=0.0) -> bool:
         """Preview collateral at supplied reference prices using Rust fill checks.
