@@ -1,4 +1,4 @@
-# P-040 稀疏 `CorporateActions` 与面板旁路索引 `corporate_actions.npz`
+# P-042 稀疏 `CorporateActions` 与面板旁路索引 `corporate_actions.npz`
 
 - 提交：`208e780`（合入 `6e37e32`，基于 `5d11cfb`）。
 - 手段：消除全市场 A 股 `split`/`cash_dividend` 460 MB 稠密 `np.where` 拷贝与重复全矩阵扫描。

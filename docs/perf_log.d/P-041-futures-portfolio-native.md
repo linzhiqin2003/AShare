@@ -1,4 +1,4 @@
-# P-039 期货组合原生 Rust 换月驱动（`FuturesBook.simulate_products`）
+# P-041 期货组合原生 Rust 换月驱动（`FuturesBook.simulate_products`）
 
 - 提交：`60fb8b4`（合入 `b5a1c0f`，基于 `6e37e32`）。
 - 手段：消除 `ashare.backtest.futures_step` 逐日 Python/FFI 往返，把品种换月状态机下沉至 `panelbt-core`。

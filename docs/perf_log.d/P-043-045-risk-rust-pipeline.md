@@ -1,10 +1,10 @@
-# P-041..P-043 风险模型全历史重建 Rust 管线与并行缓存写入
+# P-043..P-045 风险模型全历史重建 Rust 管线与并行缓存写入
 
 - 提交：`3352d91`（合入 `main`，基于 `5d11cfb`）。
 - 手段：全面消除 `ashare.risk` 逐日 Python 循环与稠密矩阵瓶颈，将核心数学管线整体下沉至 `crates/portopt-core`（`#![forbid(unsafe_code)]`）并优化磁盘缓存写入：
-  - **P-041（批量滚动描述符与风格暴露）**：`crates/portopt-core/src/rolling.rs` 实现单遍增量 `RollingDescriptors` 批量窗口计算；`crates/portopt-core/src/exposures.rs` 实现按日并行 `exposures_batch`（在 Rust 内一次完成 Winsorize、FWL 标准化与正交化，消除 Python 线程池与逐日拷贝开销）。
-  - **P-042（行主序增量特质矩与正交行业压缩 SVD）**：`crates/portopt-core/src/moments.rs` 将残差滑窗改为行主序缓存友好布局的增量 `SpecificMoments`；`crates/portopt-core/src/risk.rs` 实现 `specific_variance` 与 `factor_covariance`：利用 32 个互斥行业列正交性，将 `N×42` 结构回归精确压缩为「32 个行业均值 + 窄矩阵 `N×9` QR → `41×41` 小 SVD」，彻底避免每日 `N×42` 全量 SVD，并保持零秩亏误差。
-  - **P-043（缓存并行压缩写入与零拷贝链式复权）**：`ashare.risk.cache.ModelCache` 使用多线程后台编码与无压缩/快压切换、零拷贝 `_prefix_chain` 消除全量数组重复拷贝。
+  - **P-043（批量滚动描述符与风格暴露）**：`crates/portopt-core/src/rolling.rs` 实现单遍增量 `RollingDescriptors` 批量窗口计算；`crates/portopt-core/src/exposures.rs` 实现按日并行 `exposures_batch`（在 Rust 内一次完成 Winsorize、FWL 标准化与正交化，消除 Python 线程池与逐日拷贝开销）。
+  - **P-044（行主序增量特质矩与正交行业压缩 SVD）**：`crates/portopt-core/src/moments.rs` 将残差滑窗改为行主序缓存友好布局的增量 `SpecificMoments`；`crates/portopt-core/src/risk.rs` 实现 `specific_variance` 与 `factor_covariance`：利用 32 个互斥行业列正交性，将 `N×42` 结构回归精确压缩为「32 个行业均值 + 窄矩阵 `N×9` QR → `41×41` 小 SVD」，彻底避免每日 `N×42` 全量 SVD，并保持零秩亏误差。
+  - **P-045（缓存并行压缩写入与零拷贝链式复权）**：`ashare.risk.cache.ModelCache` 使用多线程后台编码与无压缩/快压切换、零拷贝 `_prefix_chain` 消除全量数组重复拷贝。
 
 ## 配对实测（真实 `data/cn`，`N=5,929` 股、`K=42` 因子，Apple M5 Pro）
 

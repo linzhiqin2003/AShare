@@ -662,6 +662,50 @@ fn affordable(
     q
 }
 
+/// Closing statistics that can be accumulated in chronological order. Keep the
+/// return plane for the second pass of the existing sample-variance calculation.
+#[derive(Clone)]
+struct SummaryClose {
+    cash: f64,
+    peak: f64,
+    max_drawdown: f64,
+    return_sum: f64,
+}
+
+impl SummaryClose {
+    fn new(initial_cash: f64) -> Self {
+        Self {
+            cash: initial_cash,
+            peak: 1.0,
+            max_drawdown: 0.0,
+            return_sum: std::iter::empty::<f64>().sum(),
+        }
+    }
+
+    #[inline]
+    fn observe(&mut self, cash: f64, unit: f64, ret: f64) {
+        self.cash = cash;
+        self.return_sum += ret;
+        if unit > self.peak {
+            self.peak = unit;
+        } else {
+            let drawdown = 1.0 - unit / self.peak;
+            if drawdown > self.max_drawdown {
+                self.max_drawdown = drawdown;
+            }
+        }
+    }
+}
+
+#[inline]
+fn nav(equity: f64, initial_cash: f64, unit: f64) -> f64 {
+    if initial_cash == 0.0 {
+        unit
+    } else {
+        equity / initial_cash
+    }
+}
+
 pub fn run(m: &Market<'_>, targets: &Targets<'_>, s: &Settings<'_>) -> Output {
     let track = s.rules.is_some() || !targets.limits.is_empty();
     let fut = m.futures.is_some();
@@ -1072,6 +1116,7 @@ pub struct Row<'a> {
 #[derive(Clone)]
 pub struct Core {
     pub out: Output,
+    summary: Option<SummaryClose>,
     pending: Vec<(usize, f64)>,
     commands: Vec<(usize, f64)>,
     orders: Vec<(usize, f64, Quote)>,
@@ -1106,6 +1151,7 @@ impl Core {
         record_positions: bool,
     ) -> Core {
         Core {
+            summary: None,
             out: Output {
                 wallet: m
                     .futures
@@ -2150,39 +2196,36 @@ impl Core {
                 out.counts[29] += 1;
             }
         }
-        for (k, v) in [
-            (
-                0,
-                if s.scalars[5] == 0.0 {
-                    *unit
-                } else {
-                    equity / s.scalars[5]
-                },
-            ),
-            (1, st.cash),
-            (14, interest),
-            (15, ret),
-            (16, *unit),
-            (17, long),
-            (18, short),
-            (20, financing),
-            (
-                21,
-                if equity > 0.0 {
-                    required / equity
-                } else if required > 0.0 {
-                    f64::INFINITY
-                } else {
-                    0.0
-                },
-            ),
-            (22, if *call { 1.0 } else { 0.0 }),
-            (23, equity),
-        ] {
-            out.set_daily(k, m.t, day, v);
-        }
-        if FUT {
-            out.set_daily(27, m.t, day, closing_fm);
+        out.set_daily(15, m.t, day, ret);
+        if let Some(summary) = &mut self.summary {
+            summary.observe(st.cash, *unit, ret);
+        } else {
+            for (k, v) in [
+                (0, nav(equity, s.scalars[5], *unit)),
+                (1, st.cash),
+                (14, interest),
+                (16, *unit),
+                (17, long),
+                (18, short),
+                (20, financing),
+                (
+                    21,
+                    if equity > 0.0 {
+                        required / equity
+                    } else if required > 0.0 {
+                        f64::INFINITY
+                    } else {
+                        0.0
+                    },
+                ),
+                (22, if *call { 1.0 } else { 0.0 }),
+                (23, equity),
+            ] {
+                out.set_daily(k, m.t, day, v);
+            }
+            if FUT {
+                out.set_daily(27, m.t, day, closing_fm);
+            }
         }
         if (out.written_daily & (1u64 << 2)) != 0 {
             let raw_turn = out.daily[2 * m.t + day];
@@ -2634,6 +2677,7 @@ pub fn run_batch_summary(
         let summarize_one =
             |sc: &mut RunScratch, idx: usize| -> Result<([f64; 16], Vec<i64>), String> {
                 sc.reset(m, &s_summary, any_track);
+                sc.core.summary = Some(SummaryClose::new(s.scalars[5]));
                 run_into_scratch(m, &targets[idx], &s_summary, sc, None);
                 let o = &mut sc.core.out;
                 if let Some(err) = o.error.take() {
@@ -2647,54 +2691,30 @@ pub fn run_batch_summary(
                         o.daily[plane * t..(plane + 1) * t].iter().sum()
                     }
                 };
-                let (f_nav, f_unav, f_eq, f_cash, mdd, r_mean, r_std) = if t > 0 {
-                    let nav_row = &o.daily[..t];
-                    let unav_row = &o.daily[16 * t..17 * t];
-                    let ret_row = &o.daily[15 * t..16 * t];
-                    let mut peak = 1.0f64;
-                    let mut dd = 0.0f64;
-                    for &u in unav_row {
-                        if u > peak {
-                            peak = u;
-                        }
-                        if peak > 0.0 {
-                            let cur = 1.0 - u / peak;
-                            if cur > dd {
-                                dd = cur;
-                            }
-                        }
-                    }
-                    let mean = if (w & (1u64 << 15)) == 0 {
-                        0.0
-                    } else {
-                        ret_row.iter().sum::<f64>() / t as f64
-                    };
-                    let std = if t > 1 && (w & (1u64 << 15)) != 0 {
-                        let var: f64 = ret_row.iter().map(|&r| (r - mean) * (r - mean)).sum();
-                        (var / (t - 1) as f64).sqrt()
-                    } else {
-                        0.0
-                    };
-                    (
-                        nav_row[t - 1],
-                        unav_row[t - 1],
-                        o.daily[23 * t + t - 1],
-                        o.daily[t + t - 1],
-                        dd,
-                        mean,
-                        std,
-                    )
+                let close = sc.core.summary.as_ref().unwrap();
+                let has_returns = (w & (1u64 << 15)) != 0;
+                let mean = if has_returns {
+                    close.return_sum / t as f64
                 } else {
-                    (1.0, 1.0, s.scalars[5], s.scalars[5], 0.0, 0.0, 0.0)
+                    0.0
+                };
+                let std = if has_returns && t > 1 {
+                    let var: f64 = o.daily[15 * t..16 * t]
+                        .iter()
+                        .map(|&r| (r - mean) * (r - mean))
+                        .sum();
+                    (var / (t - 1) as f64).sqrt()
+                } else {
+                    0.0
                 };
                 let vals = [
-                    f_nav,
-                    f_unav,
-                    f_eq,
-                    f_cash,
-                    mdd,
-                    r_mean,
-                    r_std,
+                    nav(sc.core.previous, s.scalars[5], sc.core.unit),
+                    sc.core.unit,
+                    sc.core.previous,
+                    close.cash,
+                    close.max_drawdown,
+                    mean,
+                    std,
                     plane_sum(2),
                     plane_sum(3),
                     plane_sum(4),
@@ -3041,6 +3061,7 @@ impl Stepper {
     pub fn new_empty() -> Stepper {
         Stepper {
             core: Core {
+                summary: None,
                 out: Output {
                     wallet: None,
                     daily: Vec::new(),

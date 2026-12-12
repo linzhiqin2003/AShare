@@ -1,4 +1,4 @@
-# P-038 `panelbt` 持仓记录解耦与零拷贝列式 `TradesTable`
+# P-040 `panelbt` 持仓记录解耦与零拷贝列式 `TradesTable`
 
 - 提交：`208e780`（合入 `6e37e32`，基于 `5d11cfb`）。
 - 手段：消除 Python 逐笔对象装箱与强制持仓矩阵分配。

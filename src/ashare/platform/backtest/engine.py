@@ -186,6 +186,17 @@ def shared_context(panel, board=False):
     return cache
 
 
+def window_market(view, trade_at, markets):
+    """每个研究窗口仅保留最近一次的成交价口径，行情随工作进程的面板一起释放。"""
+    key = (view.start, view.stop)
+    cached = markets.get(key)
+    if cached is None or cached[0] != trade_at:
+        market = panelbt.Market(**market_inputs(view, trade_at, sparse_actions=True))
+        markets[key] = (trade_at, market)
+        return market
+    return cached[1]
+
+
 def run_window(panel, alpha, settings, window, context):
     """一个窗口的完整回测，返回 (panelbt 结果, 行情, 目标, 报告数据)。"""
     dates = np.asarray(panel.dates)
@@ -199,9 +210,7 @@ def run_window(panel, alpha, settings, window, context):
     targets = build_targets(
         np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
     )
-    market = panelbt.Market(
-        **market_inputs(view, settings["trade_at"], sparse_actions=True)
-    )
+    market = window_market(view, settings["trade_at"], context["markets"])
     symbols = np.asarray(panel.symbols)
     window_dates = iso_dates(view.dates)
     costs = ASHARE.costs(
@@ -426,6 +435,7 @@ def run_backtest(
     names = shared["names"]
     context = dict(
         data=panel.data,
+        markets=shared.setdefault("backtest_markets", {}),
         names=names,
         industry_names=shared["industry_names"],
         benchmark=settings.get("benchmark"),

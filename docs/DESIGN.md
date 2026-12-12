@@ -24,6 +24,7 @@ tab 身份由浏览器保存并幂等恢复，数量不受进程预算限制；�
 结果以 SQLite WAL 记录条目及试验，以每次试验一个 NPZ 保存原始 float64 序列。
 前端传输采用按列打包的 float32 序列；计算和存档精度不降低。运行进度以有序 SSE 续传。
 服务只监听回环地址，校验 Host 和写请求 Origin；视觉遵循用户指定的第二版亮色设计稿。
+组合回测工作进程按面板版本和窗口复用已校验行情。每个窗口只保留最近一次成交价口径，账户、费用和选股目标仍由各策略独立构造。
 具体接口、语法、取舍和性能验证见 `docs/PLATFORM.md`。
 
 第五轮增加 `rebalance=1`（逐 N 个信号日、下一日成交），非调仓日保持实际固定权重，验证窗口
@@ -130,6 +131,8 @@ targets = bt.Targets.from_dense(weights)       # 稀疏的目标权重
 result = bt.run(market, targets, costs, config)
 results = bt.run_batch(market, [targets_1, targets_2, ...], costs, config, threads=0)
 ```
+
+`run_batch_summary` 在逐日结算时更新最大回撤和收益合计，只返回各策略的摘要。样本标准差使用同一份日收益按原顺序做第二遍计算，以保持既有数值结果。
 
 目标权重用稀疏结构传入：调仓日下标、每个调仓日的（列号，权重）列表。原因是批量回测时，一千组稠密的 T×N 权重矩阵放不进内存。`Targets.from_dense` 约定：整行 NaN 表示当日不调仓，其余行里的 NaN 当作 0。支持 `kind="shares"` 直接给目标股数。负目标需要 `Config(margin=MarginModel(allow_short=True, ...))`；只做多现金账户仍拒绝负目标和权重和超过 1 的计划。
 
@@ -727,10 +730,10 @@ NumPy ufunc 批量计算，保留所用数学库的逐位结果，其余逐日�
 
 在保持既有回测、快照与因子挖掘摘要逐位不变的前提下，补齐四项关键性能与工程原语（详细实测见 `docs/PERF_LOG.md`）：
 
-1. **持仓与成交明细解耦 + 零拷贝列式 `TradesTable`（P-038）**：`Config.record_positions: bool | None = None`（默认 `None` 跟随 `record_trades`）；仅需成交明细时设 `record_trades=True, record_positions=False`，彻底省掉 `T×N` 持仓矩阵分配（4,846×5,929 省 230 MB）。Rust 侧直接返回 10 列只读 NumPy 数组封装为实现 `Sequence[Trade]` 的 `TradesTable`（按需惰性装箱 `Trade`、零拷贝切片、`to_npz` v2 列式直存且兼容读取 v1 JSON）。
-2. **期货组合原生 Rust 换月驱动（P-039）**：`crates/panelbt-core/src/futures_portfolio.rs` 直接在 Rust 内驱动 `Stepper`（释放 GIL、免探针直读当日 `expiries` 处理强平+结束行、Rayon 共享换月日程批量并行），经 `FuturesBook.simulate_products` / `simulate_products_batch` 暴露并接入 `ashare.backtest.futures_step` / `FuturesPortfolio.run_batch`；Python `simulate_reference` 保留供 `trace` 跟踪与逐位对拍。
-3. **稀疏 `CorporateActions` 与旁路索引（P-040）**：`panelbt.CorporateActions(days, cols, split, cash_div, shape)` 与 Rust `extract_actions` / `action_index` 替代全市场稠密 `np.where` 拷贝（4,846×5,929 从 460 MB 降至 1.7 MB），`Market.split`/`cash_div` 保留惰性兼容视图与旧版 `PBTSTEP2/3/4` 快照零物化兼容；`ashare.data.panel.build` 同步原子发布 `corporate_actions.npz` 旁路文件，`market_from_panel` 与 `Data.panel` 直接切片重映射、不加载稠密公司行为矩阵。
-4. **风险模型全量重建 Rust 管线（P-041..043）**：`crates/portopt-core` 新增批量滚动描述符 `RollingDescriptors`、批量风格暴露 `exposures_batch`、行主序增量特质矩 `SpecificMoments`、正交行业压缩 SVD 特质方差 `specific_variance` 与因子协方差 `factor_covariance`，结合 `ModelCache` 后台并行写入与零拷贝 `_prefix_chain`，端到端全历史 A 股风险模型重建由 ~150 s 级压进 ~20 s 级（机器精度一致）。
+1. **持仓与成交明细解耦 + 零拷贝列式 `TradesTable`（P-040）**：`Config.record_positions: bool | None = None`（默认 `None` 跟随 `record_trades`）；仅需成交明细时设 `record_trades=True, record_positions=False`，彻底省掉 `T×N` 持仓矩阵分配（4,846×5,929 省 230 MB）。Rust 侧直接返回 10 列只读 NumPy 数组封装为实现 `Sequence[Trade]` 的 `TradesTable`（按需惰性装箱 `Trade`、零拷贝切片、`to_npz` v2 列式直存且兼容读取 v1 JSON）。
+2. **期货组合原生 Rust 换月驱动（P-041）**：`crates/panelbt-core/src/futures_portfolio.rs` 直接在 Rust 内驱动 `Stepper`（释放 GIL、免探针直读当日 `expiries` 处理强平+结束行、Rayon 共享换月日程批量并行），经 `FuturesBook.simulate_products` / `simulate_products_batch` 暴露并接入 `ashare.backtest.futures_step` / `FuturesPortfolio.run_batch`；Python `simulate_reference` 保留供 `trace` 跟踪与逐位对拍。
+3. **稀疏 `CorporateActions` 与旁路索引（P-042）**：`panelbt.CorporateActions(days, cols, split, cash_div, shape)` 与 Rust `extract_actions` / `action_index` 替代全市场稠密 `np.where` 拷贝（4,846×5,929 从 460 MB 降至 1.7 MB），`Market.split`/`cash_div` 保留惰性兼容视图与旧版 `PBTSTEP2/3/4` 快照零物化兼容；`ashare.data.panel.build` 同步原子发布 `corporate_actions.npz` 旁路文件，`market_from_panel` 与 `Data.panel` 直接切片重映射、不加载稠密公司行为矩阵。
+4. **风险模型全量重建 Rust 管线（P-043..045）**：`crates/portopt-core` 新增批量滚动描述符 `RollingDescriptors`、批量风格暴露 `exposures_batch`、行主序增量特质矩 `SpecificMoments`、正交行业压缩 SVD 特质方差 `specific_variance` 与因子协方差 `factor_covariance`，结合 `ModelCache` 后台并行写入与零拷贝 `_prefix_chain`，端到端全历史 A 股风险模型重建由 ~150 s 级压进 ~20 s 级（机器精度一致）。
 
 ## 5. panelops：因子算子
 
