@@ -541,6 +541,7 @@ def build_tearsheet(
     tptr = np.asarray(targets.indptr, dtype=np.int64)
     tcols = np.asarray(targets.cols, dtype=np.int64)
     rebalances = []
+    col_by_symbol: dict[str, int] = {}
     for k, d in enumerate(tdays):
         d = int(d)
         if d <= 0 or d >= T:
@@ -569,7 +570,8 @@ def build_tearsheet(
         later = set()
         for dd in range(d + 1, nxt):
             later |= trade_cols_by_day.get(dd, set())
-        idx = {s: i for i, s in enumerate(symbols)} if unfilled else {}
+        if unfilled and not col_by_symbol:
+            col_by_symbol = {s: i for i, s in enumerate(symbols)}
         counts = {"limit_up": 0, "limit_down": 0, "suspended": 0}
         for u in unfilled:
             counts[u["reason"]] += 1
@@ -589,7 +591,7 @@ def build_tearsheet(
                 "unfilled_by_reason": counts,
                 "unfilled_detail": unfilled,
                 "unfilled_filled_before_next_rebalance": sum(
-                    1 for u in unfilled if idx[u["symbol"]] in later
+                    1 for u in unfilled if col_by_symbol[u["symbol"]] in later
                 ),
                 "blocked_buy_days": int(blocked_buy[d:nxt].sum()),
                 "blocked_sell_days": int(blocked_sell[d:nxt].sum()),

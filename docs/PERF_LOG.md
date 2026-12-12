@@ -202,3 +202,9 @@
 databento 依赖跳过；Rust fmt、clippy、test 及 Ruff 全部通过。未新增跳过或放宽断言。
 完整报告与复跑方法见 [GROUPBT_PERF_REPORT.md](GROUPBT_PERF_REPORT.md) 和
 [bench/groupbt/README.md](../bench/groupbt/README.md)。真实数值仅保存在忽略的 `.cache/`。
+
+## 回测报告复用股票代码到行情列号的索引（2026-12-12）
+
+`build_tearsheet` 在首次遇到未成交明细时建立索引，供本报告的所有调仓日查询后续成交。如果整份报告没有未成交明细，就无需建表。
+
+以 `5d11cfb` 为基线，在 2025 年全 A 股窗口按日选 100 只股票，243 个交易日、5,929 只证券、242 次调仓。对同一份回测结果交替运行新旧报告函数 8 对，建表次数由 241 次降为 1 次，报告生成耗时中位数由 223.33 ms 降为 98.21 ms（减少 56.0%）。完整报告序列化后的 JSON 逐字节一致。计时范围仅含 `build_tearsheet`。
