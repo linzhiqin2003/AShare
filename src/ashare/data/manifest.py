@@ -1,5 +1,6 @@
 """SQLite 事务清单；旧 JSON 原样保留，迁移与每次提交均可崩溃恢复。"""
 
+import hashlib
 import json
 import os
 import shutil
@@ -253,6 +254,19 @@ class Manifest:
                 None,
             )
 
+    def revision_hash(self, relative):
+        """曾被有效清单引用的不可变文件。旧库未记录时交给写者核对原始值。"""
+        with self.guard:
+            if not self.db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='revision_hashes'"
+            ).fetchone():
+                return None
+            row = self.db.execute(
+                "SELECT digest FROM revision_hashes WHERE path_hash=?",
+                (hashlib.sha256(relative.encode()).digest(),),
+            ).fetchone()
+            return row[0] if row else None
+
     def put(self, key, changes):
         if self.readonly:
             raise PermissionError("只读数据句柄不能修改清单")
@@ -264,7 +278,26 @@ class Manifest:
                 row = self.db.execute(
                     "SELECT rowid, body FROM partitions WHERE key=?", (key,)
                 ).fetchone()
-                entry = {**(json.loads(row[1]) if row else {}), **changes}
+                before = json.loads(row[1]) if row else {}
+                entry = {**before, **changes}
+                if (
+                    before.get("file")
+                    and before.get("file_hash")
+                    and before["file"] != entry.get("file")
+                ):
+                    # 仅修订切换时记录，和当前清单在同一事务中提交。
+                    self.db.execute(
+                        "CREATE TABLE IF NOT EXISTS revision_hashes "
+                        "(path_hash BLOB PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
+                    )
+                    self.db.execute(
+                        "INSERT INTO revision_hashes VALUES (?, ?) ON CONFLICT(path_hash) "
+                        "DO UPDATE SET digest=excluded.digest WHERE digest!=excluded.digest",
+                        (
+                            hashlib.sha256(before["file"].encode()).digest(),
+                            before["file_hash"],
+                        ),
+                    )
                 self.db.execute(
                     "INSERT OR REPLACE INTO partitions VALUES (?, ?)",
                     (key, json.dumps(entry, ensure_ascii=False)),

@@ -7,8 +7,13 @@ from contextlib import contextmanager
 def lock(path, *, shared=False, blocking=True):
     import fcntl
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
+    # 加锁只用文件描述符。正常路径不创建文本缓冲，也不重复创建目录。
+    try:
+        stream = path.open("ab", buffering=0)
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = path.open("ab", buffering=0)
+    with stream:
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         fcntl.flock(stream, mode | (0 if blocking else fcntl.LOCK_NB))
         yield
