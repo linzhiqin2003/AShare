@@ -149,7 +149,7 @@ def _memory(args, embedder=None):
     return Memory(path, tag=tag, embedder=embedder)
 
 
-def main(argv=None, client=None, out=None, embedder=None):
+def main(argv=None, client=None, out=None, embedder=None, on_result=None):
     from ..search import mine
     from ..space import Space
     from .strategy import LLMResearch
@@ -172,6 +172,8 @@ def main(argv=None, client=None, out=None, embedder=None):
     )
     result = mine(panel, split=split, space=space, strategy=strategy, root=args.root,
                   screen=args.screen, screen_t=args.screen_t, **extra)  # fmt: skip
+    if on_result is not None:
+        on_result(result)
     run = strategy.last_run or {}
     print(result.text(top=args.top), file=out)
     print(

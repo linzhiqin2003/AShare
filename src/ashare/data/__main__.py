@@ -6,6 +6,7 @@ import json
 import logging
 from datetime import date, timedelta
 
+from . import oss_sync
 from .catalog import DATASETS, FUND_DATASETS, FUTURES_DATASETS
 from .maintenance import collect_garbage, disk_usage
 from .panel import build
@@ -15,7 +16,7 @@ from .sync import sync
 from .verify import verify
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root")
     parser.add_argument("--market", default="cn")
@@ -124,7 +125,26 @@ def main():
     confirm.add_argument("--reason", required=True)
     export = commands.add_parser("export-manifest")
     export.add_argument("path", help="导出兼容旧清单，覆盖前请自行保留迁移前文件")
-    args = parser.parse_args()
+    oss = commands.add_parser("oss", help="阿里云 OSS 共享行情同步")
+    oss_sync.add_arguments(oss, command_dest="oss_command", root_dest="oss_root")
+    args = parser.parse_args(argv)
+    if args.command == "oss":
+        oss_argv = [args.oss_command]
+        if args.bucket is not None:
+            oss_argv.extend(["--bucket", args.bucket])
+        if args.scope != "panels":
+            oss_argv.extend(["--scope", args.scope])
+        root_val = args.oss_root if args.oss_root is not None else args.root
+        if root_val is not None:
+            oss_argv.extend(["--root", str(root_val)])
+        if args.profile is not None:
+            oss_argv.extend(["--profile", args.profile])
+        oss_argv.extend(["--jobs", str(args.jobs)])
+        if args.dry_run:
+            oss_argv.append("--dry-run")
+        if args.ossutil != "ossutil":
+            oss_argv.extend(["--ossutil", args.ossutil])
+        return oss_sync.main(oss_argv)
     # 港股、美股只走 *-overseas 子命令（另可用 status、confirm-partition）：A 股和期货的子命令
     # 不认识港美股数据集，在 <root>/hk 上跑会把 A 股数据写进港股根。
     if args.market != "cn" and args.command not in (
@@ -347,4 +367,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
