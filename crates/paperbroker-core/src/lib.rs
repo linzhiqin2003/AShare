@@ -361,8 +361,12 @@ pub struct State {
     pub settled_day: i32,
     pub quote_received: Vec<i64>,
 }
+mod output;
+pub use output::AccountSnapshot;
+
 #[derive(Clone)]
 struct OutputQueue {
+    wide: bool,
     day: i32,
     pending: Vec<Value>,
 }
@@ -458,13 +462,17 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             events: OutputQueue {
                 day,
                 pending: vec![],
+                wide: false,
             },
         }
     }
     pub fn dump(&self) -> String {
         serde_json::to_string(&self.state).expect("integer state")
     }
+    /// Return events as Value objects. See account() for the wide-integer convention.
+    /// Use drain_json() to retain JSON integers over the full valuation range.
     pub fn drain(&mut self) -> Vec<Value> {
+        self.events.wide = false;
         std::mem::take(&mut self.events.pending)
     }
     /// Marked value and total equity, in exact ledger units.
@@ -479,13 +487,10 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         let equity = self.state.cash as i128 + self.state.frozen as i128 + market_value;
         (market_value, equity)
     }
+    /// Return a legacy Value. Amounts outside the supported Number range are
+    /// exact decimal strings. Serialize account_snapshot() for JSON integers.
     pub fn account(&self) -> Value {
-        let (market_value, equity) = self.valuation();
-        let mut account = json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":equity,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase});
-        if self.state.config.dividend_tax_ppm != 0 {
-            account["dividend_tax"] = json!(self.state.dividend_tax);
-        }
-        account
+        self.account_snapshot().into_value()
     }
     fn emit(&mut self, event: Value) {
         self.state.event_sequence += 1;
@@ -673,7 +678,12 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 }
                 self.state.settled_day = day;
                 self.changed(None);
-                self.emit(json!({"type":"settled","time":self.state.time,"day":day,"account":self.account()}));
+                let account = self.account();
+                self.events.wide |=
+                    account["equity"].is_string() || account["market_value"].is_string();
+                let mut event = json!({"type":"settled", "time":self.state.time, "day":day});
+                event["account"] = account;
+                self.emit(event);
             }
         }
     }

@@ -24,6 +24,8 @@ broker.session(0, 20261111, "continuous")
 - 状态机可跨平台；持久化实现目前依赖 POSIX 文件锁和目录 fsync，Windows 持久化尚未验证。
 - `paperbroker.replay` 合并录制行情与订单脚本。`reference.py` 是不调用 Rust 的直白参考实现；包内测试全部为合成数据。
 
+市值和权益按 128 位整数计算。Python 端返回整数。Rust 可用 `Engine::valuation()` 直接取得数值，或序列化 `account_snapshot()`、调用 `drain_json()` 取得 JSON 整数。旧 Rust 接口 `account()` 与 `drain()` 返回的 `serde_json::Value` 若装不下某个整数，该字段返回精确的十进制字符串。
+
 从源码安装用 `pip install .`，或 `maturin develop --release`。maturin 源码分发包包含纯 Rust 内核，不依赖 ashare、panelbt 或 panelops。
 
 当前状态、WAL 和快照协议为 version 3（行情列结构仍为 version 2）：生产行情用 `feed(quotes, received_at=接收毫秒)`，行情时间不代替本机事件时间；行情日期必须匹配交易日。下单前后跨越的成交量区间不用于该订单，先建立下单后的基线。集合竞价同样检查封板锁定。收盘后日线可修订最终估值，绝不撮合。
