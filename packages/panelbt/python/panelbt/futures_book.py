@@ -57,8 +57,8 @@ class FuturesAccount:
             raise ValueError("margin_scale/margin_add: margin would be zero")
 
 
-def _panel(value, shape, name, *, dtype=np.float64, allow_none=False):
-    """Broadcast a scalar, (1, N), (T, 1) or T×N input to a fresh T×N array."""
+def _panel(value, shape, name, *, dtype=np.float64, allow_none=False, copy=True):
+    """Broadcast to T×N. Only short-lived readers may use the read-only view."""
     if value is None:
         if allow_none:
             return None
@@ -73,7 +73,8 @@ def _panel(value, shape, name, *, dtype=np.float64, allow_none=False):
         a = a.reshape(1, 1)
     if a.ndim != 2 or a.shape[0] not in (1, t) or a.shape[1] not in (1, n):
         raise ValueError(f"{name}: expected a scalar, (1, N), (T, 1) or T×N")
-    return np.array(np.broadcast_to(a, shape), dtype=dtype)
+    view = np.broadcast_to(a, shape)
+    return np.array(view, dtype=dtype) if copy else view
 
 
 def _vector(value, n, name, dtype):
@@ -215,17 +216,18 @@ class FuturesBook:
         # Checked whatever `validate` says: a nonpositive price does not make
         # the run slower but wrong (negative collateral, no margin call).
         close_panel = _panel(close, shape, "close")
+        open_panel = _panel(open, shape, "open", allow_none=True)
         for name, panel in (
             ("settlement", settle),
             ("exec_price", price),
             ("close", close_panel),
-            ("open", None if open is None else _panel(open, shape, "open")),
+            ("open", open_panel),
         ):
             if panel is None:
                 continue
             bad = future[None, :] & np.isfinite(panel) & (panel <= 0)
             if bad.any():
-                r, c = map(int, np.argwhere(bad)[0])
+                r, c = divmod(int(np.argmax(bad)), n)
                 raise ValueError(
                     f"{name}: zero or negative futures prices are not supported "
                     f"(row {r}, column {c}); negative prices such as WTI on "
@@ -235,9 +237,12 @@ class FuturesBook:
         tradable = (
             np.isfinite(price)
             if tradable is None
-            else _panel(tradable, shape, "tradable", dtype=bool) & np.isfinite(price)
+            else _panel(tradable, shape, "tradable", dtype=bool, copy=False)
+            & np.isfinite(price)
         )
+        del bad
         filled = _ffill(settle)
+        del settle
         for j in np.flatnonzero(future):
             valid = np.isfinite(filled[:, j])
             if not valid.any():
@@ -252,7 +257,7 @@ class FuturesBook:
         window = future[None, :] & (rows >= start[None, :]) & (rows <= end[None, :])
 
         def rate(value, name):
-            a = _panel(value, shape, name)
+            a = _panel(value, shape, name, copy=False)
             bad = ~np.isfinite(a) & window
             if bad.any():
                 if isinstance(missing, str) and missing == "previous":
@@ -265,14 +270,17 @@ class FuturesBook:
                     )
                 bad = ~np.isfinite(a) & window
                 if bad.any():
-                    cols = sorted(set(np.nonzero(bad)[1].tolist()))[:10]
+                    cols = np.flatnonzero(bad.any(axis=0))[:10].tolist()
                     raise ValueError(
                         f"{name}: missing values inside the trading window of "
                         f"columns {cols}; pass missing='previous' or a fill value"
                     )
-            if np.any(a[window] < 0):
+            # Mask once, before checking signs, so off-window entries are
+            # ignored without gathering every active cell into a second array.
+            a = np.where(window, a, 0.0)
+            if np.any(a < 0):
                 raise ValueError(f"{name}: expected nonnegative values")
-            return np.where(window, a, 0.0)
+            return a
 
         margin = rate(margin_rate, "margin_rate")
         margin = np.where(
@@ -280,9 +288,11 @@ class FuturesBook:
         )
         fee = rate(fee_rate, "fee_rate") * account.fee_scale
         fee_fixed = rate(fee_per_contract, "fee_per_contract") * account.fee_scale
-        slip = _panel(costs.slippage, shape, "costs.slippage")
-        d_rate = _panel(delivery_fee_rate, shape, "delivery_fee_rate")
-        d_fixed = _panel(delivery_fee_per_contract, shape, "delivery_fee_per_contract")
+        slip = _panel(costs.slippage, shape, "costs.slippage", copy=False)
+        d_rate = _panel(delivery_fee_rate, shape, "delivery_fee_rate", copy=False)
+        d_fixed = _panel(
+            delivery_fee_per_contract, shape, "delivery_fee_per_contract", copy=False
+        )
 
         # The fee charged on the end row: delivery fee when a cash-settled
         # contract reaches its own expiry, otherwise a forced close.
@@ -306,28 +316,34 @@ class FuturesBook:
             (no_sell, can_sell, "no_sell"),
         ):
             if mask is not None:
-                target &= ~_panel(mask, shape, name, dtype=bool)
+                target &= ~_panel(mask, shape, name, dtype=bool, copy=False)
         with np.errstate(invalid="ignore"):
             if limit_up is not None:
-                can_buy &= ~(price >= _panel(limit_up, shape, "limit_up"))
+                can_buy &= ~(price >= _panel(limit_up, shape, "limit_up", copy=False))
             if limit_down is not None:
-                can_sell &= ~(price <= _panel(limit_down, shape, "limit_down"))
+                can_sell &= ~(
+                    price <= _panel(limit_down, shape, "limit_down", copy=False)
+                )
         self.locked_up = np.zeros(shape, bool)
         self.locked_down = np.zeros(shape, bool)
         if infer_locked:
-            bars = [open, high, low, volume]
-            if any(b is None for b in bars):
+            if any(b is None for b in (open_panel, high, low, volume)):
                 raise ValueError("infer_locked: needs open, high, low and volume")
-            o, h, lo, v = (
-                _panel(b, shape, k) for b, k in zip(bars, "ohlv", strict=True)
-            )
+            # Keep the original validation order and field names.
+            high_panel = _panel(high, shape, "h")
+            low_panel = _panel(low, shape, "l")
+            volume_panel = _panel(volume, shape, "v")
             with np.errstate(invalid="ignore"):
-                one_price = (o == h) & (h == lo) & (v > 0) & future[None, :]
-                previous = np.full(shape, np.nan)
-                previous[1:] = filled[:-1]
-                started = rows > start[None, :]
-                self.locked_up = one_price & started & (o > previous)
-                self.locked_down = one_price & started & (o < previous)
+                one_price = (
+                    (open_panel == high_panel)
+                    & (high_panel == low_panel)
+                    & (volume_panel > 0)
+                    & future[None, :]
+                )
+                one_price &= rows > start[None, :]
+                self.locked_up[1:] = one_price[1:] & (open_panel[1:] > filled[:-1])
+                self.locked_down[1:] = one_price[1:] & (open_panel[1:] < filled[:-1])
+                del one_price
             can_buy &= ~self.locked_up
             can_sell &= ~self.locked_down
 
@@ -343,21 +359,25 @@ class FuturesBook:
             delivery_fee_per_contract=delivery_fixed,
         )
         extra = dict(market_extra or {})
-        bars = {
-            k: _panel(v, shape, k, allow_none=True)
-            for k, v in (("open", open), ("high", high), ("low", low))
-        }
+        if not infer_locked:
+            high_panel = _panel(high, shape, "high", allow_none=True)
+            low_panel = _panel(low, shape, "low", allow_none=True)
+            volume_panel = _panel(volume, shape, "volume", allow_none=True)
+        if volume_panel is not None:
+            # The panel is ours. Normalize only after testing the original
+            # volume when inferring a locked bar.
+            np.nan_to_num(volume_panel, copy=False)
         self.market = Market(
             exec_price=np.where(tradable, price, np.nan),
-            close=_panel(close, shape, "close"),
+            close=close_panel,
             can_buy=can_buy,
             can_sell=can_sell,
-            volume=None
-            if volume is None
-            else np.nan_to_num(_panel(volume, shape, "volume")),
+            volume=volume_panel,
             futures=futures,
             validate=validate,
-            **bars,
+            open=open_panel,
+            high=high_panel,
+            low=low_panel,
             **extra,
         )
         self.costs = costs
