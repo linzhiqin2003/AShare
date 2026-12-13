@@ -577,10 +577,11 @@ def rank_ic_many(scores, returns, *, mask=None, backend=None):
         panel(returns, "returns", shape=score.shape)
         if selected == "numpy":
             out.append(ic(score, returns, mask=mask, rank=True, backend="numpy"))
-            continue
-        if order is None:
-            order = _core.return_order(returns, mm, _THREADS)
-        out.append(_core.rank_ic_ordered(score, order, _THREADS))
+        else:
+            if order is None:
+                order = _core.return_order(returns, mm, _THREADS)
+            out.append(_core.rank_ic_ordered(score, order, _THREADS))
+        del score
     return out
 
 

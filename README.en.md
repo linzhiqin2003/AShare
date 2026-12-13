@@ -122,6 +122,8 @@ make dev      # build the Rust extensions into the workspace environment
 make check    # lint and the full test suite
 ```
 
+Run `.venv/bin/ashare help --json` to explore the [research CLI](docs/CLI.md). Use `alpha sweep` for in-sample template screening, then validate a frozen shortlist. Run `make install-cli` to install the user-level launcher.
+
 A backtest:
 
 ```python

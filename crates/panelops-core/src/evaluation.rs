@@ -197,6 +197,24 @@ pub struct ReturnOrder {
     pub n: usize,
 }
 
+#[derive(Default)]
+struct ReturnScratch {
+    pairs: Vec<(u64, u32)>,
+    radix: Vec<(u64, u32)>,
+}
+
+impl ReturnScratch {
+    fn sorted(&mut self, returns: Panel<'_>, day: usize) -> &[(u64, u32)] {
+        self.pairs.clear();
+        self.pairs.extend((0..returns.n).filter_map(|j| {
+            let y = returns.x(day * returns.n + j);
+            y.is_finite().then(|| (super::order_key(y), j as u32))
+        }));
+        super::radix_sort_pairs(&mut self.pairs, &mut self.radix);
+        &self.pairs
+    }
+}
+
 pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
     let (t, n) = (returns.t, returns.n);
     let mut order = vec![0u32; t * n];
@@ -214,22 +232,14 @@ pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
         .par_chunks_mut(n)
         .zip(tied.par_chunks_mut(n))
         .enumerate()
-        .map_init(
-            || (Vec::<(u64, u32)>::new(), Vec::<(u64, u32)>::new()),
-            |(pairs, radix), (day, (row, ties))| {
-                pairs.clear();
-                pairs.extend((0..n).filter_map(|j| {
-                    let y = returns.x(day * n + j);
-                    y.is_finite().then(|| (super::order_key(y), j as u32))
-                }));
-                super::radix_sort_pairs(pairs, radix);
-                for (k, &(key, j)) in pairs.iter().enumerate() {
-                    row[k] = j;
-                    ties[k] = k > 0 && pairs[k - 1].0 == key;
-                }
-                pairs.len() as u32
-            },
-        )
+        .map_init(ReturnScratch::default, |scratch, (day, (row, ties))| {
+            let pairs = scratch.sorted(returns, day);
+            for (k, &(key, j)) in pairs.iter().enumerate() {
+                row[k] = j;
+                ties[k] = k > 0 && pairs[k - 1].0 == key;
+            }
+            pairs.len() as u32
+        })
         .collect();
     ReturnOrder {
         order,
@@ -240,14 +250,178 @@ pub fn return_order(returns: Panel<'_>) -> ReturnOrder {
     }
 }
 
+// In a narrow row the low 15 bits fit every column, including column 32767.
+// The first word holds the full count (0..=32768), never a column or a flag.
+const TIE: u16 = 1 << 15;
+
+enum OrderStorage {
+    Packed(Vec<u16>),
+    Wide(ReturnOrder),
+}
+
+/// Opaque alternative to the public, unpacked ReturnOrder for repeated queries.
+pub struct CachedReturnOrder {
+    pub t: usize,
+    pub n: usize,
+    storage: OrderStorage,
+}
+
+impl CachedReturnOrder {
+    pub fn new(returns: Panel<'_>) -> Self {
+        let (t, n) = (returns.t, returns.n);
+        let storage = if n > usize::from(TIE) {
+            OrderStorage::Wide(return_order(returns))
+        } else {
+            let mut words = vec![0u16; t * (n + 1)];
+            words.par_chunks_mut(n + 1).enumerate().for_each_init(
+                ReturnScratch::default,
+                |scratch, (day, row)| {
+                    let pairs = scratch.sorted(returns, day);
+                    row[0] = pairs.len() as u16;
+                    for (k, &(key, j)) in pairs.iter().enumerate() {
+                        let tied = k > 0 && pairs[k - 1].0 == key;
+                        row[1 + k] = j as u16 | if tied { TIE } else { 0 };
+                    }
+                },
+            );
+            OrderStorage::Packed(words)
+        };
+        Self { t, n, storage }
+    }
+
+    pub fn rank_ic(&self, scores: &[f64]) -> Vec<f64> {
+        let n = self.n;
+        match &self.storage {
+            OrderStorage::Wide(order) => rank_ic_ordered(scores, order),
+            OrderStorage::Packed(words) => words
+                .par_chunks(n + 1)
+                .enumerate()
+                .map_init(OrderedScratch::default, |s, (day, packed)| {
+                    let row = &scores[day * n..(day + 1) * n];
+                    let order = &packed[1..1 + usize::from(packed[0])];
+                    s.rank_ic(
+                        row,
+                        order,
+                        |word| usize::from(word & !TIE),
+                        |k| order[k] & TIE != 0,
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct OrderedScratch {
-    present: Vec<bool>,
+    common: Vec<u64>,
     ry: Vec<f64>,
     x: Vec<f64>,
     y: Vec<f64>,
     ids: Vec<(u64, usize)>,
     radix: Vec<(u64, usize)>,
+}
+
+impl OrderedScratch {
+    fn rank_ic<I: Copy>(
+        &mut self,
+        row: &[f64],
+        order: &[I],
+        column: impl Fn(I) -> usize,
+        tied: impl Fn(usize) -> bool,
+    ) -> f64 {
+        if order.len() < 2 {
+            return f64::NAN;
+        }
+        // One bit per common column. Only the bitmap needs clearing between
+        // days, and sparse masks can skip groups of 64 columns at a time.
+        self.common.clear();
+        self.common.resize(row.len().div_ceil(64), 0);
+        self.ry.resize(row.len(), 0.);
+        let (mut k, mut preceding) = (0, 0usize);
+        while k < order.len() {
+            let mut end = k + 1;
+            if end == order.len() || !tied(end) {
+                let j = column(order[k]);
+                if row[j].is_finite() {
+                    preceding += 1;
+                    self.common[j / 64] |= 1 << (j % 64);
+                    self.ry[j] = preceding as f64;
+                }
+            } else {
+                end += 1;
+                while end < order.len() && tied(end) {
+                    end += 1;
+                }
+                let run = &order[k..end];
+                let members = run.iter().filter(|&&v| row[column(v)].is_finite()).count();
+                let rank = (2 * preceding + members + 1) as f64 / 2.;
+                for &v in run {
+                    let j = column(v);
+                    if row[j].is_finite() {
+                        self.common[j / 64] |= 1 << (j % 64);
+                        self.ry[j] = rank;
+                    }
+                }
+                preceding += members;
+            }
+            k = end;
+        }
+        if preceding < 2 {
+            return f64::NAN;
+        }
+        // Both stable score sorting and the final correlation use column order.
+        self.x.clear();
+        self.y.clear();
+        for (block, &bits) in self.common.iter().enumerate() {
+            let mut remaining = bits;
+            while remaining != 0 {
+                let j = block * 64 + remaining.trailing_zeros() as usize;
+                self.x.push(row[j]);
+                self.y.push(self.ry[j]);
+                remaining &= remaining - 1;
+            }
+        }
+        super::rank_in_place(&mut self.x, &mut self.ids, &mut self.radix, false);
+        super::correlation(&self.x, &self.y)
+    }
+}
+
+#[test]
+fn packed_order_capacity_and_ties() {
+    for n in [0, 1, 5929, 32768, 32769] {
+        let mut y = vec![0.; 2 * n];
+        y[n..].fill(f64::NAN);
+        let panel = Panel {
+            x: &y,
+            y: &[],
+            mask: &[],
+            t: 2,
+            n,
+        };
+        let cached = CachedReturnOrder::new(panel);
+        match &cached.storage {
+            OrderStorage::Packed(words) => {
+                assert!(n <= 32768);
+                assert_eq!(std::mem::size_of_val(words.as_slice()), 4 * (n + 1));
+                assert_eq!(usize::from(words[0]), n);
+                assert_eq!(words[n + 1], 0);
+                for (j, &word) in words[1..1 + n].iter().enumerate() {
+                    assert_eq!(usize::from(word & !TIE), j);
+                    assert_eq!(word & TIE != 0, j > 0);
+                }
+            }
+            OrderStorage::Wide(_) => assert!(n > 32768),
+        }
+        let scores: Vec<_> = (0..2 * n).map(|j| j as f64).collect();
+        let old = rank_ic_ordered(&scores, &return_order(panel));
+        assert!(
+            cached
+                .rank_ic(&scores)
+                .iter()
+                .zip(old)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 }
 
 /// Daily rank IC against pre-sorted returns; equals `ic(.., rank=true)` bit for bit.
@@ -262,47 +436,129 @@ pub fn rank_ic_ordered(scores: &[f64], returns: &ReturnOrder) -> Vec<f64> {
             let count = returns.counts[day] as usize;
             let order = &returns.order[day * n..day * n + count];
             let tied = &returns.tied[day * n..day * n + count];
-            s.present.clear();
-            s.present.resize(n, false);
-            s.ry.resize(n, 0.);
-            // Common columns: finite score and a ranked return (mask already applied).
-            let mut common = 0usize;
-            for &j in order {
-                let j = j as usize;
-                let keep = row[j].is_finite();
-                s.present[j] = keep;
-                common += usize::from(keep);
-            }
-            // Average ranks over runs of equal returns, counting common columns only.
-            let (mut k, mut preceding) = (0, 0usize);
-            while k < count {
-                let mut end = k + 1;
-                while end < count && tied[end] {
-                    end += 1;
-                }
-                let members = order[k..end]
-                    .iter()
-                    .filter(|&&j| s.present[j as usize])
-                    .count();
-                let rank = (2 * preceding + members + 1) as f64 / 2.;
-                for &j in &order[k..end] {
-                    s.ry[j as usize] = rank;
-                }
-                preceding += members;
-                k = end;
-            }
-            s.x.clear();
-            s.y.clear();
-            if common > 0 {
-                for (j, &value) in row.iter().enumerate() {
-                    if s.present[j] {
-                        s.x.push(value);
-                        s.y.push(s.ry[j]);
-                    }
-                }
-                super::rank_in_place(&mut s.x, &mut s.ids, &mut s.radix, false);
-            }
-            super::correlation(&s.x, &s.y)
+            s.rank_ic(row, order, |j| j as usize, |k| tied[k])
         })
         .collect()
+}
+
+/// A conservative, vectorizable check for NumPy-compatible warning handling.
+/// Within these bounds products are in [2^-480, 2^480] and positive quotients
+/// in [2^-960, 2^960]. Quiet NaNs propagate. Zero times infinity and signaling
+/// NaNs must take the caller's original exception path, even on masked rows.
+pub fn bounded_scales(values: &[f64], scales: &[f64]) -> bool {
+    const LO: u64 = (1023 - 240) << 52;
+    const HI: u64 = (1023 + 240) << 52;
+    const INF: u64 = f64::INFINITY.to_bits();
+    const QUIET: u64 = 0x7ff8_0000_0000_0000;
+    let safe = |bits: u64, other: u64| {
+        (bits.wrapping_sub(LO) <= HI - LO)
+            | (bits >= QUIET)
+            | (bits == INF)
+            | ((bits == 0) & (other != INF))
+    };
+    let mut bad = 0;
+    for (value, scale) in values.iter().zip(scales) {
+        let a = value.abs().to_bits();
+        let b = scale.abs().to_bits();
+        bad |= u64::from(!(safe(a, b) & safe(b, a)));
+    }
+    bad == 0
+}
+
+/// Below this many pairs, one worker scans less data than scheduling a pool costs.
+pub const PARALLEL_CHANGES: usize = 16_384;
+
+/// Relative changes between aligned rows of two scaled panels. Extra rows in the
+/// second panel extend each search by the same amount. The mask spans the full
+/// timeline, with the first panel aligned to its start and the second to its end.
+pub fn forward_changes(
+    start: (&[f64], &[f64]),
+    finish: (&[f64], &[f64]),
+    mask: &[u8],
+    eligible: &[u8],
+    n: usize,
+) -> (Vec<f64>, Vec<i32>) {
+    if start.0.is_empty() {
+        return (vec![f64::NAN; mask.len()], vec![-1; mask.len()]);
+    }
+    let rows = start.0.len() / n;
+    let extra = finish.0.len() / n - rows;
+    let offset = (mask.len() - finish.0.len()) / n;
+    let mut changes = vec![0.0; mask.len()];
+    let mut ends = vec![0; mask.len()];
+    let fill_from = if extra == 0 { start.0.len() } else { 0 };
+    changes[fill_from..].fill(f64::NAN);
+    ends[fill_from..].fill(-1);
+    let scan = |first: usize, out: &mut [f64], days: &mut [i32]| {
+        let last = first + out.len() / n;
+        if extra == 0 {
+            // Write each lane exactly once. A missing exit mask is equivalent
+            // to applying the signal mask twice. Avoid branches on sparse rows.
+            let exits = if eligible.is_empty() { mask } else { eligible };
+            for (row, (out, days)) in out.chunks_mut(n).zip(days.chunks_mut(n)).enumerate() {
+                let i = (first + row) * n;
+                let day = (first + row + offset) as i32;
+                let (x, a) = (&start.0[i..i + n], &start.1[i..i + n]);
+                let (y, b) = (&finish.0[i..i + n], &finish.1[i..i + n]);
+                let (left, right) = (&mask[i..i + n], &exits[i..i + n]);
+                for col in 0..n {
+                    let base = x[col] * a[col];
+                    let price = y[col] * b[col];
+                    let valid = (left[col] != 0)
+                        & (right[col] != 0)
+                        & (base > 0.0)
+                        & base.is_finite()
+                        & (price > 0.0)
+                        & price.is_finite();
+                    let value = if valid { price } else { f64::NAN };
+                    let change = value / (if valid { base } else { 1.0 }) - 1.0;
+                    out[col] = change;
+                    days[col] = if change.is_finite() { day } else { -1 };
+                }
+            }
+            return;
+        }
+        let mut next = vec![(f64::NAN, last + extra); n];
+        for row in (first..last + extra).rev() {
+            for (col, &end_value) in finish.0[row * n..(row + 1) * n].iter().enumerate() {
+                let i = row * n + col;
+                let value = end_value * finish.1[i];
+                let valid =
+                    (eligible.is_empty() || eligible[i] != 0) && value > 0.0 && value.is_finite();
+                if valid {
+                    next[col] = (value, row);
+                }
+                let (price, day) = next[col];
+                if row >= last || day > row + extra {
+                    continue;
+                }
+                if mask[i] == 0 {
+                    continue;
+                }
+                let base = start.0[i] * start.1[i];
+                if base > 0.0 && base.is_finite() {
+                    let change = price / base - 1.0;
+                    let j = i - first * n;
+                    out[j] = change;
+                    if change.is_finite() {
+                        days[j] = (offset + day) as i32;
+                    }
+                }
+            }
+        }
+    };
+    let out = &mut changes[..start.0.len()];
+    let days = &mut ends[..start.0.len()];
+    if start.0.len() < PARALLEL_CHANGES {
+        scan(0, out, days);
+    } else {
+        // Each worker reads a trailing overlap. Keep it no larger than a block
+        // even for long searches, so total scanning is linear in input size.
+        let block = rows.div_ceil(rayon::current_num_threads()).max(extra);
+        out.par_chunks_mut(block * n)
+            .zip(days.par_chunks_mut(block * n))
+            .enumerate()
+            .for_each(|(part, (out, days))| scan(part * block, out, days));
+    }
+    (changes, ends)
 }
