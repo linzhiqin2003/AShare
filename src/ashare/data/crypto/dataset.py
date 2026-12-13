@@ -1,5 +1,6 @@
 """按月不可变面板、读取、数组、日线与截断安全的成交额排名。"""
 
+import hashlib
 import json
 
 import numpy as np
@@ -7,9 +8,10 @@ import polars as pl
 
 from ashare.paths import dataset_dir
 
+from .._ipc import update_ipc_hash
 from ..store import atomic_json, lock
 from .coverage import coverage
-from .storage import digest, encoded
+from .storage import digest, encoded, read_verified_parquet
 from .timeutil import DAY, HOUR, millis
 
 
@@ -39,11 +41,9 @@ def write_panel(
     inferred = bool(recent and recent["allow_inferred_funding"])
     # JSON 不写 NaN；原始规则中缺清算费等参数保持 null，由 C3 明确处理。
     payload = encoded(inputs)
-    import io
-
-    buf = io.BytesIO()
-    frame.write_ipc(buf)
-    version = digest(payload + buf.getvalue())
+    identity = hashlib.sha256(payload)
+    update_ipc_hash(identity, frame)
+    version = identity.hexdigest()
     folder = root / "panels" / version
     with lock(root / ".panel.lock"):
         if not (folder / "meta.json").exists():
@@ -120,9 +120,7 @@ class CryptoDataset:
         frames = []
         for filename, sha in sorted(self.meta["chunks"].items()):
             path = self.folder / filename
-            if digest(path.read_bytes()) != sha:
-                raise ValueError(f"面板分块损坏: {filename}")
-            frames.append(pl.read_parquet(path))
+            frames.append(read_verified_parquet(path, sha, f"面板分块损坏: {filename}"))
         frame = pl.concat(frames)
         if start is not None:
             frame = frame.filter(pl.col("time") >= millis(start))

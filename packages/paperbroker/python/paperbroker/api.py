@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -125,18 +126,63 @@ def native_profile(config: MarketConfig, symbol: str) -> dict:
     return asdict(profile) | dict(name=symbol, costs=native_costs(profile.costs))
 
 
+def _profiles(config: MarketConfig, symbols: Iterable[str]) -> Iterator[dict]:
+    # One template per expansion. Each output still owns both nested mappings.
+    default = None
+    for symbol in symbols:
+        if symbol in config.instruments:
+            yield native_profile(config, symbol)
+        elif default is None:
+            default = native_profile(config, symbol)
+            yield default
+        else:
+            yield default | dict(
+                name=symbol, costs=default["costs"].copy(), lots=default["lots"].copy()
+            )
+
+
 def native_config(
     config: MarketConfig, symbols: list[str], initial_cash: float
 ) -> dict:
-    settings = asdict(config) | dict(
-        costs=native_costs(config.costs),
-        symbols=len(symbols),
-        initial_cash=money(initial_cash),
-        instruments=[native_profile(config, s) for s in symbols],
+    # Avoid recursively converting the entire overrides table just to discard it.
+    base = (
+        replace(config, instruments={})
+        if type(config) is MarketConfig and config.instruments
+        else config
     )
+    settings = asdict(base)
+    settings["costs"] = native_costs(config.costs)
+    settings["symbols"] = len(symbols)
+    settings["initial_cash"] = money(initial_cash)
+    settings["instruments"] = list(_profiles(config, symbols))
     if type(config.dividend_tax_ppm) is int and config.dividend_tax_ppm == 0:
         del settings["dividend_tax_ppm"]
     return settings
+
+
+def _journal_config(
+    config: MarketConfig, initial_cash: float, path: Path
+) -> tuple[dict, list[str]]:
+    manifest = json.loads(path.read_bytes())
+    if manifest.get("version") != 3:
+        raise ValueError(
+            "unsupported journal version; use an explicit offline migration"
+        )
+    original = manifest["config"]
+
+    def stable(c: dict) -> dict:
+        return {k: v for k, v in c.items() if k not in ("symbols", "instruments")}
+
+    # Recheck every original profile, including retired symbols. Requested additions
+    # receive their own profiles only after recovery, when they can be journaled.
+    if stable(original) != stable(native_config(config, [], initial_cash)):
+        raise ValueError("journal configuration mismatch")
+    profiles = original["instruments"]
+    expected = _profiles(config, (p["name"] for p in profiles))
+    for profile, current in zip(profiles, expected, strict=True):
+        if profile != current:
+            raise ValueError("journal instrument profile mismatch")
+    return original, list(manifest["symbols"])
 
 
 class Broker:
@@ -162,30 +208,15 @@ class Broker:
         self.quote_retention_days = quote_retention_days
         requested = list(symbols)
         self.config = config or MarketConfig()
-        self.symbols = list(symbols)
-        settings = native_config(self.config, symbols, initial_cash)
-        if journal is not None and (Path(journal) / "manifest.json").exists():
-            manifest = json.loads((Path(journal) / "manifest.json").read_bytes())
-            if manifest.get("version") != 3:
-                raise ValueError(
-                    "unsupported journal version; use an explicit offline migration"
-                )
-            original = manifest["config"]
-
-            def stable(c: dict) -> dict:
-                return {
-                    k: v for k, v in c.items() if k not in ("symbols", "instruments")
-                }
-
-            if stable(original) != stable(settings):
-                raise ValueError("journal configuration mismatch")
-            for profile in original["instruments"]:
-                if profile != self._instrument(profile["name"]):
-                    raise ValueError("journal instrument profile mismatch")
-            settings = original
-            self.symbols = list(manifest["symbols"])
+        path = Path(journal) / "manifest.json" if journal is not None else None
+        if path is not None and path.exists():
+            settings, self.symbols = _journal_config(self.config, initial_cash, path)
+        else:
+            self.symbols = requested
+            settings = native_config(self.config, requested, initial_cash)
         self.symbol_ids = {s: i for i, s in enumerate(self.symbols)}
         self._core = BrokerCore(json.dumps(settings))
+        del settings
         self._pending: list[Event] = []
         self.history: list[Event] = []
         self.request_id = 0
@@ -204,26 +235,19 @@ class Broker:
             if additions and not read_only:
                 self.append_symbols(additions)
 
-    def _instrument(self, symbol: str) -> Event:
-        return native_profile(self.config, symbol)
-
     def _sync_symbols(self) -> None:
-        self.symbols = [
-            p["name"] for p in json.loads(self.dump())["config"]["instruments"]
-        ]
+        self.symbols = self._core._symbol_names()
         self.symbol_ids = {s: i for i, s in enumerate(self.symbols)}
 
     def append_symbols(self, symbols: list[str], time: int | None = None) -> Event:
         """Append stable IDs through the WAL; retired names are never renumbered."""
-        result = self.apply(
+        return self.apply(
             dict(
                 type="append",
-                time=time if time is not None else json.loads(self.dump())["time"],
-                instruments=[self._instrument(s) for s in symbols],
+                time=time if time is not None else self._core._clock(),
+                instruments=list(_profiles(self.config, symbols)),
             )
         )
-        self._sync_symbols()
-        return result
 
     def _capture(self, *, replaying: bool = False) -> list[Event]:
         events = json.loads(self._core.events())
