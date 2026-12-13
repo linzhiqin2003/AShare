@@ -51,13 +51,40 @@ short_budget=0)` 让多条组合共享分组标签，不展开每组完整目标
 "weighted": True, "record_holdings": True}])` 在一次调用中共享逐日
 中性化、排名、目标和价格历史，各调仓周期独立记账。其余参数与 `run_group_weights`
 相同，调仓、权重组合和持仓记录选项只放在 `variants` 中。返回顺序与输入相同，输出
-数组彼此独立；相同调仓周期还会复用共同账本。目标工作区最多保留 64 日。
+数组彼此独立；相同调仓周期还会复用共同账本。每日信号按最多 64 日分块，另为各个
+有效衰减期保留滚动历史。变体可用 `decay` 覆盖外层默认值。例如
+`decay=6, variants=[{"weighted": True}, {"weighted": True, "decay": 12}]`
+共享分组和多空账本，另跑 6 日、12 日两个连续权重组合。
+
+两个入口均支持 `weights_only=True`，此时可省略 `weighted`。每个变体只跑全池权重组合，
+省去组合分组排序、分组和多空账本、收盘风险与暴露。每池的 `pnl` 和 `turnover` 形状为
+(1, 窗口行数)，`exposure` 为 (0, 窗口行数)，跳过分组有效性检查，`bad_rows` 为空。
+为和完整模式对照，首次成交前仅对两端做部分选择，以保留原多空组合的 `first_live` 起点。
+`record_holdings=True` 需要完整模式。市值中性化所需的市值分组照常计算。
 
 不同信号可通过 `exposure_cache=GroupExposureCache(logcap, universes, close,
 adjustment, signal_start)` 共享各股票池、日期、风险因子的截面均值，支持并发。
 传入连续且符合内核类型的数组，仅在一次任务内使用，整个缓存生命期禁止修改这些数组。
 复用时检查缓冲区身份、股票池顺序和历史起点。持仓加权求和仍保留全长 NumPy 求和树，
 不能去掉零项后再归约，否则会改变舍入结果。
+
+还可用以下上下文复用复权收益及风险数据，同时校验成交价缓冲区、成交起点和模式。
+绑定的视图在上下文内只读，正常或异常退出后缓存失效，禁止通过其他别名写入。
+完整模式缓存的行情数据按每个窗口单元最多 32 字节估算，快速模式 8 字节，另计工作缓冲。
+较小的池按列保留去均值后的风险值，求和前还原全宽乘积。
+
+```python
+cache = panelbt.GroupExposureCache(logcap, pools, close, adj, start)
+with cache.with_prices(price, start + 1, weights_only=True) as task:
+    results = [
+        panelbt.run_group_weights_batch(
+            signal, price, close, adj, logcap, pools,
+            signal_start=start, execution_start=start + 1, exposure_cache=task,
+            weights_only=True, variants=[{"decay": d} for d in (0, 6, 12)],
+        )
+        for signal in signals
+    ]
+```
 
 要求 NumPy >= 2.1。Rust 归约刻意复现当前 NumPy 的 float64 加法次序（八路累加、
 128 元素叶块），这属于 NumPy 内部实现，并非其兼容性承诺。导入 `panelbt` 时用

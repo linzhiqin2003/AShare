@@ -20,15 +20,15 @@ MUTATIONS = [
     (
         "label_shift_one_day",
         "../labels.py",
-        "raw[:m] = adjusted[hold : hold + m] / buy - 1",
-        "raw[:m] = adjusted[hold - 1 : hold - 1 + m] / buy - 1",
+        "hold = lag + definition.horizon",
+        "hold = lag + definition.horizon - 1",
         "标签少移一天（卖出日提前一天）",
     ),
     (
         "label_buy_one_day_early",
         "../labels.py",
-        "buy = adjusted[lag : m + lag]",
-        "buy = adjusted[lag - 1 : m + lag - 1]",
+        "entry = slice(lag, lag + m)",
+        "entry = slice(lag - 1, lag + m - 1)",
         "买入价早取一天（信号日当天成交）",
     ),
     (
@@ -83,8 +83,8 @@ MUTATIONS = [
     (
         "carry_ignores_can_sell",
         "../labels.py",
-        "ok = np.isnan(sell) & can_sell[rows] & np.isfinite(adjusted[rows])",
-        "ok = np.isnan(sell) & np.isfinite(adjusted[rows])",
+        "else can_sell[hold:].view(np.uint8)",
+        "else (np.ones_like(can_sell[hold:], dtype=np.uint8) if definition.carry else can_sell[hold:].view(np.uint8))",
         "顺延口径不看卖出日能否卖出",
     ),
     (
@@ -97,8 +97,8 @@ MUTATIONS = [
     (
         "end_day_ignores_carry",
         "../labels.py",
-        "            end[:m] = when\n",
-        "            end[:m] = np.arange(hold, hold + m)[:, None]\n",
+        "    target = raw\n",
+        "    if definition.carry:\n        end[:m] = np.arange(hold, hold + m)[:, None]\n    target = raw\n",
         "实际卖出日记成了不顺延的那天",
     ),
     (
@@ -111,7 +111,7 @@ MUTATIONS = [
     (
         "zscore_not_applied",
         "../labels.py",
-        "        target = panelops.cs_zscore(target, mask=universe)\n",
+        "        target = panelops.cs_zscore(target, mask=cs_mask)\n",
         "        target = target\n",
         "截面标准分目标没有生效",
     ),
