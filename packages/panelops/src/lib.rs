@@ -345,7 +345,7 @@ fn forward_changes<'py>(
 
 /// Returns ranked once per day, reusable across many score panels.
 #[pyclass(frozen, name = "ReturnOrder", module = "panelops._core")]
-struct ReturnOrderHandle(panelops_core::evaluation::ReturnOrder);
+struct ReturnOrderHandle(panelops_core::evaluation::CachedReturnOrder);
 
 #[pyfunction]
 fn return_order<'py>(
@@ -370,7 +370,7 @@ fn return_order<'py>(
     };
     let pool = pool(threads)?;
     Ok(ReturnOrderHandle(py.detach(|| {
-        pool.install(|| panelops_core::evaluation::return_order(pan))
+        pool.install(|| panelops_core::evaluation::CachedReturnOrder::new(pan))
     })))
 }
 
@@ -391,7 +391,7 @@ fn rank_ic_ordered<'py>(
     let x = x.as_slice()?;
     let pool = pool(threads)?;
     Ok(py
-        .detach(|| pool.install(|| panelops_core::evaluation::rank_ic_ordered(x, order)))
+        .detach(|| pool.install(|| order.rank_ic(x)))
         .into_pyarray(py))
 }
 
