@@ -185,26 +185,17 @@ class LabelValues:
         return ok
 
 
-def compute(panel, definition, universe):
-    """按定义算标签面板（T×N，行 = 信号日）。universe：T×N 布尔股票池。"""
-    definition = label(definition)
-    t, n = len(panel.dates), len(panel.symbols)
-    universe = np.asarray(universe, dtype=bool)
-    if universe.shape != (t, n):
-        raise ValueError("universe: 形状必须与面板一致")
-    price = np.asarray(panel[EXEC_PRICES[definition.exec]], dtype=np.float64)
-    adjusted = price * np.asarray(panel["adj_factor"], dtype=np.float64)
+def _numpy_changes(price, factor, can_sell, universe, entry, hold, definition):
+    """保留 NumPy 路径供非标准布局、旧扩展及浮点异常检查使用。"""
+    t, n = universe.shape
+    adjusted = price * factor
     adjusted = np.where(np.isfinite(adjusted) & (adjusted > 0), adjusted, np.nan)
-    can_buy, can_sell = tradable(panel, definition.exec)
-    lag, hold = definition.lag, definition.lag + definition.horizon
     span = definition.span
     raw = np.full((t, n), np.nan)
     end = np.full((t, n), -1, dtype=np.int32)
-    buyable = np.zeros((t, n), dtype=bool)
     if t > span:
         m = t - span  # 有完整标签窗口的信号日数
-        buy = adjusted[lag : m + lag]
-        buyable[:m] = can_buy[lag : m + lag]
+        buy = adjusted[entry]
         if definition.sell_blocked == "carry":
             # 从 t+lag+h 起逐日找第一个可卖且有价的日子，最多到 t+lag+h+max_carry。
             sell = np.full((m, n), np.nan)
@@ -224,14 +215,71 @@ def compute(panel, definition, universe):
             end[:m] = np.arange(hold, hold + m)[:, None]
     raw[~universe] = np.nan
     end[~np.isfinite(raw)] = -1
+    return raw, end
+
+
+def compute(panel, definition, universe):
+    """按定义算标签面板（T×N，行 = 信号日）。universe：T×N 布尔股票池。"""
+    definition = label(definition)
+    t, n = len(panel.dates), len(panel.symbols)
+    universe = np.asarray(universe, dtype=bool)
+    if universe.shape != (t, n):
+        raise ValueError("universe: 形状必须与面板一致")
+    price = np.asarray(panel[EXEC_PRICES[definition.exec]], dtype=np.float64)
+    factor = np.asarray(panel["adj_factor"], dtype=np.float64)
+    can_buy, can_sell = tradable(panel, definition.exec)
+    lag = definition.lag
+    hold = lag + definition.horizon
+    m = max(0, t - definition.span)
+    buyable = np.zeros((t, n), dtype=bool)
+    if m:
+        buyable[:m] = can_buy[lag : m + lag]
+    entry = slice(lag, lag + m)
+    kernel = getattr(panelops.api._core, "forward_changes", None)
+    modes = set(np.geterr().values())
+    if (
+        kernel is not None
+        and m > 0
+        and all(
+            a.shape == (t, n) and a.flags.c_contiguous and a.flags.aligned
+            for a in (price, factor, can_sell, universe)
+        )
+        and modes <= {"warn", "ignore"}
+        # 旧路径先对全表复权，未用于标签的行也可能发出浮点告警。
+        and ("warn" not in modes or panelops.api._core.bounded_scales(price, factor))
+    ):
+        # 在这里对齐起止价。终点比起点多出的行数恰好是允许的顺延天数。
+        exit_mask = (
+            np.empty((0, 0), dtype=np.uint8)
+            if definition.sell_blocked == "price"
+            else can_sell[hold:].view(np.uint8)
+        )
+        raw, end = kernel(
+            price[entry],
+            factor[entry],
+            price[hold:],
+            factor[hold:],
+            universe.view(np.uint8),
+            exit_mask,
+            panelops.get_num_threads(),
+        )
+    else:
+        raw, end = _numpy_changes(
+            price, factor, can_sell, universe, entry, hold, definition
+        )
+    # 池外格子已是 NaN，各步截面运算都保留缺失。跳过重复遮罩，
+    # 对非常规视图仍由算子检查原掩码的布局。
+    cs_mask = None if universe.flags.c_contiguous else universe
     target = raw
     if definition.relative == "market":
-        target = panelops.cs_demean(raw, mask=universe)
+        target = panelops.cs_demean(raw, mask=cs_mask)
     elif definition.relative == "industry":
         groups = np.ascontiguousarray(panel["industry"], dtype=np.int64)
-        target = panelops.cs_group_demean(raw, groups=groups, mask=universe)
+        target = panelops.cs_group_demean(raw, groups=groups, mask=cs_mask)
+        del groups
     if definition.rank:
-        target = panelops.cs_rank(target, normalize=True, mask=universe) - 0.5
+        target = panelops.cs_rank(target, normalize=True, mask=cs_mask)
+        target -= 0.5
     elif definition.zscore:
-        target = panelops.cs_zscore(target, mask=universe)
+        target = panelops.cs_zscore(target, mask=cs_mask)
     return LabelValues(raw, np.ascontiguousarray(target), buyable, definition, end)

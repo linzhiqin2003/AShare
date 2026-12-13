@@ -152,8 +152,8 @@ MUTATIONS = [
     (
         "bench_same_day_universe",
         "evaluate.py",
-        "scores = np.ascontiguousarray(np.where(self.universe, 1.0, np.nan))",
-        "scores = np.ascontiguousarray(np.where(np.roll(self.universe, -self.lag, axis=0), 1.0, np.nan))",
+        "eligible = self.universe[:: self.rebalance]",
+        "eligible = np.roll(self.universe, -self.lag, axis=0)[:: self.rebalance]",
         "基准用成交日的股票池（前视一天）",
     ),
     (
@@ -173,8 +173,8 @@ MUTATIONS = [
     (
         "grid_not_aligned",
         "evaluate.py",
-        "return days[days >= int(rows[0])]",
-        "return np.arange(int(rows[0]), self.shape[0], self.rebalance, dtype=np.int64)",
+        "return days[days >= first]",
+        "return np.arange(first, self.shape[0], self.rebalance, dtype=np.int64)",
         "因子调仓日不对齐固定日表（从第一个有值的行起每 rebalance 行）",
     ),
     (
@@ -208,7 +208,7 @@ MUTATIONS = [
     (
         "exec_not_checked",
         "evaluate.py",
-        "            if not np.array_equal(want, got, equal_nan=True):\n",
+        "            if not _same_prices(want, got):\n",
         "            if False:\n",
         "传入行情的成交价与 exec 不符时不报错",
     ),
