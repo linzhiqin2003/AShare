@@ -42,26 +42,27 @@ def load_targets(path: Path) -> dict:
 def report(broker: Broker, events: list[dict], state: dict | None = None) -> dict:
     if state is not None and "account" in state:
         return state
-    state = state or json.loads(broker.dump())
-    account = json.loads(BrokerCore.restore(json.dumps(state)).account())
-    names = [p["name"] for p in state["config"]["instruments"]]
-    for symbol, p, mark in zip(
-        names, account["positions"], state["marks"], strict=True
-    ):
+    if state:
+        account = json.loads(BrokerCore.restore(json.dumps(state)).account())
+        names = [p["name"] for p in state["config"]["instruments"]]
+        marks, orders = state["marks"], state["orders"]
+    else:
+        account, names, marks, orders = broker.report_inputs()
+    for symbol, p, mark in zip(names, account["positions"], marks, strict=True):
         p.update(
             symbol=symbol,
             mark=mark,
             market_value=p["total"] * mark,
             cost_price=p["cost"] / p["total"] if p["total"] else 0,
         )
-    events = [e for e in events if e["day"] == state["day"]]
+    events = [e for e in events if e["day"] == account["day"]]
     order_ids = {e["id"] for e in events if e["type"] == "accepted"}
     return dict(
         version=2,
         money_scale=10_000,
         account=account,
         fills=[e for e in events if e["type"] == "fill"],
-        orders=[o for o in state["orders"] if o["id"] in order_ids],
+        orders=[o for o in orders if o["id"] in order_ids],
         events=events,
     )
 

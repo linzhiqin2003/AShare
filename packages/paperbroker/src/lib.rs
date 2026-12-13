@@ -218,6 +218,23 @@ impl BrokerCore {
             engine: Engine::restore(state).map_err(PyValueError::new_err)?,
         })
     }
+    /// Read account, names, marks and orders under one shared engine borrow.
+    fn report_inputs(&self) -> String {
+        let state = &self.engine.state;
+        let names: Vec<_> = state
+            .config
+            .instruments
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        serde_json::to_string(&(
+            self.engine.account_snapshot(),
+            names,
+            &state.marks,
+            &state.orders,
+        ))
+        .expect("integer report")
+    }
 }
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
