@@ -2329,6 +2329,7 @@ fn _numpy_sums<'py>(
 fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_numpy_sums, m)?)?;
     m.add_function(wrap_pyfunction!(group_weights::run_group_weights, m)?)?;
+    m.add_function(wrap_pyfunction!(group_weights::holding_intervals, m)?)?;
     m.add_class::<group_weights::ExposureCache>()?;
     m.add_function(wrap_pyfunction!(weights::run_weights_batch, m)?)?;
     m.add_function(wrap_pyfunction!(simulate_futures_products, m)?)?;
