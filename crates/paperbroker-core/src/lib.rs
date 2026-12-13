@@ -389,12 +389,14 @@ impl Engine<SimpleCosts, SimpleLots> {
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
         let n = config.symbols;
+        let costs = config.costs.clone();
+        let lots = config.lots.clone();
         let state = State {
             version: 3,
             cash: config.initial_cash,
             flows: config.initial_cash,
             dividend_tax: 0,
-            config: config.clone(),
+            config,
             day: 0,
             time: 0,
             phase: Phase::Closed,
@@ -414,7 +416,7 @@ impl Engine<SimpleCosts, SimpleLots> {
             day_fees: Fees::default(),
             settled_day: 0,
         };
-        Ok(Self::with_models(state, config.costs, config.lots))
+        Ok(Self::with_models(state, costs, lots))
     }
     pub fn restore(s: &str) -> Result<Self, String> {
         let state: State = serde_json::from_str(s).map_err(|_| "invalid state".to_string())?;
@@ -526,21 +528,18 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         self.state.time = input.time();
         match input {
             Input::Append { instruments, .. } => {
-                let existing: std::collections::BTreeSet<_> = self
-                    .state
-                    .config
-                    .instruments
-                    .iter()
-                    .map(|p| p.name.clone())
-                    .collect();
-                let added: std::collections::BTreeSet<_> =
-                    instruments.iter().map(|p| p.name.clone()).collect();
-                if self.state.config.instruments.len() != self.state.config.symbols
+                // Index only the additions. Existing names are borrowed and scanned once.
+                let mut added = std::collections::BTreeSet::new();
+                let config = &self.state.config;
+                if config.instruments.len() != config.symbols
+                    || config.symbols + instruments.len() > 100_000
                     || instruments
                         .iter()
-                        .any(|p| !p.valid() || existing.contains(&p.name))
-                    || added.len() != instruments.len()
-                    || self.state.config.symbols + instruments.len() > 100_000
+                        .any(|p| !p.valid() || !added.insert(p.name.as_str()))
+                    || config
+                        .instruments
+                        .iter()
+                        .any(|p| added.contains(p.name.as_str()))
                 {
                     self.reject(Reject::InvalidAction, None);
                     return;
