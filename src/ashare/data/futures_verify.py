@@ -443,7 +443,7 @@ def check_contract_coverage(contracts, daily, days_by_exchange, last_day, regist
     上市窗口之外的行、合约表里没有的代码同样逐个登记。"""
     # 保留按代码聚合的列，只为当前合约构造 Python 日期集合。
     grouped = (
-        daily.select("ts_code", "trade_date")
+        daily[["ts_code", "trade_date"]]
         .filter(pl.col("ts_code").str.contains(CONTRACT.pattern))
         .group_by("ts_code")
         .agg(pl.col("trade_date"))
@@ -464,9 +464,11 @@ def check_contract_coverage(contracts, daily, days_by_exchange, last_day, regist
         end = bisect_right(days, stop, lo=start)
         expected = days[start:end]
         observed = grouped.row(have[code])[1] if code in have else []
-        # 完整且按交易日顺序到达的合约不需要集合。乱序、重复或窗口外日期仍逐个核对。
-        if observed == expected:
-            continue
+        # 分区到达顺序不影响覆盖。日期逐个相等才可跳过集合检查，不能用行数代替。
+        if len(observed) == len(expected):
+            observed.sort()
+            if observed == expected:
+                continue
         got = set(observed)
         extra = sorted(d for d in got if d < first or (last and d > last))
         if extra:
