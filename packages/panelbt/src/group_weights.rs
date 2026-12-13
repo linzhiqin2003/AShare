@@ -33,13 +33,17 @@ pub struct ExposureCache(panelbt_core::group_weights::ExposureCache);
 #[pymethods]
 impl ExposureCache {
     #[new]
-    fn new(rows: usize, pools: usize) -> PyResult<Self> {
+    #[pyo3(signature = (rows, pools, cache_prices=false))]
+    fn new(rows: usize, pools: usize, cache_prices: bool) -> PyResult<Self> {
         if rows.checked_mul(pools).is_none() {
             return Err(PyValueError::new_err("exposure cache shape overflow"));
         }
-        Ok(Self(panelbt_core::group_weights::ExposureCache::new(
-            rows, pools,
-        )))
+        use panelbt_core::group_weights::ExposureCache as Cache;
+        Ok(Self(if cache_prices {
+            Cache::with_prices(rows, pools)
+        } else {
+            Cache::new(rows, pools)
+        }))
     }
 }
 
@@ -120,9 +124,10 @@ pub fn run_group_weights<'py>(
         bool,
         usize,
         bool,
+        bool,
     ),
     cache: Option<PyRef<'py, ExposureCache>>,
-    variants: Option<Vec<(usize, bool, bool)>>,
+    variants: Option<Vec<(usize, bool, bool, usize)>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (
         signal_start,
@@ -135,6 +140,7 @@ pub fn run_group_weights<'py>(
         industry_zero_missing,
         rebalance,
         record_holdings,
+        weights_only,
     ) = options;
     let industry = Groups::extract(&industry)?;
     let (price, close, adjustment) = (
@@ -203,7 +209,15 @@ pub fn run_group_weights<'py>(
         profile,
         rebalance,
         record_holdings,
+        weights_only,
         exposure_cache: cache.as_ref().map(|c| &c.0),
+    };
+    let books = |weighted: bool| {
+        if weights_only {
+            1
+        } else {
+            groups + 1 + usize::from(weighted)
+        }
     };
     let dot = crate::numpy_dot::NumpyDot::load(py)?;
     if let Some(variants) = variants {
@@ -212,7 +226,8 @@ pub fn run_group_weights<'py>(
         }
         let variants: Vec<_> = variants
             .into_iter()
-            .map(|(rebalance, weighted, record_holdings)| Variant {
+            .map(|(rebalance, weighted, record_holdings, decay)| Variant {
+                decay,
                 rebalance,
                 weighted,
                 record_holdings,
@@ -224,14 +239,14 @@ pub fn run_group_weights<'py>(
         let results: Vec<_> = output
             .into_iter()
             .zip(&variants)
-            .map(|(out, v)| convert(py, out, groups + 1 + usize::from(v.weighted), active[0]))
+            .map(|(out, v)| convert(py, out, books(v.weighted), active[0], weights_only))
             .collect::<PyResult<_>>()?;
         Ok(PyList::new(py, results)?.into_any())
     } else {
         let output = py.detach(|| panelbt_core::group_weights::run(&input, |x, y| dot.dot(x, y)));
         Ok(PyList::new(
             py,
-            convert(py, output, groups + 1 + usize::from(weighted), active[0])?,
+            convert(py, output, books(weighted), active[0], weights_only)?,
         )?
         .into_any())
     }
@@ -242,6 +257,7 @@ fn convert(
     output: Vec<Output>,
     books: usize,
     rows: usize,
+    weights_only: bool,
 ) -> PyResult<Vec<Bound<'_, PyDict>>> {
     output
         .into_iter()
@@ -261,7 +277,7 @@ fn convert(
             )?;
             result.set_item(
                 "exposure",
-                Array2::from_shape_vec((4, rows), o.exposure)
+                Array2::from_shape_vec((if weights_only { 0 } else { 4 }, rows), o.exposure)
                     .unwrap()
                     .into_pyarray(py),
             )?;
