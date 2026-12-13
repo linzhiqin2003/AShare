@@ -119,3 +119,57 @@ def test_replace_keeps_local_order_without_loading_unrelated_bodies(tmp_path, wa
         assert len(store.manifest.get("a")["revisions"]) == 2
     with closing(RawStore(tmp_path)) as store:
         assert list(store.manifest.read()) == ["b", "a"]
+
+
+def test_aborted_revision_does_not_touch_cache_or_block_next_writer(tmp_path):
+    with closing(RawStore(tmp_path)) as first, closing(RawStore(tmp_path)) as second:
+        first.put("a", b"saved")
+        cached = first.manifest.read()
+        before = first.freeze()
+
+        def abort(previous):
+            previous["revisions"].clear()
+            raise ValueError("broken metadata")
+
+        with pytest.raises(ValueError, match="broken metadata"):
+            first.manifest.put("a", abort)
+        assert not first.manifest.db.in_transaction
+        assert first.manifest.read() is cached
+        assert first.freeze() == before
+        assert len(cached["a"]["revisions"]) == 1
+        second.put("a", b"recovered")
+        assert first.get("a") == b"recovered"
+        assert len(first.manifest.get("a")["revisions"]) == 2
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_freeze_preserves_version_bytes_and_cache_state(tmp_path, warm):
+    import json
+
+    from ashare.data.crypto.storage import encoded
+
+    with closing(RawStore(tmp_path)) as store:
+        store.put("乙", b"old")
+        first = store.put("a", b"first")
+        store.manifest.put("failed", {"status": "failed"})
+    with closing(RawStore(tmp_path)) as store:
+        if warm:
+            store.manifest.read()
+        latest = store.put("乙", b"latest", source="修订")
+        expected = {
+            k: {n: v for n, v in body.items() if n != "revisions"}
+            for k, body in (("乙", latest), ("a", first))
+        }
+        version = store.freeze()
+        assert version == digest(encoded(expected))
+        path = store.root / "raw_versions" / f"{version}.json"
+        assert (
+            path.read_bytes()
+            == json.dumps(
+                expected, ensure_ascii=False, indent=2, sort_keys=True
+            ).encode()
+        )
+        assert (store.manifest.cache is not None) == warm
+        assert list(store.manifest.read()) == ["乙", "a", "failed"]
+        assert store.freeze() == version
+        assert len(store.manifest.get("乙")["revisions"]) == 2

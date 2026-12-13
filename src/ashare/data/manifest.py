@@ -163,6 +163,24 @@ class Manifest:
                 self._replaced_rowids.clear()
             return self.cache
 
+    def completed_snapshot(self, *, omit=()):
+        """给按键排序的版本文件用。没有热缓存时逐行投影，不为导出保留历史修订。"""
+        with self.guard:
+            cache = self._current_cache()
+            items = (
+                cache.items()
+                if cache is not None
+                else (
+                    (k, json.loads(v))
+                    for k, v in self.db.execute("SELECT key, body FROM partitions")
+                )
+            )
+            return {
+                key: {k: v for k, v in item.items() if k not in omit}
+                for key, item in items
+                if item.get("status") == "complete"
+            }
+
     def get(self, key):
         with self.guard:
             cache = self._current_cache()
@@ -265,12 +283,13 @@ class Manifest:
                 row = self.db.execute(
                     "SELECT rowid, body FROM partitions WHERE key=?", (key,)
                 ).fetchone()
-                previous = json.loads(row[1]) if row else {}
                 if callable(changes):
                     # 事务中读出当前记录再替换，沿用先读后写的本地键序。
                     old_epoch = self.epoch
-                    changes = changes(previous)
-                entry = {**previous, **changes}
+                    entry = json.loads(row[1]) if row else {}
+                    entry.update(changes(entry))
+                else:
+                    entry = {**(json.loads(row[1]) if row else {}), **changes}
                 self.db.execute(
                     "INSERT OR REPLACE INTO partitions VALUES (?, ?)",
                     (key, json.dumps(entry, ensure_ascii=False)),

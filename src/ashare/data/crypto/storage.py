@@ -35,11 +35,14 @@ class RawStore:
     def put(self, key, payload, **meta):
         sha = digest(payload)
         path = self.root / "objects" / sha
-        path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() or digest(path.read_bytes()) != sha:
             tmp = path.with_suffix(f".{uuid.uuid4().hex}.part")
             try:
-                tmp.write_bytes(payload)
+                try:
+                    tmp.write_bytes(payload)
+                except FileNotFoundError:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp.write_bytes(payload)
                 tmp.replace(path)
             except BaseException:
                 tmp.unlink(missing_ok=True)
@@ -73,11 +76,7 @@ class RawStore:
             return False
 
     def freeze(self):
-        entries = {
-            k: {n: v for n, v in e.items() if n != "revisions"}
-            for k, e in self.manifest.read().items()
-            if e.get("status") == "complete"
-        }
+        entries = self.manifest.completed_snapshot(omit=("revisions",))
         version = digest(encoded(entries))
         atomic_json(self.root / "raw_versions" / f"{version}.json", entries)
         return version
