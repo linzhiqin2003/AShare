@@ -295,11 +295,23 @@ class Journal:
         self.sequence += 1
         self.digest = digest
 
+    def _trial(self) -> tuple[BrokerCore, int, int]:
+        """Stage inputs on a checked copy without serializing the live account."""
+        core = self.broker._core
+        fork = getattr(core, "_trial", None)
+        if fork is not None:
+            return fork()
+        # Older extensions and core adapters expose only the snapshot interface.
+        encoded = core.dump()
+        state = json.loads(encoded)
+        return BrokerCore.restore(encoded), state["day"], state["time"]
+
     def apply(self, encoded: str) -> None:
         self._require_writer()
         # Validate on a disposable engine before committing malformed input.
-        trial = BrokerCore.restore(self.broker._core.dump())
+        trial, _, _ = self._trial()
         trial.apply(encoded)
+        del trial
         self._append({"kind": "event", "event": encoded})
         try:
             self.broker._core.apply(encoded)
@@ -310,21 +322,19 @@ class Journal:
     def feed(self, quotes: QuoteArray, received_at: int | None = None) -> None:
         self._require_writer()
         BrokerCore.validate_quotes(quotes, len(self.broker.symbols))
-        if (
-            received_at is not None
-            and received_at < json.loads(self.broker.dump())["time"]
-        ):
-            raise ValueError("receipt time precedes engine time")
         # Execute on a disposable engine before either quotes or WAL are written.
-        trial = BrokerCore.restore(self.broker._core.dump())
+        trial, day, time = self._trial()
+        if received_at is not None and received_at < time:
+            raise ValueError("receipt time precedes engine time")
         trial.feed(quotes, received_at)
+        del trial
         reference = self.store.put(self.sequence + 1, quotes)
         self._append(
             {
                 "kind": "quote",
                 "reference": reference,
                 "received_at": received_at,
-                "day": self.broker.account()["day"],
+                "day": day,
             }
         )
         try:

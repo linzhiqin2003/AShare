@@ -567,7 +567,10 @@ NumPy ufunc 批量计算，保留所用数学库的逐位结果，其余逐日�
 
 本轮分组研究优化先以当前版本保存平台端到端基准，再逐项测量。共享数据只存活于一次
 任务，键必须包含股票池、窗口和影响计算的参数；不同调仓周期共用每日目标，分别记账。
-风险均值可以跨信号复用，持仓加权归约仍须保留原 NumPy 求和树（不能直接压缩零项）。
+同一调仓周期合并分组、多空和暴露，按衰减期另设全池权重账本。仅算连续权重时省去
+分组、暴露与收盘风险历史，仍沿用分组多空首次能成交的日期作为统计起点。
+风险均值可跨信号复用；同一任务中重复使用的行情可在只读保护下限额缓存收益与风险块。
+持仓加权归约仍须保留原 NumPy 求和树（不能直接压缩零项）。
 因子仅在底层缓冲区确实不可写且布局连续时免拷贝，普通只读视图继续隔离潜在可写别名。
 样本内和验证保持各自截断边界；所有共享、融合都以逐位对照和独立性能测量决定是否保留。
 
@@ -1149,29 +1152,34 @@ REFERENCES = {"my_range": my_range}
 - **退出码固定**：0 成功；1 用法或表达式错误；2 数据不可用（外置盘没挂、面板没建）；3 被规则拒绝（例如测试期已看过）；4 计算失败。
 - **可发现**：`ashare help --json` 列出全部命令、参数、默认值和一个例子；`ashare guide <主题>` 给 agent 的速查（字段、算子、时间窗口与只看一次的规矩、股票池、中性化、费用口径、常见坑），内容从代码里的登记表生成，不手写第二份。
 - **长任务可续可查**：耗时超过几秒的命令打印任务 id，`ashare jobs list/show/cancel`；结果落在平台结果库，和网页看到的是同一份。
-- **资源可调**：计算类命令都接受 `--workers N`（同时跑几个变体或任务，进程或线程池大小）和 `--threads N`（单个任务内算子用的线程数）。不传时沿用平台现有的自动值（`parallel_budget` / `ops_threads`），实际取值打印在输出和 `--json` 里。默认低优先级运行（`nice` + 后台 QoS），`--foreground` 才不降；同一时间只跑一个重任务，第二个排队。
+- **资源可调**：`alpha sweep` 接受 `--workers N`（批量回测并发上限）和 `--threads N`（panelops 线程数），默认使用平台的 `parallel_budget` 和 `ops_threads`，在结果中回显。其他命令沿用对应模块的设置。重任务默认低优先级运行（nice 与后台 QoS），`--foreground` 才不降级。
 - **入库默认开**（用户 2026-11-16 定）：`alpha run` 默认写进因子库，`--no-save` 不写。
 
-**命令（第一版要齐）**
+**命令（详见 [CLI 指南](CLI.md)）**
 
 | 组 | 命令 | 说明 |
 |---|---|---|
-| 总览 | `status` | 数据版本与最新日期、冷热数据位置是否可读、外置盘、在跑的任务、因子库条数 |
+| 总览 | `status`、`help`、`guide` | 命令和研究口径、数据版本与最新日期、冷热数据位置是否可读、外置盘、在跑的任务、因子库条数 |
 | 因子 | `alpha check <表达式>` | 解析、用到的字段、回看长度、等价改写提示（如 `ts_ir` → `ts_mean/ts_std`，未登记的写法给出可用算子） |
 | | `alpha run <表达式> [--universe] [--neutralize] [--rebalance] [--decay] [--name]` | 平台同一套回测（样本内 + 验证期），参数可写成列表一次跑多组；默认入库（`--no-save` 不入），`--chart` 出图（多空累计、上证指数基准、十分组） |
+| | `alpha sweep --expr … / --file …` | BRAIN 模板按列表展开，先截断到 IS，再批量求值和回测。默认只算连续权重，按 IS 夏普排序、可按日盈亏绝对相关贪心去重。冻结后仅显式 `--validate-top K` 查看前 K 名验证期，不接触测试期 |
 | | `alpha test <条目>` | 测试期（2026 起）回测；**每个表达式只许一次**，必须加 `--once` 确认，查看记录写进结果库，第二次退出码 3 |
-| | `alpha corr <条目或表达式>` | 与因子库已有条目的相关 |
+| | `alpha import-views <文件>` | 原子导入历史测试期查看记录，按规范表达式去重 |
+| | `alpha corr <条目或表达式>` | 与因子库已有条目的样本内相关 |
 | 因子库 | `library list/show/series/compare/rename/tag/export` | 筛选、排序、分组同网页；`series` 导出日序列（多空、分组、IC） |
 | 回测 | `backtest entry <条目>`、`backtest weights <文件>` | 策略回测（网页「送去回测」那一套），`weights` 接外部目标权重 |
 | 挖掘 | `mine run/status/ledger/unlock` | 包装 `ashare.factor.mining`（枚举、随机、进化、LLM），台账与留出段规矩不变 |
 | 评估 | `eval factor <表达式或文件>` | 单因子完整评估（IC、分组、多头端、分年度、市值段），对应 `ashare.factor.evaluate` |
 | 报告 | `report show/html` | 现有 `ashare.report`（策略回测报告） |
-| | `report factor <条目或表达式> [--html 路径] [--png 路径]` | **因子可视化报告**（2026-11-16 用户要求）：多空累计收益与上证指数基准（样本内 / 验证期分段着色、线尾标夏普）、十分组年化收益、IC 日序列与滚动均值、IC 随持有期衰减、分年度收益与夏普、回撤、换手、风格暴露（市值、反转、动量）、子股票池对比；不中性与行业中性并排。自包含 HTML（离线可开），也可只出 PNG；数字概览按全局前端规则，不用一排等宽数字格 |
-| | `report compare <条目…>` | 多个因子的累计收益叠图、相关矩阵热图、指标并排 |
-| 数据 | `data status/fields/field <名>/search <关键词>/quote <代码>/sync/verify/locations` | `fields` 带单位与可知时点；`quote` 打印一只证券最近 N 天；`sync` 等转调现有命令 |
-| 其他市场 | `crypto …`、`futures …`、`funds …`、`spec …`、`timing …` | 转调对应模块的命令行 |
-| 模拟盘 | `paper status/run/report` | 现有 `ashare.paper` |
+| 后续规划 | `report factor <条目或表达式> [--html 路径] [--png 路径]` | **因子可视化报告**（2026-11-16 用户要求）：多空累计收益与上证指数基准（样本内 / 验证期分段着色、线尾标夏普）、十分组年化收益、IC 日序列与滚动均值、IC 随持有期衰减、分年度收益与夏普、回撤、换手、风格暴露（市值、反转、动量）、子股票池对比；不中性与行业中性并排。自包含 HTML（离线可开），也可只出 PNG；数字概览按全局前端规则，不用一排等宽数字格 |
+| 后续规划 | `report compare <条目…>` | 多个因子的累计收益叠图、相关矩阵热图、指标并排 |
+| 数据 | `data status/fields/field <名>/search <关键词>/quote <代码>/sync/build-panel/verify/locations/oss` | `fields` 带单位与可知时点；`quote` 打印未复权面板值，alpha 表达式的开高低收、成交量与均价由 DSL 自动复权，`data oss` 转调共享行情同步；`sync` 等转调现有命令 |
+| 其他市场 | `crypto …`、`futures …`、`funds …`、`spec …`、`timing guide/check` | 转调对应模块（含 `crypto metrics`），择时提供只读指南和设定校验 |
+| 模拟盘 | `paper status/run/report/plugins/daily` | 现有 `ashare.paper` |
 | 平台 | `platform serve/service` | 起网页服务 |
+| 任务 | `jobs list/show/cancel` | 列出任务、读已保存的结果、请求取消 |
+
+CLI 用 `platform_dir(service=True)` 共享网页结果库，按结果目录以文件锁和 SQLite FIFO 串行执行重任务。测试期按规范表达式摘要原子预约，失败也保留记录。批量粗筛不入因子库，以 `include_actions=False` 读取面板，避免为求值解压跨窗口的公司行为档案。按表达式复用同一数组，交给 `groupbt.run_many` 合并衰减和调仓变体。
 
 **全局安装**：`make install-cli` 在 `~/.local/bin/ashare` 写一个小脚本，用仓库 venv 的 Python 执行 `ashare.cli`，数据根固定到仓库的 `data/`（不随当前目录变），任何目录都能用；脚本里不写密钥。`make uninstall-cli` 删除。
 
@@ -1281,6 +1289,7 @@ REFERENCES = {"my_range": my_range}
 
 ### 8.4 账户与结算
 
+- 市值与权益使用 128 位整数累加。Python 账户查询和结算事件、Rust 的 `account_snapshot()` 序列化与 `drain_json()` 均输出完整的十进制 JSON 整数，不通过浮点数中转。旧 Rust 接口 `account()` 和 `drain()` 返回的 `serde_json::Value` 无法表示某个整数时，该字段用完整十进制字符串。此前这些值会触发异常。持久化状态保留原格式。
 - 账户：现金、挂单冻结的资金、持仓（总量、可卖、冻结）、成本价。
 - 费用、申报单位、保证金这些按笔计算的规则，和 `panelbt` 用同一份 Rust 代码（`crates/tradecore`），保证回测和模拟盘的口径一致。
 - 日终结算：未成交订单过期；当天买入的股票解锁为可卖；按 Tushare 的分红送转数据做除权除息；生成当日快照（净值、持仓、现金、成交、费用）。

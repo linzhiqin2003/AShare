@@ -490,13 +490,18 @@ def status(
     return rows
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="python -m ashare.data.oss_sync",
-        description="基于阿里云 ossutil v2 的共享行情数据原子同步工具",
-    )
+def add_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    command_dest: str = "command",
+    root_dest: str = "root",
+) -> None:
+    """向给定 parser 注册 OSS 同步参数，供独立入口与 `ashare.data` 共用。"""
     parser.add_argument(
-        "command", choices=("push", "pull", "status"), help="推送、拉取或查看版本状态"
+        command_dest,
+        metavar="command",
+        choices=("push", "pull", "status"),
+        help="推送、拉取或查看版本状态",
     )
     parser.add_argument(
         "--bucket",
@@ -510,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--root",
+        dest=root_dest,
         type=Path,
         default=None,
         help="本地数据根目录（默认按 ASHARE_DATA_DIR 或仓库 data/ 解析）",
@@ -527,6 +533,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ossutil", default="ossutil", help="ossutil 可执行文件名或路径"
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m ashare.data.oss_sync",
+        description="基于阿里云 ossutil v2 的共享行情数据原子同步工具",
+    )
+    add_arguments(parser)
     args = parser.parse_args(argv)
 
     root = resolve_data_root(args.root) if args.root is not None else None
