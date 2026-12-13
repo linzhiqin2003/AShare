@@ -39,6 +39,21 @@ impl BrokerCore {
             engine: Engine::new(config).map_err(PyValueError::new_err)?,
         })
     }
+    fn _config_json(&self) -> String {
+        serde_json::to_string(&self.engine.state.config).expect("integer config")
+    }
+    fn _symbol_names(&self) -> Vec<&str> {
+        self.engine
+            .state
+            .config
+            .instruments
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+    fn _clock(&self) -> i64 {
+        self.engine.state.time
+    }
     fn apply(&mut self, event: &str) -> PyResult<()> {
         let input: Input =
             serde_json::from_str(event).map_err(|_| PyValueError::new_err("invalid event JSON"))?;
