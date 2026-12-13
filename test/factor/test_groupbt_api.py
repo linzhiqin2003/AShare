@@ -296,6 +296,50 @@ def test_outputs():
     np.testing.assert_allclose(curve["cumsum"][-1], np.nansum(res.pnl["long_short"]))
     assert res.chart().startswith("<svg") and "TOP800" in res.html()
     assert "long_short" in res.text() and "TOP800" in res.to_dict()["subs"]
+    assert res.rank_ic is None
+    assert "Top 10%" not in res.chart()
+    with pytest.raises(ValueError):
+        res.rank_ic_chart()
+
+
+def test_rank_ic_and_long_only_chart():
+    """rank_ic=True 时给出全池与 top 1/10 组内两条 RankIC，图上单列纯多头 top 10%。"""
+    panel = make_panel(seed=3, t=80, n=120)
+    factor = np.random.default_rng(4).normal(size=panel.shape)
+    res = groupbt.run(factor, panel, "ALL", n_groups=10, rank_ic=True, window=EARLY)
+    assert set(res.rank_ic) == {"long_short", "top"}
+    for values in res.rank_ic.values():
+        assert values.shape == (len(res.dates),)
+        assert np.isnan(values[-1])
+        assert np.isfinite(values).any()
+    assert np.isfinite(res.rank_ic["long_short"]).sum() > 0
+    assert np.isfinite(res.rank_ic["top"]).sum() > 0
+
+    chart = res.chart(long_only=True)
+    assert 'data-kind="long_only"' in chart and "Top 10%" in chart
+    assert "Top 10%" not in res.chart()
+    with pytest.raises(ValueError):
+        groupbt.run(factor, panel, "TOP800", n_groups=5).chart(long_only=True)
+    svg = res.rank_ic_chart()
+    assert svg.startswith("<svg") and "RankIC" in svg
+    assert "RankIC" in res.html() and "Top 10%" in res.html(long_only=True)
+    data = res.to_dict()
+    assert set(data["rank_ic_mean"]) == {"long_short", "top"}
+    assert "rank_ic" in res.text()
+
+    # run_many(rank_ic=True) 与单次 run 逐位一致
+    many = groupbt.run_many(
+        [factor], panel, [dict(universe="ALL", n_groups=10, rank_ic=True, window=EARLY)]
+    )[0]
+    for key in ("long_short", "top"):
+        np.testing.assert_allclose(
+            many.rank_ic[key], res.rank_ic[key], rtol=0, atol=0, equal_nan=True
+        )
+
+    # 均值为 None 时 text() 中 "—" 与数值列同宽右对齐
+    res.rank_ic["top"] = np.full(len(res.dates), np.nan)
+    assert res.rank_ic_mean()["top"] is None
+    assert f"  {'top':<12}{'—':>10}" in res.text()
 
 
 def test_top1800_starts_in_2015():
@@ -372,3 +416,27 @@ def test_window_hides_everything_after_the_stop_date():
     )
     with pytest.raises(ValueError):
         groupbt.run(factor, panel, "ALL", window=("20250101", "20160101"))
+
+
+def test_weights_only_preserves_first_live_even_when_extremes_cannot_trade():
+    # P-068：首日中间组能成交，但分组多空两端都被冻结，所有序列从后者起算。
+    panel = make_panel(n=64, limits=False)
+    panel["is_listed"][:] = True
+    factor = np.tile(np.arange(64.0), (panel.shape[0], 1))
+    panel["can_sell_open"][1, :6] = False
+    panel["can_buy_open"][1, -7:] = False
+    full = groupbt.run(
+        factor, panel, "ALL", weights_portfolio=True, sub_universes=False
+    )
+    fast = groupbt.run(factor, panel, "ALL", weights_only=True, sub_universes=False)
+    assert np.isnan(full.pnl["weights"][1]) and np.isfinite(full.pnl["weights"][2])
+    assert fast.pnl["weights"].tobytes() == full.pnl["weights"].tobytes()
+    assert fast.turnover["weights"].tobytes() == full.turnover["weights"].tobytes()
+    assert fast.group_pnl.shape == (0, panel.shape[0]) and not fast.exposure
+    assert "weights" in fast.text() and "weights" in fast.to_dict()
+    for method in (fast.chart, fast.html, fast.curves, fast.table):
+        with pytest.raises(ValueError, match="weights_only"):
+            method()
+    for option in (dict(record_holdings=True), dict(rank_ic=True)):
+        with pytest.raises(ValueError, match="weights_only"):
+            groupbt.run(factor, panel, "ALL", weights_only=True, **option)

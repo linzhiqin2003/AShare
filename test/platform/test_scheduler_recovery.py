@@ -198,3 +198,35 @@ def test_finished_futures_release_output_arrays(monkeypatch):
     runner._run_children(range(8), "job", 2, panel, None, Sink())
     gc.collect()
     assert len(refs) == 8 and all(r() is None for r in refs)
+
+
+def test_first_job_finishes_between_submissions(tmp_path, monkeypatch):
+    # Linux 全量测试中曾出现先完成首项、再提交其余两项，确实只剩一个等待者。
+    store = Store(tmp_path)
+    m = Manager(store, limit=1, concurrency=1)
+    m.context = _Context()
+    monkeypatch.setattr(m, "_stop_process", _stop)
+    try:
+        a, b, c = [m.create_tab() for _ in range(3)]
+        first = m.submit(a, "rank(close)", {}, "a")
+        m.tabs[a]["output"].put((first, "complete", {}))
+        _wait(lambda: m.running == 0)
+        assert store.job(first)["status"] == "complete"
+        with m.lock:
+            second = m.submit(b, "rank(close)", {}, "b")
+            third = m.submit(c, "rank(close)", {}, "c")
+            assert sum(s["slots"] for s in m.tabs.values()) == 1
+            assert m.tabs[b]["job"] == second and m.tabs[b]["pending"] is None
+            assert m.tabs[c]["job"] == third and m.tabs[c]["pending"]
+            assert m.tabs[c]["process"] is None
+            m.tabs[b]["output"].put((second, "complete", {}))
+        _wait(lambda: m.tabs[c]["output"] is not None)
+        with m.lock:
+            assert m.tabs[c]["input"].get_nowait()[0] == third
+            assert sum(s["slots"] for s in m.tabs.values()) == 1
+            m.tabs[c]["output"].put((third, "complete", {}))
+        _wait(lambda: m.running == 0)
+        assert all(store.job(job)["status"] == "complete" for job in (second, third))
+    finally:
+        m.close()
+        store.close()
