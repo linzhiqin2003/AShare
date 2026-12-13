@@ -2,7 +2,10 @@
 
 import hashlib
 import json
+import os
 import uuid
+
+import polars as pl
 
 from ashare.paths import dataset_dir
 
@@ -22,6 +25,64 @@ def encoded(value):
 
 def digest(payload):
     return hashlib.sha256(payload).hexdigest()
+
+
+_UNSPECIFIED_SIZE = object()
+_BLOCK_SIZE = 256 * 1024
+
+
+def read_verified_parquet(path, sha, error, *, size=_UNSPECIFIED_SIZE):
+    """校验、解码同一份不可变字节。下一块读取前即可释放这一块。"""
+    payload = path.read_bytes()
+    if digest(payload) != sha or (
+        size is not _UNSPECIFIED_SIZE and len(payload) != size
+    ):
+        raise ValueError(error)
+    return pl.read_parquet(payload)
+
+
+def file_digest_size(path):
+    """只需要核验引用时分段读文件，长度取实际读到的字节数。"""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb", buffering=0) as stream:
+        hint = os.fstat(stream.fileno()).st_size
+        block = memoryview(bytearray(min(_BLOCK_SIZE, max(4096, hint))))
+        while n := stream.readinto(block):
+            h.update(block[:n])
+            size += n
+    return h.hexdigest(), size
+
+
+def check_archive(root, key, ref, error, *, verify_only):
+    sha = ref["sha256"]
+    path = root / "objects" / sha
+    expected = ref["bytes"]
+    if not verify_only:
+        payload = path.read_bytes()
+        actual, size = digest(payload), len(payload)
+    elif isinstance(expected, int) and 0 <= expected < _BLOCK_SIZE:
+        # 小日档多读一个字节，以发现长度超标，损坏的大文件也只读一块。
+        with path.open("rb", buffering=0) as stream:
+            data = stream.read(expected)
+            if stream.read(1):
+                raise ValueError(error)
+        actual, size = digest(data), len(data)
+        payload = None
+    else:
+        actual, size = file_digest_size(path)
+        payload = None
+    parts = ref["checksum_text"].split()
+    if (
+        actual != sha
+        or size != expected
+        or ref["checksum"] != sha
+        or len(parts) != 2
+        or parts[0] != sha
+        or parts[1].lstrip("*") != key.rsplit("/", 1)[-1]
+    ):
+        raise ValueError(error)
+    return payload
 
 
 class RawStore:
