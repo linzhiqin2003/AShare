@@ -13,8 +13,6 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import panelops
 
@@ -59,28 +57,36 @@ def series(
         return out_pool, out_top
 
     x = np.ascontiguousarray(factor[:-1])
-    pool_sig = np.ascontiguousarray(pool[:-1])
     ret = np.ascontiguousarray(forward[first + 1 :])
-    finite_x = pool_sig & np.isfinite(x)
-    finite_ret = np.isfinite(ret)
+    eligible = np.isfinite(x)
+    eligible &= pool[:-1]
+    pairs = np.isfinite(ret)
+    pairs &= eligible
 
-    pool_valid = finite_x & finite_ret
-    pool_ic = panelops.rank_ic(x, ret, mask=pool_valid)
-    out_pool[first + 1 :] = np.where(
-        pool_valid.sum(axis=1) >= min_pool, pool_ic, np.nan
-    )
+    pool_ic = panelops.rank_ic(x, ret, mask=pairs)
+    out_pool[first + 1 :] = np.where(pairs.sum(axis=1) >= min_pool, pool_ic, np.nan)
 
-    top_mask = np.zeros_like(pool_sig)
-    for row in range(x.shape[0]):
-        cols = np.flatnonzero(finite_x[row])
-        if cols.size == 0:
+    # 即使全体列都入池也达不到门槛时，无须再计算头部相关。
+    if np.isscalar(min_top) and (columns + TOP_DIVISOR - 1) // TOP_DIVISOR < min_top:
+        return out_pool, out_top
+
+    # 先按信号日选股，不能因为某列缺少下一期收益而让后一列递补。
+    # 只在临时分数中取分界值。分界并列时，从原列序的末端剔除多余名额。
+    for row, selected in zip(x, eligible, strict=True):
+        scores = row[selected]
+        if not scores.size:
             continue
-        size = max(1, int(math.ceil(cols.size / TOP_DIVISOR)))
-        order = np.argsort(-x[row, cols], kind="stable")
-        top_mask[row, cols[order[:size]]] = True
-    top_valid = top_mask & finite_ret
-    top_ic = panelops.rank_ic(x, ret, mask=top_valid)
-    out_top[first + 1 :] = np.where(top_valid.sum(axis=1) >= min_top, top_ic, np.nan)
+        size = (scores.size + TOP_DIVISOR - 1) // TOP_DIVISOR
+        scores.partition(-size)
+        cutoff = scores[-size]
+        selected &= row >= cutoff
+        extra = np.count_nonzero(selected) - size
+        if extra:
+            ties = np.flatnonzero(selected & (row == cutoff))
+            selected[ties[-extra:]] = False
+    pairs &= eligible
+    top_ic = panelops.rank_ic(x, ret, mask=pairs)
+    out_top[first + 1 :] = np.where(pairs.sum(axis=1) >= min_top, top_ic, np.nan)
     return out_pool, out_top
 
 
