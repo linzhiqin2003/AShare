@@ -1,11 +1,13 @@
 """Live WAL checks for snapshot isolation, state equivalence and failure boundaries."""
 
+import hashlib
 import json
 
 import numpy as np
 import pytest
 from paperbroker import Broker
 from paperbroker._core import BrokerCore
+from paperbroker.journal import canonical
 from test_engine import quote
 
 
@@ -93,3 +95,50 @@ def test_timestamp_rejection_precedes_quote_store(tmp_path):
         assert b.dump() == before
         assert (tmp_path / "events.jsonl").read_bytes() == wal
         assert not list((tmp_path / "quotes").glob("*.npz"))
+
+
+@pytest.mark.parametrize("count", [1, 2, 8])
+def test_overflowing_order_layout_falls_back_to_older_snapshot(tmp_path, count):
+    """An invalid order ID must not interrupt recovery of a complete WAL."""
+    with Broker(["A"], journal=tmp_path) as b:
+        b.session(1, 20260108, "continuous")
+        b.checkpoint()
+        b.feed(np.array([quote(time=2)], dtype=np.int64), received_at=2)
+        for i in range(count):
+            assert b.order(3 + i, "A", "buy", 100, 10)["accepted"]
+        b.checkpoint()
+        expected = (b.dump(), b.history, b.request_id, b.journal.digest)
+
+    older, latest = sorted(tmp_path.glob("state-*.json"))
+    assert older.is_file()
+    payload = json.loads(latest.read_bytes())["payload"]
+    state = json.loads(payload["state"])
+    # Every ID except the last is in range. An unchecked sum would wrap to zero.
+    state["order_offset"] = 2**64 - count
+    for i, order in enumerate(state["orders"], start=1):
+        order["id"] = (state["order_offset"] + i) % 2**64
+    payload["state"] = json.dumps(state)
+    digest = hashlib.sha256(canonical(payload)).hexdigest()
+    latest.write_bytes(canonical(dict(payload=payload, sha256=digest)))
+    with Broker(["A"], journal=tmp_path, read_only=True) as recovered:
+        assert (
+            recovered.dump(),
+            recovered.history,
+            recovered.request_id,
+            recovered.journal.digest,
+        ) == expected
+    with pytest.raises(ValueError, match="invalid state layout"):
+        BrokerCore.restore(payload["state"])
+
+
+def test_last_order_id_can_still_be_restored_and_cancelled():
+    b = Broker(["A"])
+    b.session(1, 20260108, "continuous")
+    b.feed(np.array([quote(time=2)], dtype=np.int64), received_at=2)
+    assert b.order(3, "A", "buy", 100, 10)["accepted"]
+    state = json.loads(b.dump())
+    state["order_offset"] = 2**64 - 2
+    state["orders"][0]["id"] = 2**64 - 1
+    b._core = BrokerCore.restore(json.dumps(state))
+    assert json.loads(b._core._trial()[0].dump()) == state
+    assert b.cancel(4, 2**64 - 1)["accepted"]

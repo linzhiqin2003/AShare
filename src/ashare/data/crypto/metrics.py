@@ -20,7 +20,7 @@ from ..store import atomic_json, lock
 from . import minute
 from .archive import archive_key as kline_key
 from .sources import VISION, PublicClient
-from .storage import RawStore, digest, encoded
+from .storage import RawStore, check_archive, digest, encoded, read_verified_parquet
 from .timeutil import DAY, iso, millis, months
 
 DEFINITION = "crypto-metrics-v4-registered"
@@ -444,20 +444,11 @@ def gaps(stamps, start, end):
     return out
 
 
-def _raw(root, key, ref):
+def _raw(root, key, ref, *, verify_only=False):
     minute._hash_name(ref["sha256"])
-    payload = (root / "objects" / ref["sha256"]).read_bytes()
-    check = ref["checksum_text"].split()
-    if (
-        digest(payload) != ref["sha256"]
-        or ref["checksum"] != ref["sha256"]
-        or len(payload) != ref["bytes"]
-        or len(check) != 2
-        or check[0] != ref["sha256"]
-        or check[1].lstrip("*") != key.rsplit("/", 1)[-1]
-    ):
-        raise ValueError("metrics 原始归档/CHECKSUM 损坏")
-    return payload
+    return check_archive(
+        root, key, ref, "metrics 原始归档/CHECKSUM 损坏", verify_only=verify_only
+    )
 
 
 def _load_minutes(symbol, start, end, *, root, version):
@@ -672,14 +663,16 @@ def read(symbol, start, end, *, root=None, version=None):
         lo, hi = millis(label + "-01"), minute.month_end(label)
         for key, ref in meta["archives"].items():
             if f"/{symbol}/" in key and lo <= millis(key[-14:-4]) < hi + STEP:
-                _raw(root, key, ref)
+                _raw(root, key, ref, verify_only=True)
         minute._hash_name(part["sha256"])
         if part["file"] != f"metrics/{part_id}/{part['sha256']}.parquet":
             raise ValueError("metrics 分区路径损坏")
-        payload = (root / part["file"]).read_bytes()
-        if digest(payload) != part["sha256"] or len(payload) != part["bytes"]:
-            raise ValueError("metrics parquet 损坏")
-        chunk = pl.read_parquet(io.BytesIO(payload))
+        chunk = read_verified_parquet(
+            root / part["file"],
+            part["sha256"],
+            "metrics parquet 损坏",
+            size=part["bytes"],
+        )
         if chunk.schema != SCHEMA:
             raise ValueError("metrics schema 损坏")
         frames.append(chunk)

@@ -2,7 +2,6 @@
 
 import copy
 import hashlib
-import io
 import json
 import logging
 import os
@@ -16,6 +15,7 @@ from ashare.locks import lock  # noqa: F401  数据层内部沿用 store.lock �
 from ashare.paths import data_root as resolve_data_root
 from ashare.paths import dataset_dir
 
+from ._ipc import update_ipc_hash
 from .catalog import ALL_DATASETS, FUND_DATASETS, FUTURES_DATASETS
 from .etf_coverage import from_store as etf_coverage
 from .manifest import Manifest
@@ -249,12 +249,12 @@ class Store:
             assert_no_secret(result.fetched_at)
             assert_no_secret(table.write_json())
         # 对原始值排序后求哈希，抓取时间不参与内容版本。
-        ordered = table.sort(
-            [c for c in spec.keys if c in table.columns], nulls_last=True
+        identity = hashlib.sha256()
+        update_ipc_hash(
+            identity,
+            table.sort([c for c in spec.keys if c in table.columns], nulls_last=True),
         )
-        buffer = io.BytesIO()
-        ordered.write_ipc(buffer)
-        digest = hashlib.sha256(buffer.getvalue()).hexdigest()
+        digest = identity.hexdigest()
         same = previous.get("content_hash") == digest and bool(previous.get("file"))
         file_hash = previous.get("file_hash") if same else None
         if file_hash and not _matches(self.root / previous["file"], file_hash):
