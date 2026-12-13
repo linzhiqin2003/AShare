@@ -361,8 +361,12 @@ pub struct State {
     pub settled_day: i32,
     pub quote_received: Vec<i64>,
 }
+mod output;
+pub use output::AccountSnapshot;
+
 #[derive(Clone)]
 struct OutputQueue {
+    wide: bool,
     day: i32,
     pending: Vec<Value>,
 }
@@ -414,6 +418,11 @@ impl Engine<SimpleCosts, SimpleLots> {
     }
     pub fn restore(s: &str) -> Result<Self, String> {
         let state: State = serde_json::from_str(s).map_err(|_| "invalid state".to_string())?;
+        Self::from_state(state)
+    }
+    /// Validate a detached state and rebuild active orders with an empty output queue.
+    /// The same checks apply to a persisted snapshot and a live preflight copy.
+    pub fn from_state(state: State) -> Result<Self, String> {
         state.config.validate()?;
         if state.version != 3
             || state.positions.len() != state.config.symbols
@@ -423,17 +432,17 @@ impl Engine<SimpleCosts, SimpleLots> {
             || state.auction_done.len() != state.config.symbols
             || state.corporate_done.len() != state.config.symbols
             || state.corporate_dates.len() != state.config.symbols
+            // Reject an unrepresentable final ID before checking individual orders.
+            || state.order_offset > u64::MAX - state.orders.len() as u64
             || state.orders.iter().enumerate().any(|(i, o)| {
                 o.symbol >= state.config.symbols || o.id != state.order_offset + i as u64 + 1
             })
         {
             return Err("invalid state layout".into());
         }
-        Ok(Self::with_models(
-            state.clone(),
-            state.config.costs,
-            state.config.lots,
-        ))
+        let costs = state.config.costs.clone();
+        let lots = state.config.lots.clone();
+        Ok(Self::with_models(state, costs, lots))
     }
 }
 impl<C: CostModel, L: LotRule> Engine<C, L> {
@@ -453,16 +462,21 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             events: OutputQueue {
                 day,
                 pending: vec![],
+                wide: false,
             },
         }
     }
     pub fn dump(&self) -> String {
         serde_json::to_string(&self.state).expect("integer state")
     }
+    /// Return events as Value objects. See account() for the wide-integer convention.
+    /// Use drain_json() to retain JSON integers over the full valuation range.
     pub fn drain(&mut self) -> Vec<Value> {
+        self.events.wide = false;
         std::mem::take(&mut self.events.pending)
     }
-    pub fn account(&self) -> Value {
+    /// Marked value and total equity, in exact ledger units.
+    pub fn valuation(&self) -> (i128, i128) {
         let market_value: i128 = self
             .state
             .positions
@@ -470,11 +484,13 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             .zip(&self.state.marks)
             .map(|(p, price)| p.total as i128 * (*price) as i128)
             .sum();
-        let mut account = json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":self.state.cash as i128+self.state.frozen as i128+market_value,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase});
-        if self.state.config.dividend_tax_ppm != 0 {
-            account["dividend_tax"] = json!(self.state.dividend_tax);
-        }
-        account
+        let equity = self.state.cash as i128 + self.state.frozen as i128 + market_value;
+        (market_value, equity)
+    }
+    /// Return a legacy Value. Amounts outside the supported Number range are
+    /// exact decimal strings. Serialize account_snapshot() for JSON integers.
+    pub fn account(&self) -> Value {
+        self.account_snapshot().into_value()
     }
     fn emit(&mut self, event: Value) {
         self.state.event_sequence += 1;
@@ -662,7 +678,12 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 }
                 self.state.settled_day = day;
                 self.changed(None);
-                self.emit(json!({"type":"settled","time":self.state.time,"day":day,"account":self.account()}));
+                let account = self.account();
+                self.events.wide |=
+                    account["equity"].is_string() || account["market_value"].is_string();
+                let mut event = json!({"type":"settled", "time":self.state.time, "day":day});
+                event["account"] = account;
+                self.emit(event);
             }
         }
     }
@@ -1104,6 +1125,39 @@ mod regression_tests {
             0, time, 100000, 100000, 100000, 100000, 100000, volume, 0, 100000, 1000, 100000, 1000,
             110000, 90000, 0, 0, 0,
         ]
+    }
+    #[test]
+    fn preflight_checks_the_same_layout_as_restoring_a_snapshot() {
+        let state = broker().state;
+        for invalid in [
+            State {
+                version: 0,
+                ..state.clone()
+            },
+            State {
+                marks: vec![],
+                ..state.clone()
+            },
+            State {
+                quotes: vec![],
+                ..state.clone()
+            },
+            State {
+                quote_received: vec![],
+                ..state.clone()
+            },
+            State {
+                config: Config {
+                    tick: 0,
+                    ..state.config.clone()
+                },
+                ..state.clone()
+            },
+        ] {
+            let json = serde_json::to_string(&invalid).unwrap();
+            let from_json = Engine::restore(&json).err().unwrap();
+            assert_eq!(Engine::from_state(invalid).err().unwrap(), from_json);
+        }
     }
     #[test]
     fn civil_dates_and_injected_offset() {
