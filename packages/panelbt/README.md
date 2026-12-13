@@ -72,7 +72,20 @@ rankings, targets and price history across independent ledgers in one
 call. Other arguments match `run_group_weights`; supply ledger options only in
 `variants`. Results follow variant order and own independent output arrays.
 Equal schedules also share common books; optional weighted books and sparse
-holdings retain their individual settings. Target buffers cover at most 64 days.
+holdings retain their individual settings. Signals use blocks of at most 64 days
+plus a rolling history for each distinct weighted decay. A variant can override
+the outer `decay`, which remains the default for variants without that key.
+For example, `decay=6, variants=[{"weighted": True}, {"weighted": True, "decay": 12}]`
+shares all group and long/short books and runs two normalized books.
+
+Pass `weights_only=True` to either entry point to run only the normalized book
+for each pool and variant, even with `weighted` omitted. This skips portfolio
+sorting, group and long/short books, close-derived risks and exposures.
+Each pool has `pnl` and `turnover` of shape (1, active rows), `exposure` of shape
+(0, active rows) and an empty `bad_rows`. Group validity is not checked. For
+comparable signals, `first_live` retains the long/short start convention via
+partial selection until a trade is possible. `record_holdings=True` requires
+the full mode. Market-cap grouping for cap neutralization is unchanged.
 
 For different signals, `GroupExposureCache(logcap, universes, close, adjustment,
 signal_start)` can be passed as `exposure_cache=` to either grouped entry point.
@@ -81,6 +94,27 @@ to contiguous arrays of the native dtypes and scope it to one task: its arrays
 must remain unchanged for the entire cache lifetime. Buffer identity, pool order
 and history alignment are checked on reuse. Weighted exposure still uses the
 full-width NumPy reduction tree; removing zero entries would change rounding.
+
+To reuse adjusted returns and risk inputs as well, use the context manager
+below. The returned cache is bound to the execution price buffer, execution
+start and mode. All bound views are temporarily read-only. The cache expires
+on exit, including after exceptions. Do not write through other aliases.
+Budget up to 32 bytes per active cell for cached price data in full mode
+(8 in weights-only mode), plus working buffers. Narrow pools store centered
+exposures by column and restore the full-width product before summation.
+
+```python
+cache = panelbt.GroupExposureCache(logcap, pools, close, adj, start)
+with cache.with_prices(price, start + 1, weights_only=True) as task:
+    results = [
+        panelbt.run_group_weights_batch(
+            signal, price, close, adj, logcap, pools,
+            signal_start=start, execution_start=start + 1, exposure_cache=task,
+            weights_only=True, variants=[{"decay": d} for d in (0, 6, 12)],
+        )
+        for signal in signals
+    ]
+```
 
 Requires NumPy >= 2.1. The Rust reduction deliberately reproduces NumPy's current
 float64 addition order (eight lanes, 128-element leaves). This is an internal
