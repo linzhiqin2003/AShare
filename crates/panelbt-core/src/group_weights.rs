@@ -70,6 +70,7 @@ pub struct Input<'a> {
     pub decay: usize,
     pub weighted: bool,
     pub profile: bool,
+    pub weights_only: bool,
     pub rebalance: usize,
     pub record_holdings: bool,
     pub exposure_cache: Option<&'a ExposureCache>,
@@ -78,11 +79,21 @@ pub struct Input<'a> {
 /// Task-scoped means: callers must bind this to the same prices, pools and window.
 pub struct ExposureCache {
     pub means: Vec<OnceLock<[f64; 4]>>,
+    prices: Option<OnceLock<Vec<PriceBlock>>>,
 }
 impl ExposureCache {
     pub fn new(rows: usize, pools: usize) -> Self {
         Self {
             means: (0..rows * pools).map(|_| OnceLock::new()).collect(),
+            prices: None,
+        }
+    }
+
+    /// Additionally bind execution price, execution start and output mode.
+    pub fn with_prices(rows: usize, pools: usize) -> Self {
+        Self {
+            prices: Some(OnceLock::new()),
+            ..Self::new(rows, pools)
         }
     }
 }
@@ -228,21 +239,23 @@ impl PriceTile {
             ),
             exec_ring: vec![f64::NAN; 2 * w],
             close_next: close_start,
-            close_last: Self::seed(
-                input.close,
-                input.adjustment,
-                input.cols,
-                c0,
-                c1,
-                close_start,
-            ),
-            close_ring: vec![f64::NAN; 241 * w],
+            close_last: if input.weights_only {
+                Vec::new()
+            } else {
+                Self::seed(
+                    input.close,
+                    input.adjustment,
+                    input.cols,
+                    c0,
+                    c1,
+                    close_start,
+                )
+            },
+            close_ring: vec![f64::NAN; if input.weights_only { 0 } else { 241 * w }],
             ret_buf: vec![0.0; block * w],
-            risk_buf: [
-                vec![f64::NAN; block * w],
-                vec![f64::NAN; block * w],
-                vec![f64::NAN; block * w],
-            ],
+            risk_buf: std::array::from_fn(|_| {
+                vec![f64::NAN; if input.weights_only { 0 } else { block * w }]
+            }),
         }
     }
 
@@ -333,6 +346,9 @@ impl PriceTile {
             } else {
                 ret_dst.fill(f64::NAN);
             }
+            if input.weights_only {
+                continue;
+            }
             Self::advance_one(
                 input.close,
                 input.adjustment,
@@ -386,10 +402,278 @@ impl PriceTile {
     }
 }
 
+const BLOCK: usize = 64;
+
+// For narrow pools cache only in-pool centered values. Use the original
+// column positions even for zero holdings: both the reduction tree and
+// 0 * nonfinite matter. The L/S ledger is finite, so outside-pool products
+// are zeros; sum's final +0 canonicalizes the sign of a zero result.
+struct Centered {
+    cols: Vec<usize>,
+    values: Vec<[f64; 4]>,
+}
+
+impl Centered {
+    fn exposure(&self, held: &[f64], scratch: &mut [Vec<f64>; 4]) -> [f64; 4] {
+        for row in scratch.iter_mut() {
+            row.clear();
+            row.resize(held.len(), 0.);
+        }
+        let [size, r20, r60, momentum] = scratch;
+        for (&j, v) in self.cols.iter().zip(&self.values) {
+            let w = held[j];
+            size[j] = w * v[0];
+            r20[j] = w * v[1];
+            r60[j] = w * v[2];
+            momentum[j] = w * v[3];
+        }
+        scratch.each_ref().map(|r| crate::weights::sum(r))
+    }
+}
+
+struct PriceBlock {
+    centered: Vec<Centered>,
+    returns: Vec<f64>,
+    risk: [Vec<f64>; 3],
+}
+
+fn price_tiles(input: &Input<'_>, block: usize) -> Vec<PriceTile> {
+    const WIDTH: usize = 256;
+    (0..input.cols.div_ceil(WIDTH))
+        .into_par_iter()
+        .map(|i| PriceTile::new(input, i * WIDTH, ((i + 1) * WIDTH).min(input.cols), block))
+        .collect()
+}
+
+impl PriceBlock {
+    fn new(input: &Input<'_>, rows: usize) -> Self {
+        let len = rows * input.cols;
+        Self {
+            centered: Vec::new(),
+            returns: vec![0.0; len],
+            risk: std::array::from_fn(|_| vec![f64::NAN; if input.weights_only { 0 } else { len }]),
+        }
+    }
+
+    fn compact(&mut self, input: &Input<'_>, begin: usize, end: usize) {
+        let n = input.cols;
+        let pools = input.universes.len();
+        let count: usize = input
+            .universes
+            .iter()
+            .map(|u| {
+                u[begin * n..end * n]
+                    .iter()
+                    .map(|&b| usize::from(b))
+                    .sum::<usize>()
+            })
+            .sum();
+        // Four centered doubles and a column index versus three raw
+        // doubles per market column. Never expand a dense set of pools.
+        if count * 5 >= (end - begin) * n * 3 {
+            return;
+        }
+        self.centered = (0..(end - begin) * pools)
+            .into_par_iter()
+            .map_init(RowOps::default, |ops, i| {
+                let offset = i / pools;
+                let s = begin + offset;
+                let universe = &input.universes[i % pools][s * n..(s + 1) * n];
+                let mut cols = Vec::with_capacity(universe.iter().map(|&b| usize::from(b)).sum());
+                cols.extend(
+                    universe
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, &b)| b.then_some(j)),
+                );
+                let [r20, r60, momentum] = self
+                    .risk
+                    .each_ref()
+                    .map(|v| &v[offset * n..(offset + 1) * n]);
+                let factors = [&input.logcap[s * n..(s + 1) * n], r20, r60, momentum];
+                let means = factors.map(|r| ops.exposure_mean(r, universe));
+                let values = cols
+                    .iter()
+                    .map(|&j| {
+                        std::array::from_fn(|k| {
+                            let v = factors[k][j];
+                            if v.is_finite() { v - means[k] } else { 0.0 }
+                        })
+                    })
+                    .collect();
+                Centered { cols, values }
+            })
+            .collect();
+        self.risk = Default::default();
+    }
+
+    fn fill(&mut self, input: &Input<'_>, tiles: &mut [PriceTile], begin: usize, end: usize) {
+        if tiles.is_empty() {
+            return;
+        }
+        tiles
+            .par_iter_mut()
+            .for_each(|tile| tile.step_block(begin, end, input));
+        let n = input.cols;
+        let len = (end - begin) * n;
+        let rows = self.returns[..len].par_chunks_mut(n);
+        if input.weights_only {
+            rows.enumerate().for_each(|(offset, ret)| {
+                for tile in tiles.iter() {
+                    let w = tile.c1 - tile.c0;
+                    ret[tile.c0..tile.c1]
+                        .copy_from_slice(&tile.ret_buf[offset * w..(offset + 1) * w]);
+                }
+            });
+        } else {
+            let [r0, r1, r2] = &mut self.risk;
+            rows.zip(r0[..len].par_chunks_mut(n))
+                .zip(r1[..len].par_chunks_mut(n))
+                .zip(r2[..len].par_chunks_mut(n))
+                .enumerate()
+                .for_each(|(offset, (((ret, a), b), c))| {
+                    for tile in tiles.iter() {
+                        let (lo, hi) = (tile.c0, tile.c1);
+                        let w = hi - lo;
+                        let src = offset * w..(offset + 1) * w;
+                        ret[lo..hi].copy_from_slice(&tile.ret_buf[src.clone()]);
+                        a[lo..hi].copy_from_slice(&tile.risk_buf[0][src.clone()]);
+                        b[lo..hi].copy_from_slice(&tile.risk_buf[1][src.clone()]);
+                        c[lo..hi].copy_from_slice(&tile.risk_buf[2][src]);
+                    }
+                });
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Normalized {
+    cols: Vec<usize>,
+    weights: Vec<f64>,
+}
+
+#[derive(Default)]
+struct Decay {
+    past: Vec<Normalized>,
+    target: Vec<f64>,
+}
+
+impl Decay {
+    fn new(days: usize, rows: usize) -> Self {
+        Self {
+            past: if days > 1 {
+                vec![Normalized::default(); days.min(rows)]
+            } else {
+                Vec::new()
+            },
+            target: Vec::new(),
+        }
+    }
+
+    fn step<'a>(
+        &'a mut self,
+        row: &'a Normalized,
+        days: usize,
+        start: usize,
+        s: usize,
+        scheduled: bool,
+    ) -> RowTarget<'a> {
+        if days <= 1 {
+            return if scheduled {
+                RowTarget::Indexed(&row.cols, &row.weights)
+            } else {
+                RowTarget::Hold
+            };
+        }
+        let history = self.past.len();
+        let latest = &mut self.past[s % history];
+        latest.cols.clone_from(&row.cols);
+        latest.weights.clear();
+        latest.weights.extend(
+            row.weights
+                .iter()
+                .map(|&x| if x.is_nan() { 0.0 } else { x }),
+        );
+        if !scheduled {
+            return RowTarget::Hold;
+        }
+        self.target.clear();
+        self.target.resize(row.cols.len(), 0.0);
+        // Keep today's pool order (including gaps) for contiguous multiply-adds.
+        // On membership changes, join against each old row independently: a
+        // re-entering stock can have history on both sides of the gap.
+        for k in 0..days.min(s + 1) {
+            let past = &self.past[(s - k) % history];
+            let scale = (days - k) as f64;
+            if past.cols == row.cols {
+                for (v, &x) in self.target.iter_mut().zip(&past.weights) {
+                    *v += scale * x;
+                }
+            } else {
+                let mut i = 0;
+                for (v, &col) in self.target.iter_mut().zip(&row.cols) {
+                    while i < past.cols.len() && past.cols[i] < col {
+                        i += 1;
+                    }
+                    if past.cols.get(i) == Some(&col) {
+                        *v += scale * past.weights[i];
+                    }
+                }
+            }
+        }
+        let kk = (days - 1).min(start + s);
+        let den = ((kk + 1) * days) as f64 - (kk * (kk + 1)) as f64 / 2.0;
+        for (v, &x) in self.target.iter_mut().zip(&row.weights) {
+            *v = if x.is_nan() { f64::NAN } else { *v / den };
+        }
+        RowTarget::Indexed(&row.cols, &self.target)
+    }
+}
+
 struct PoolDay {
     members: Vec<Vec<usize>>,
-    normalized: Vec<f64>,
+    normalized: Normalized,
     bad: bool,
+    can_open: bool,
+}
+
+// Public series are masked until the first *long/short* trade. Before
+// that trade there are no frozen positions. A single permitted buy in
+// the top group or sell in the bottom group suffices. Partition only
+// while finding this date, without sorting the cross section.
+fn can_open(row: &[f64], input: &Input<'_>, s: usize) -> bool {
+    let day = input.execution_start + s;
+    if day >= input.rows {
+        return false;
+    }
+    let at = (day - input.signal_start) * input.cols;
+    let mut ids: Vec<_> = row
+        .iter()
+        .enumerate()
+        .filter_map(|(j, x)| (!x.is_nan()).then_some(j))
+        .collect();
+    let count = ids.len();
+    if count == 0 {
+        return false;
+    }
+    if input.groups == 1 {
+        return false;
+    }
+    if input.buy.is_empty() || input.sell.is_empty() {
+        return true;
+    }
+    let top = count.div_ceil(input.groups);
+    let bottom = count / input.groups;
+    let order = |&a: &usize, &b: &usize| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b));
+    ids.select_nth_unstable_by(top - 1, order);
+    if ids[..top].iter().any(|&j| input.buy[at + j]) {
+        return true;
+    }
+    if bottom == 0 {
+        return false;
+    }
+    ids.select_nth_unstable_by(count - bottom, order);
+    ids[count - bottom..].iter().any(|&j| input.sell[at + j])
 }
 
 #[derive(Default)]
@@ -405,6 +689,7 @@ impl Cross {
         &mut self,
         input: &Input<'_>,
         s: usize,
+        probe: &[bool],
         dot: &impl Fn(&[f64], &[f64]) -> f64,
     ) -> Vec<PoolDay> {
         let n = input.cols;
@@ -451,7 +736,8 @@ impl Cross {
         input
             .universes
             .iter()
-            .map(|universe| {
+            .enumerate()
+            .map(|(pool, universe)| {
                 for (j, v) in self.pool.iter_mut().enumerate() {
                     *v = if universe[at + j] {
                         self.alpha[j]
@@ -460,27 +746,41 @@ impl Cross {
                     };
                 }
                 self.ops.demean(&mut self.pool);
-                let bad = !self
-                    .ops
-                    .groups(&self.pool, &mut self.labels, input.groups, true, true);
-                let est = n / input.groups.max(1) + 16;
-                let mut members: Vec<Vec<usize>> =
-                    (0..input.groups).map(|_| Vec::with_capacity(est)).collect();
-                for (j, &g) in self.labels.iter().enumerate() {
-                    if g >= 0 {
-                        members[g as usize].push(j);
+                let mut members = Vec::new();
+                let mut bad = false;
+                if !input.weights_only {
+                    bad = !self
+                        .ops
+                        .groups(&self.pool, &mut self.labels, input.groups, true, true);
+                    let est = n / input.groups + 16;
+                    members = (0..input.groups).map(|_| Vec::with_capacity(est)).collect();
+                    for (j, &g) in self.labels.iter().enumerate() {
+                        if g >= 0 {
+                            members[g as usize].push(j);
+                        }
                     }
                 }
-                let normalized = if input.weighted {
+                let can_open = input.weights_only && probe[pool] && can_open(&self.pool, input, s);
+                let mut normalized = Normalized::default();
+                if input.weighted {
                     self.ops.normalize(&mut self.pool);
-                    self.pool.clone()
-                } else {
-                    Vec::new()
-                };
+                    // Compact mask positions without a branch per stock.
+                    normalized.cols.resize(n, 0);
+                    let mut count = 0;
+                    for (j, &inside) in universe[at..at + n].iter().enumerate() {
+                        normalized.cols[count] = j;
+                        count += usize::from(inside);
+                    }
+                    normalized.cols.truncate(count);
+                    normalized
+                        .weights
+                        .extend(normalized.cols.iter().map(|&j| self.pool[j]));
+                }
                 PoolDay {
                     members,
                     normalized,
                     bad,
+                    can_open,
                 }
             })
             .collect()
@@ -489,6 +789,7 @@ impl Cross {
 
 #[derive(Clone, Copy)]
 pub struct Variant {
+    pub decay: usize,
     pub rebalance: usize,
     pub weighted: bool,
     pub record_holdings: bool,
@@ -504,8 +805,8 @@ struct Book {
     held: Vec<f64>,
     active: Vec<bool>,
     first_live: usize,
-    past: Vec<Vec<f64>>,
-    decayed: Vec<f64>,
+    decay: Decay,
+    days: usize,
     holdings: Option<Holdings>,
 }
 
@@ -515,6 +816,7 @@ pub fn run(input: &Input<'_>, dot: impl Fn(&[f64], &[f64]) -> f64 + Sync) -> Vec
     run_many(
         input,
         &[Variant {
+            decay: input.decay,
             rebalance: input.rebalance,
             weighted: input.weighted,
             record_holdings: input.record_holdings,
@@ -530,40 +832,70 @@ pub fn run_many(
     variants: &[Variant],
     dot: impl Fn(&[f64], &[f64]) -> f64 + Sync,
 ) -> Vec<Vec<Output>> {
-    let mut unique: Vec<Variant> = Vec::new();
+    let mut schedules: Vec<Variant> = Vec::new();
+    let mut decays: Vec<Vec<usize>> = Vec::new();
     let mut indices = Vec::new();
     for config in variants {
-        let at = unique
+        // Snapshots are observational. Keep them once per schedule if
+        // requested by any consumer and omit them from all other results.
+        let at = schedules
             .iter()
             .position(|v| v.rebalance == config.rebalance)
             .unwrap_or_else(|| {
-                unique.push(*config);
-                unique.len() - 1
+                schedules.push(*config);
+                decays.push(Vec::new());
+                schedules.len() - 1
             });
-        unique[at].weighted |= config.weighted;
-        unique[at].record_holdings |= config.record_holdings;
-        indices.push(at);
+        schedules[at].record_holdings |= config.record_holdings;
+        let weight = (config.weighted || input.weights_only).then(|| {
+            let days = if config.decay <= 1 { 0 } else { config.decay };
+            let list = &mut decays[at];
+            list.iter().position(|&d| d == days).unwrap_or_else(|| {
+                list.push(days);
+                list.len() - 1
+            })
+        });
+        indices.push((at, weight));
     }
-    let output = run_distinct(input, &unique, dot);
-    if unique.len() == variants.len() {
+    let output = run_distinct(input, &schedules, &decays, dot);
+    if schedules.len() == variants.len() {
         return output;
     }
+    let t = input.rows - input.signal_start;
+    let base = if input.weights_only {
+        0
+    } else {
+        input.groups + 1
+    };
     variants
         .iter()
         .zip(indices)
-        .map(|(v, i)| {
+        .map(|(v, (i, weight))| {
             output[i]
                 .iter()
                 .map(|out| {
-                    let mut result = out.clone();
-                    let size = (input.groups + 1 + usize::from(v.weighted))
-                        * (input.rows - input.signal_start);
-                    result.pnl.truncate(size);
-                    result.turnover.truncate(size);
-                    if !v.record_holdings {
-                        result.holdings = None;
+                    let select = |data: &[f64]| {
+                        let mut result =
+                            Vec::with_capacity((base + usize::from(weight.is_some())) * t);
+                        result.extend_from_slice(&data[..base * t]);
+                        if let Some(w) = weight {
+                            result.extend_from_slice(&data[(base + w) * t..(base + w + 1) * t]);
+                        }
+                        result
+                    };
+                    Output {
+                        pnl: select(&out.pnl),
+                        turnover: select(&out.turnover),
+                        exposure: out.exposure.clone(),
+                        first_live: out.first_live,
+                        bad_rows: out.bad_rows.clone(),
+                        stages: out.stages,
+                        holdings: if v.record_holdings {
+                            out.holdings.clone()
+                        } else {
+                            None
+                        },
                     }
-                    result
                 })
                 .collect()
         })
@@ -573,18 +905,20 @@ pub fn run_many(
 fn run_distinct(
     input: &Input<'_>,
     variants: &[Variant],
+    decays: &[Vec<usize>],
     dot: impl Fn(&[f64], &[f64]) -> f64 + Sync,
 ) -> Vec<Vec<Output>> {
     let mut common = input.clone();
-    common.weighted = variants.iter().any(|v| v.weighted);
+    common.weighted = decays.iter().any(|d| !d.is_empty());
     let input = &common;
-    const BLOCK: usize = 64;
     let n = input.cols;
     let t = input.rows - input.signal_start;
-    let books: Vec<_> = variants
-        .iter()
-        .map(|v| input.groups + 1 + usize::from(v.weighted))
-        .collect();
+    let base = if input.weights_only {
+        0
+    } else {
+        input.groups + 1
+    };
+    let books: Vec<_> = decays.iter().map(|d| base + d.len()).collect();
     let pools = input.universes.len();
     let mut outputs: Vec<Vec<_>> = books
         .iter()
@@ -593,7 +927,7 @@ fn run_distinct(
                 .map(|_| Output {
                     pnl: vec![0.0; books * t],
                     turnover: vec![0.0; books * t],
-                    exposure: vec![f64::NAN; 4 * t],
+                    exposure: vec![f64::NAN; if input.weights_only { 0 } else { 4 * t }],
                     first_live: t,
                     bad_rows: Vec::new(),
                     stages: [0.0; 5],
@@ -613,16 +947,17 @@ fn run_distinct(
     for (variant, config) in variants.iter().enumerate() {
         for pool in 0..pools {
             ls_indices.push(states.len());
-            let mut order = Vec::with_capacity(books[variant]);
-            order.push(input.groups);
-            if config.weighted {
-                order.push(books[variant] - 1);
-            }
-            for g in 0..input.groups {
-                order.push(g);
-            }
+            let order = (!input.weights_only)
+                .then_some(input.groups)
+                .into_iter()
+                .chain((0..decays[variant].len()).map(|k| input.groups + 1 + k))
+                .chain(0..if input.weights_only { 0 } else { input.groups });
             for group in order {
-                let is_weighted_book = config.weighted && group == books[variant] - 1;
+                let days = if group > input.groups {
+                    decays[variant][group - input.groups - 1]
+                } else {
+                    0
+                };
                 states.push(Book {
                     variant,
                     pool,
@@ -637,16 +972,8 @@ fn run_distinct(
                     },
                     active: vec![false; block],
                     first_live: t,
-                    past: if is_weighted_book && input.decay > 1 {
-                        vec![vec![0.0; n]; input.decay.max(1).min(t)]
-                    } else {
-                        Vec::new()
-                    },
-                    decayed: if is_weighted_book && input.decay > 1 {
-                        vec![0.0; n]
-                    } else {
-                        Vec::new()
-                    },
+                    days,
+                    decay: Decay::new(days, t),
                     holdings: (config.record_holdings && pool == 0 && group == input.groups).then(
                         || Holdings {
                             offsets: vec![0],
@@ -657,71 +984,61 @@ fn run_distinct(
             }
         }
     }
-    let local_cache = (variants.len() > 1).then(|| ExposureCache::new(t, pools));
+    let local_cache = (!input.weights_only && input.exposure_cache.is_none() && variants.len() > 1)
+        .then(|| ExposureCache::new(t, pools));
     let exposure_cache = input.exposure_cache.or(local_cache.as_ref());
     let mut clock = Clock {
         last: input.profile.then(Instant::now),
         stages: [Duration::ZERO; 5],
     };
-    const COL_TILE: usize = 256;
-    let n_tiles = n.div_ceil(COL_TILE);
-    let mut tiles: Vec<PriceTile> = if n_tiles <= 1 {
-        (0..n_tiles)
-            .map(|ti| PriceTile::new(input, ti * COL_TILE, ((ti + 1) * COL_TILE).min(n), block))
-            .collect()
-    } else {
-        (0..n_tiles)
-            .into_par_iter()
-            .map(|ti| PriceTile::new(input, ti * COL_TILE, ((ti + 1) * COL_TILE).min(n), block))
-            .collect()
-    };
+    // Initialize before entering a parallel iterator. Overlapping callers
+    // can wait on this lock without parking the Rayon workers it needs.
+    let cached = input
+        .exposure_cache
+        .and_then(|c| c.prices.as_ref())
+        .map(|prices| {
+            prices.get_or_init(|| {
+                let mut tiles = price_tiles(input, block);
+                (0..t)
+                    .step_by(block)
+                    .map(|begin| {
+                        let end = (begin + block).min(t);
+                        let mut prices = PriceBlock::new(input, end - begin);
+                        prices.fill(input, &mut tiles, begin, end);
+                        if !input.weights_only {
+                            prices.compact(input, begin, end);
+                        }
+                        prices
+                    })
+                    .collect()
+            })
+        });
+    let mut stream = cached
+        .is_none()
+        .then(|| (price_tiles(input, block), PriceBlock::new(input, block)));
+    let mut probe = vec![input.weights_only; pools];
     clock.mark(1);
-    let mut returns = vec![0.0; block * n];
-    let mut risk = [
-        vec![f64::NAN; block * n],
-        vec![f64::NAN; block * n],
-        vec![f64::NAN; block * n],
-    ];
     for begin in (0..t).step_by(block) {
         let end = (begin + block).min(t);
         let signals: Vec<_> = (begin..end)
             .into_par_iter()
-            .map_init(Cross::default, |cross, s| cross.prepare(input, s, &dot))
+            .map_init(Cross::default, |cross, s| {
+                cross.prepare(input, s, &probe, &dot)
+            })
             .collect();
         clock.mark(0);
-        if tiles.len() <= 1 {
-            if let Some(tile) = tiles.first_mut() {
-                tile.step_block(begin, end, input);
-                let len = (end - begin) * n;
-                returns[..len].copy_from_slice(&tile.ret_buf[..len]);
-                risk[0][..len].copy_from_slice(&tile.risk_buf[0][..len]);
-                risk[1][..len].copy_from_slice(&tile.risk_buf[1][..len]);
-                risk[2][..len].copy_from_slice(&tile.risk_buf[2][..len]);
-            }
+        let prices = if let Some(prices) = cached {
+            &prices[begin / block]
         } else {
-            tiles
-                .par_iter_mut()
-                .for_each(|tile| tile.step_block(begin, end, input));
-            let rows_in_blk = end - begin;
-            let [r0_all, r1_all, r2_all] = &mut risk;
-            returns[..rows_in_blk * n]
-                .par_chunks_mut(n)
-                .zip(r0_all[..rows_in_blk * n].par_chunks_mut(n))
-                .zip(r1_all[..rows_in_blk * n].par_chunks_mut(n))
-                .zip(r2_all[..rows_in_blk * n].par_chunks_mut(n))
-                .enumerate()
-                .for_each(|(offset, (((ret_row, r0), r1), r2))| {
-                    for tile in &tiles {
-                        let (c0, c1) = (tile.c0, tile.c1);
-                        let w = c1 - c0;
-                        let src = offset * w;
-                        ret_row[c0..c1].copy_from_slice(&tile.ret_buf[src..src + w]);
-                        r0[c0..c1].copy_from_slice(&tile.risk_buf[0][src..src + w]);
-                        r1[c0..c1].copy_from_slice(&tile.risk_buf[1][src..src + w]);
-                        r2[c0..c1].copy_from_slice(&tile.risk_buf[2][src..src + w]);
-                    }
-                });
-        }
+            let (tiles, prices) = stream.as_mut().unwrap();
+            prices.fill(input, tiles, begin, end);
+            &*prices
+        };
+        let PriceBlock {
+            returns,
+            risk,
+            centered,
+        } = prices;
         clock.mark(1);
         states.par_iter_mut().for_each(|state| {
             let pool = state.pool;
@@ -737,6 +1054,7 @@ fn run_distinct(
                 let at = dest * n;
                 let r = offset * n;
                 let plan = &day[pool];
+                let scheduled = s.is_multiple_of(config.rebalance);
                 let target = if group < input.groups {
                     RowTarget::Groups {
                         long: &plan.members[group],
@@ -751,26 +1069,17 @@ fn run_distinct(
                         long_budget: 0.5,
                         short_budget: 0.5,
                     }
-                } else if input.decay <= 1 {
-                    RowTarget::Dense(&plan.normalized)
                 } else {
-                    let history = state.past.len();
-                    for (v, &x) in state.past[s % history].iter_mut().zip(&plan.normalized) {
-                        *v = if x.is_nan() { 0.0 } else { x };
+                    if input.weights_only && scheduled && plan.can_open {
+                        state.first_live = state.first_live.min(dest);
                     }
-                    state.decayed.fill(0.0);
-                    for k in 0..input.decay.min(s + 1) {
-                        for (v, &x) in state.decayed.iter_mut().zip(&state.past[(s - k) % history])
-                        {
-                            *v += (input.decay - k) as f64 * x;
-                        }
-                    }
-                    let kk = (input.decay - 1).min(input.signal_start + s);
-                    let den = ((kk + 1) * input.decay) as f64 - (kk * (kk + 1)) as f64 / 2.0;
-                    for (v, &x) in state.decayed.iter_mut().zip(&plan.normalized) {
-                        *v = if x.is_nan() { f64::NAN } else { *v / den };
-                    }
-                    RowTarget::Dense(&state.decayed)
+                    state.decay.step(
+                        &plan.normalized,
+                        state.days,
+                        input.signal_start,
+                        s,
+                        scheduled,
+                    )
                 };
                 let market = Market {
                     rows: 1,
@@ -787,7 +1096,6 @@ fn run_distinct(
                         &input.sell[at..at + n]
                     },
                 };
-                let scheduled = s.is_multiple_of(config.rebalance);
                 (state.pnl[dest], state.turnover[dest]) = state.engine.step_opt(
                     0,
                     if scheduled { target } else { RowTarget::Hold },
@@ -820,39 +1128,53 @@ fn run_distinct(
             }
         });
         clock.mark(3);
+        if input.weights_only {
+            for (pool, needed) in probe.iter_mut().enumerate() {
+                *needed = states
+                    .iter()
+                    .any(|state| state.pool == pool && state.first_live == t);
+            }
+            continue;
+        }
         let exposures: Vec<_> = (0..(end - begin) * pools * variants.len())
             .into_par_iter()
-            .map_init(RowOps::default, |ops, item| {
-                let pool = item % pools;
-                let variant = (item / pools) % variants.len();
-                let offset = item / (pools * variants.len());
-                let s = begin + offset;
-                let state = &states[ls_indices[variant * pools + pool]];
-                let mut out = [f64::NAN; 4];
-                if input.execution_start + s < input.rows && state.active[offset] {
-                    let at = offset * n;
-                    let held = &state.held[at..at + n];
-                    let universe = &input.universes[pool][s * n..(s + 1) * n];
-                    let factors = [
-                        &input.logcap[s * n..(s + 1) * n],
-                        &risk[0][at..at + n],
-                        &risk[1][at..at + n],
-                        &risk[2][at..at + n],
-                    ];
-                    if let Some(cache) = exposure_cache {
-                        let means = cache.means[s * pools + pool]
-                            .get_or_init(|| factors.map(|r| ops.exposure_mean(r, universe)));
-                        for (k, r) in factors.iter().enumerate() {
-                            out[k] = ops.exposure_centered(held, r, universe, means[k]);
+            .map_init(
+                || (RowOps::default(), Default::default()),
+                |(ops, scratch), item| {
+                    let pool = item % pools;
+                    let variant = (item / pools) % variants.len();
+                    let offset = item / (pools * variants.len());
+                    let s = begin + offset;
+                    let state = &states[ls_indices[variant * pools + pool]];
+                    let mut out = [f64::NAN; 4];
+                    if input.execution_start + s < input.rows && state.active[offset] {
+                        let at = offset * n;
+                        let held = &state.held[at..at + n];
+                        if let Some(row) = centered.get(offset * pools + pool) {
+                            return row.exposure(held, scratch);
                         }
-                    } else {
-                        for (k, r) in factors.iter().enumerate() {
-                            out[k] = ops.exposure(held, r, universe);
+                        let universe = &input.universes[pool][s * n..(s + 1) * n];
+                        let factors = [
+                            &input.logcap[s * n..(s + 1) * n],
+                            &risk[0][at..at + n],
+                            &risk[1][at..at + n],
+                            &risk[2][at..at + n],
+                        ];
+                        if let Some(cache) = exposure_cache {
+                            let means = cache.means[s * pools + pool]
+                                .get_or_init(|| factors.map(|r| ops.exposure_mean(r, universe)));
+                            for (k, r) in factors.iter().enumerate() {
+                                out[k] = ops.exposure_centered(held, r, universe, means[k]);
+                            }
+                        } else {
+                            for (k, r) in factors.iter().enumerate() {
+                                out[k] = ops.exposure(held, r, universe);
+                            }
                         }
                     }
-                }
-                out
-            })
+                    out
+                },
+            )
             .collect();
         for (variant, config) in variants.iter().enumerate() {
             for (offset, day) in signals.iter().enumerate() {
@@ -875,11 +1197,15 @@ fn run_distinct(
         clock.mark(4);
     }
     for state in states {
-        let group = state.group;
+        let group = if input.weights_only {
+            state.group - input.groups - 1
+        } else {
+            state.group
+        };
         let out = &mut outputs[state.variant][state.pool];
         out.pnl[group * t..(group + 1) * t].copy_from_slice(&state.pnl);
         out.turnover[group * t..(group + 1) * t].copy_from_slice(&state.turnover);
-        if group == input.groups {
+        if input.weights_only || group == input.groups {
             out.first_live = state.first_live;
             out.holdings = state.holdings;
         }
@@ -923,6 +1249,7 @@ mod tests {
             decay: 3,
             weighted: true,
             profile: false,
+            weights_only: false,
             rebalance: 1,
             record_holdings: false,
             exposure_cache: None,
@@ -1016,27 +1343,32 @@ mod tests {
             decay: 3,
             weighted: false,
             profile: false,
+            weights_only: false,
             rebalance: 1,
             record_holdings: true,
             exposure_cache: Some(&cache),
         };
         let variants = [
             Variant {
+                decay: 3,
                 rebalance: 3,
                 weighted: true,
                 record_holdings: false,
             },
             Variant {
+                decay: 3,
                 rebalance: 1,
                 weighted: false,
                 record_holdings: true,
             },
             Variant {
+                decay: 3,
                 rebalance: 3,
                 weighted: false,
                 record_holdings: true,
             },
             Variant {
+                decay: 3,
                 rebalance: 65,
                 weighted: true,
                 record_holdings: true,
@@ -1085,5 +1417,209 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compact_decay_and_ledger_match_naive_dense_history() {
+        let n = 313;
+        let rows = 144;
+        let start = 37;
+        let dot = |x: &[f64], y: &[f64]| {
+            crate::weights::sum(&x.iter().zip(y).map(|(a, b)| a * b).collect::<Vec<_>>())
+        };
+        for days in [0usize, 1, 2, 6, 12] {
+            for rebalance in [1, 5] {
+                let mut history: Vec<Vec<f64>> = Vec::new();
+                let mut compact = Decay::new(days, rows);
+                let mut sparse = Engine::new(1, n);
+                let mut dense = Engine::new(1, n);
+                for s in 0..rows {
+                    let mut row = Normalized::default();
+                    let mut want = vec![f64::NAN; n];
+                    let mut buy = vec![true; n];
+                    let mut sell = vec![true; n];
+                    let mut returns = vec![0.; n];
+                    for j in 0..n {
+                        let id = j * 23 + s * 5;
+                        if (j + s / 3) % 5 < 3 {
+                            want[j] = match id % 19 {
+                                _ if s == 63 || id % 13 == 0 => f64::NAN,
+                                0 => -0.0,
+                                _ => ((id % 29) as f64 - 14.0) / 1703.0,
+                            };
+                            row.cols.push(j);
+                            row.weights.push(want[j]);
+                        }
+                        let stop = id % 17 == 0 || (j == 3 && (3..23).contains(&s));
+                        buy[j] = !stop && id % 7 != 0;
+                        sell[j] = !stop && id % 11 != 0;
+                        returns[j] = if stop {
+                            f64::NAN
+                        } else {
+                            (id % 101) as f64 / 1000.0 - 0.05
+                        };
+                    }
+                    history.push(want.clone());
+                    if days > 1 {
+                        let kk = (days - 1).min(start + s);
+                        let den = ((kk + 1) * days) as f64 - (kk * (kk + 1)) as f64 / 2.0;
+                        for (j, v) in want.iter_mut().enumerate() {
+                            if !v.is_nan() {
+                                let mut total = 0.;
+                                for k in 0..days.min(s + 1) {
+                                    let x = history[s - k][j];
+                                    total += (days - k) as f64 * if x.is_nan() { 0.0 } else { x };
+                                }
+                                *v = total / den;
+                            }
+                        }
+                    }
+                    let market = Market {
+                        rows: 1,
+                        cols: n,
+                        returns: &returns,
+                        buy: &buy,
+                        sell: &sell,
+                    };
+                    let scheduled = s % rebalance == 0;
+                    let target = compact.step(&row, days, start, s, scheduled);
+                    if let RowTarget::Indexed(cols, values) = &target {
+                        for (&j, &v) in cols.iter().zip(*values) {
+                            assert_eq!(v.to_bits(), want[j].to_bits());
+                        }
+                    }
+                    let a = sparse.step(0, target, &market, 0, &dot);
+                    let b = dense.step(
+                        0,
+                        if scheduled {
+                            RowTarget::Dense(&want)
+                        } else {
+                            RowTarget::Hold
+                        },
+                        &market,
+                        0,
+                        &dot,
+                    );
+                    assert_eq!(
+                        [a.0.to_bits(), a.1.to_bits()],
+                        [b.0.to_bits(), b.1.to_bits()]
+                    );
+                    assert!(
+                        sparse
+                            .held()
+                            .iter()
+                            .zip(dense.held())
+                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_decays_share_group_books_and_cached_risks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (rows, n) = (275, 41);
+        let data: Vec<_> = (0..rows * n)
+            .map(|k| 1.0 + (k % 113) as f64 / 100.)
+            .collect();
+        let ones = vec![1.; rows * n];
+        let pool = vec![true; rows * n];
+        let cache = ExposureCache::with_prices(rows, 1);
+        let mut input = Input {
+            rows,
+            cols: n,
+            signal_start: 0,
+            execution_start: 1,
+            factor: &data,
+            logcap: &data,
+            industry: Labels::I64(&[]),
+            industry_zero_missing: false,
+            vectors: vec![],
+            universes: vec![&pool],
+            price: Numbers::F64(&data),
+            close: Numbers::F64(&data),
+            adjustment: Numbers::F64(&ones),
+            buy: &[],
+            sell: &[],
+            groups: 5,
+            neutralize: 0,
+            decay: 0,
+            weighted: true,
+            weights_only: false,
+            profile: false,
+            rebalance: 1,
+            record_holdings: true,
+            exposure_cache: Some(&cache),
+        };
+        let variants = [0, 1, 6, 12, 6].map(|decay| Variant {
+            decay,
+            rebalance: 1,
+            weighted: true,
+            record_holdings: decay != 1,
+        });
+        let calls = AtomicUsize::new(0);
+        let dot = |x: &[f64], y: &[f64]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            x.iter().zip(y).map(|(a, b)| a * b).sum()
+        };
+        let full = run_many(&input, &variants, dot);
+        // Five groups, L/S and just three weighted ledgers, no duplicate days.
+        assert_eq!(calls.load(Ordering::Relaxed), (5 + 1 + 3) * (rows - 1));
+        let blocks = cache.prices.as_ref().unwrap().get().unwrap();
+        assert_eq!(blocks.len(), rows.div_ceil(BLOCK));
+        assert!(blocks[3].risk[2][50 * n].is_finite());
+        let again = run_many(&input, &variants, dot);
+        input.exposure_cache = None;
+        let bits = |a: &[f64]| a.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for ((v, result), repeat) in variants.iter().zip(&full).zip(again) {
+            input.decay = v.decay;
+            input.record_holdings = v.record_holdings;
+            let single = run(&input, dot);
+            for actual in [&result[0], &repeat[0]] {
+                let expected = &single[0];
+                assert_eq!(bits(&actual.pnl), bits(&expected.pnl));
+                assert_eq!(bits(&actual.turnover), bits(&expected.turnover));
+                assert_eq!(bits(&actual.exposure), bits(&expected.exposure));
+                assert_eq!(actual.first_live, expected.first_live);
+                assert_eq!(actual.bad_rows, expected.bad_rows);
+                assert_eq!(
+                    actual.holdings.as_ref().map(|h| bits(&h.weights)),
+                    expected.holdings.as_ref().map(|h| bits(&h.weights))
+                );
+            }
+        }
+        // With narrow membership the same cache stores centered values
+        // instead of three full risk panels. Restore zeros before summing.
+        let narrow: Vec<_> = (0..n * rows).map(|i| i % 3 == 0).collect();
+        let compact = ExposureCache::with_prices(rows, 1);
+        input.universes = vec![&narrow];
+        let expected = run(&input, dot);
+        input.exposure_cache = Some(&compact);
+        let actual = run(&input, dot);
+        assert_eq!(bits(&expected[0].exposure), bits(&actual[0].exposure));
+        let first = &compact.prices.as_ref().unwrap().get().unwrap()[0];
+        assert!(first.risk[0].is_empty());
+        assert_eq!(first.centered.len(), BLOCK);
+        input.universes = vec![&pool];
+        let fast_cache = ExposureCache::with_prices(rows, 1);
+        input.exposure_cache = Some(&fast_cache);
+        input.weights_only = true;
+        let fast = run_many(&input, &variants, dot);
+        for (actual, expected) in fast.iter().zip(&full) {
+            assert_eq!(bits(&actual[0].pnl), bits(&expected[0].pnl[6 * rows..]));
+            assert_eq!(
+                bits(&actual[0].turnover),
+                bits(&expected[0].turnover[6 * rows..])
+            );
+            assert_eq!(actual[0].first_live, expected[0].first_live);
+            assert!(actual[0].exposure.is_empty() && actual[0].holdings.is_none());
+        }
+        assert!(
+            fast_cache.prices.as_ref().unwrap().get().unwrap()[0]
+                .risk
+                .iter()
+                .all(Vec::is_empty)
+        );
     }
 }

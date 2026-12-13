@@ -164,13 +164,25 @@ class GroupBacktest:
     # 名字 → 逐日 RankIC：long_short（全池）、top（top 1/10 组内）
     rank_ic: dict | None = None
 
+    @property
+    def weights_only(self):
+        return "long_short" not in self.pnl
+
+    def _require_book(self, name):
+        if self.weights_only and name != "weights":
+            raise ValueError(
+                "weights_only=True 时仅有 weights 组合，无法使用分组或多空结果"
+            )
+
     def table(self, name="long_short", by=None):
         """绩效表：行是年份或季度加全历史，列是 return、sharpe、turnover、maxdrawdown、margin。"""
+        self._require_book(name)
         return metrics.summary_table(
             self.pnl[name], self.turnover[name], self.dates, by or self.by, PERIODS
         )
 
     def curves(self, name="long_short"):
+        self._require_book(name)
         return metrics.curves(self.pnl[name])
 
     def exposure_mean(self):
@@ -196,6 +208,7 @@ class GroupBacktest:
         top 10%（只支持 10 分组，第 1 组就是 top 10%）从分组线里拿出来，单独用绿色
         实线画在多空线旁边；默认保持原来的画法，公开输出逐位不变。
         """
+        self._require_book("long_short")
         extra = None
         show = ("weights" in self.pnl) if weights_line is None else weights_line
         if show:
@@ -242,10 +255,10 @@ class GroupBacktest:
             "universe": self.universe,
             "trade_at": self.trade_at,
             "n_groups": self.n_groups,
-            "long_short": self.table("long_short").to_dicts(),
-            "top": self.table("top").to_dicts(),
-            "exposure_mean": self.exposure_mean(),
         }
+        for name in ("weights",) if self.weights_only else ("long_short", "top"):
+            out[name] = self.table(name).to_dicts()
+        out["exposure_mean"] = self.exposure_mean()
         if self.rank_ic:
             out["rank_ic_mean"] = self.rank_ic_mean()
         if self.subs:
@@ -255,9 +268,10 @@ class GroupBacktest:
     def text(self):
         """两张绩效表和风险暴露均值的纯文本。"""
         lines = [f"{self.universe}  trade_at={self.trade_at}  n_groups={self.n_groups}"]
-        for name in ("long_short", "top"):
+        for name in ("weights",) if self.weights_only else ("long_short", "top"):
             lines += ["", name, _format(self.table(name))]
-        lines += ["", "risk exposure (mean)"]
+        if self.exposure:
+            lines += ["", "risk exposure (mean)"]
         lines += [f"  {k:<12}{v:>10.4f}" for k, v in self.exposure_mean().items()]
         mean_ic = self.rank_ic_mean()
         if mean_ic:
@@ -340,6 +354,7 @@ def run(
     record_holdings=False,
     by="year",
     weights_portfolio=False,
+    weights_only: bool = False,
     sub_universes=True,
     rank_ic=False,
     window=IS,
@@ -355,6 +370,7 @@ def run(
     - record_holdings：可选记录主池多空的稀疏实际持仓，仅保存调仓成交日。
     - vector_neut：一个或一组 (T, N) 风险向量，依次做截面正交。
     - weights_portfolio：另算一个直接按全池归一化权重持仓的多空组合。
+    - weights_only：仅计算全池权重组合，省去分组、多空和暴露，不支持持仓快照及 RankIC。
     - sub_universes：用大池时把嵌套的小池各跑一遍，放在结果的 `subs` 里。
     - rank_ic：额外算逐日 RankIC（全池一条、top 1/10 组内一条），存到
       `result.rank_ic`；默认不算，免得给批量回测增加开销。
@@ -389,11 +405,16 @@ def _prepare(
     record_holdings=False,
     by="year",
     weights_portfolio=False,
+    weights_only: bool = False,
     sub_universes=True,
     rank_ic=False,
     window=IS,
     _shared=None,
 ):
+    if not isinstance(weights_only, (bool, np.bool_)):
+        raise ValueError("weights_only 必须为布尔值")
+    if weights_only and (record_holdings or rank_ic):
+        raise ValueError("weights_only=True 不支持 record_holdings 或 rank_ic")
     if trade_at not in ("open", "close"):
         raise ValueError("trade_at 只能是 'open' 或 'close'")
     if (
@@ -480,15 +501,25 @@ def _prepare(
         if vector_neut is None
         else (vector_neut if isinstance(vector_neut, (list, tuple)) else [vector_neut])
     )
+
     # ashare 显式指定信号行和成交行的错位；引擎不推断交易时点。
-    args = (
-        x,
-        history[trade_at],
-        history["close"],
-        history["adj_factor"],
-        logcap,
-        masks,
-    )
+    def prices(name):
+        if _shared is None:
+            return history[name]
+
+        def contiguous():
+            raw = np.asarray(history[name])
+            dtype = raw.dtype if raw.dtype in (np.float32, np.float64) else np.float64
+            return np.ascontiguousarray(raw, dtype=dtype)
+
+        return reuse(("prices", name, len(dates)), contiguous)
+
+    args = (x, prices(trade_at), prices("close"), prices("adj_factor"), logcap, masks)
+    # 旧入口把 <=1 的衰减视为不衰减，且接受 3.0 这类整数值。
+    if decay <= 1:
+        decay = 0
+    elif int(decay) != decay:
+        raise ValueError("decay 必须为整数")
     options = dict(
         signal_start=first,
         execution_start=first + 1,
@@ -499,14 +530,15 @@ def _prepare(
         can_sell=can_sell,
         n_groups=n_groups,
         neutralize=group_neutralize,
-        decay=0 if decay <= 1 else decay,
-        weighted=weights_portfolio,
+        decay=int(decay),
+        weighted=weights_portfolio or weights_only,
+        weights_only=weights_only,
         rebalance=rebalance,
         record_holdings=record_holdings,
     )
     if _shared is not None:
         options["exposure_cache"] = reuse(
-            ("exposure", window_key, tuple(names), pool_start),
+            ("exposure", window_key, tuple(names), pool_start, trade_at, weights_only),
             lambda: panelbt.GroupExposureCache(logcap, masks, args[2], args[3], first),
         )
     key = (
@@ -519,7 +551,7 @@ def _prepare(
         n_groups,
         group_neutralize,
         tuple(id(v) for v in vectors),
-        options["decay"],
+        weights_only,
     )
 
     def make_ic_forward():
@@ -549,9 +581,11 @@ def _prepare(
             p = np.pad(p, ((0, 0), (first, 0)), constant_values=np.nan)
             turn = np.pad(turn, ((0, 0), (first, 0)), constant_values=np.nan)
             exp = np.pad(out["exposure"], ((0, 0), (first, 0)), constant_values=np.nan)
-            pnl = {"long_short": p[n_groups], "top": p[0]}
-            turnover = {"long_short": turn[n_groups], "top": turn[0]}
-            if weights_portfolio:
+            pnl = {} if weights_only else {"long_short": p[n_groups], "top": p[0]}
+            turnover = (
+                {} if weights_only else {"long_short": turn[n_groups], "top": turn[0]}
+            )
+            if weights_portfolio or weights_only:
                 pnl["weights"], turnover["weights"] = p[-1], turn[-1]
             holdings = out.get("holdings")
             if holdings is not None:
@@ -575,10 +609,12 @@ def _prepare(
                     trade_at=trade_at,
                     n_groups=n_groups,
                     dates=dates,
-                    group_pnl=p[:n_groups].copy(),
+                    group_pnl=p[: 0 if weights_only else n_groups].copy(),
                     pnl=pnl,
                     turnover=turnover,
-                    exposure=dict(
+                    exposure={}
+                    if weights_only
+                    else dict(
                         zip(
                             ("size", "reversal_20", "reversal_60", "momentum"),
                             exp,
@@ -609,25 +645,38 @@ class _Prepared:
 
 
 def run_many(
-    factors, panel, configurations, *, workers=1, on_result=None, executor=None
+    factors,
+    panel,
+    configurations,
+    *,
+    workers=1,
+    on_result=None,
+    executor=None,
+    weights_only: bool = False,
 ):
     """一次任务的多个回测，按输入顺序返回；参数字典与 run 相同（不含 factor/panel）。
 
-    每个因子都与同一面板对齐。只在本次调用内共享窗口市值、股票池与风险均值，
+    每个因子都与同一面板对齐。weights_only 是各配置的默认值。任务内共享窗口市值、股票池、收益及风险，
     workers 控制独立回测的并发数。on_result(index, result) 在调用线程按完成顺序通知，
     供下游统计与剩余回测重叠执行；返回值仍按输入顺序排列。调用期间不得修改任何输入及其底层别名。
     可传入由调用方管理的线程池 executor，让回测与下游统计共用同一并发预算。
     """
+    from collections import Counter
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from contextlib import ExitStack
 
     factors, configurations = list(factors), list(configurations)
     if len(factors) != len(configurations):
         raise ValueError("factors 与 configurations 数量必须一致")
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError("workers 必须为正整数")
+    if not isinstance(weights_only, (bool, np.bool_)):
+        raise ValueError("weights_only 必须为布尔值")
     shared = {}
     prepared = [
-        _prepare(factor, panel, **config, _shared=shared)
+        _prepare(
+            factor, panel, **{"weights_only": weights_only, **config}, _shared=shared
+        )
         for factor, config in zip(factors, configurations, strict=True)
     ]
 
@@ -640,7 +689,7 @@ def run_many(
         if len(batch) == 1:
             outputs = [panelbt.run_group_weights(*p.args, **p.options)]
         else:
-            ledger = {"rebalance", "weighted", "record_holdings"}
+            ledger = {"rebalance", "weighted", "record_holdings", "decay"}
             outputs = panelbt.run_group_weights_batch(
                 *p.args,
                 **{k: v for k, v in p.options.items() if k not in ledger},
@@ -678,12 +727,36 @@ def run_many(
             # 回调可先提交统计，再排下一批回测，避免队列中所有回测挡住统计。
             refill()
 
-    if executor is not None:
-        dispatch(executor)
-    elif workers == 1:
-        for batch in batches.values():
-            collect(execute(batch))
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
+    # 只为有第二批使用者的行情分配缓存。按整次任务限额，超限继续流式推进。
+    heads = [batch[0][1] for batch in batches.values()]
+    # 每个大面板批次内部已用 Rayon 并行。仅收紧自建线程池，外部执行器遵照调用方预算。
+    if executor is None and any(p.args[0].size >= 1_000_000 for p in heads):
+        workers = min(workers, 4)
+    counts = Counter(p.options["exposure_cache"] for p in heads)
+    budget = 512 * 1024**2
+    bound = {}
+    with ExitStack() as stack:
+        for p in heads:
+            cache = p.options["exposure_cache"]
+            if counts[cache] < 2:
+                continue
+            only = p.options["weights_only"]
+            size = p.args[0].size * (8 if only else 32)
+            if cache not in bound and size <= budget:
+                bound[cache] = stack.enter_context(
+                    cache.with_prices(
+                        p.args[1], p.options["execution_start"], weights_only=only
+                    )
+                )
+                budget -= size
+            if cache in bound:
+                p.options["exposure_cache"] = bound[cache]
+        if executor is not None:
             dispatch(executor)
+        elif workers == 1:
+            for batch in batches.values():
+                collect(execute(batch))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                dispatch(executor)
     return ordered

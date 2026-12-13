@@ -416,3 +416,27 @@ def test_window_hides_everything_after_the_stop_date():
     )
     with pytest.raises(ValueError):
         groupbt.run(factor, panel, "ALL", window=("20250101", "20160101"))
+
+
+def test_weights_only_preserves_first_live_even_when_extremes_cannot_trade():
+    # P-068：首日中间组能成交，但分组多空两端都被冻结，所有序列从后者起算。
+    panel = make_panel(n=64, limits=False)
+    panel["is_listed"][:] = True
+    factor = np.tile(np.arange(64.0), (panel.shape[0], 1))
+    panel["can_sell_open"][1, :6] = False
+    panel["can_buy_open"][1, -7:] = False
+    full = groupbt.run(
+        factor, panel, "ALL", weights_portfolio=True, sub_universes=False
+    )
+    fast = groupbt.run(factor, panel, "ALL", weights_only=True, sub_universes=False)
+    assert np.isnan(full.pnl["weights"][1]) and np.isfinite(full.pnl["weights"][2])
+    assert fast.pnl["weights"].tobytes() == full.pnl["weights"].tobytes()
+    assert fast.turnover["weights"].tobytes() == full.turnover["weights"].tobytes()
+    assert fast.group_pnl.shape == (0, panel.shape[0]) and not fast.exposure
+    assert "weights" in fast.text() and "weights" in fast.to_dict()
+    for method in (fast.chart, fast.html, fast.curves, fast.table):
+        with pytest.raises(ValueError, match="weights_only"):
+            method()
+    for option in (dict(record_holdings=True), dict(rank_ic=True)):
+        with pytest.raises(ValueError, match="weights_only"):
+            groupbt.run(factor, panel, "ALL", weights_only=True, **option)
