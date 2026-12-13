@@ -200,7 +200,7 @@ class Journal:
         identity = {
             "version": 3,
             "symbols": self.broker.symbols,
-            "config": json.loads(self.broker.dump())["config"],
+            "config": json.loads(self.broker._core._config_json()),
         }
         if manifest.exists():
             if json.loads(manifest.read_bytes()) != identity:
