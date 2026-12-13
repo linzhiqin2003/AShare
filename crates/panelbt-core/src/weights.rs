@@ -57,6 +57,8 @@ struct Scratch {
     cols: Vec<usize>,
     frozen: Vec<bool>,
     select: Vec<f64>,
+    negative: Vec<f64>,
+    positive: Vec<f64>,
     huge_target: bool,
 }
 
@@ -102,7 +104,26 @@ impl Scratch {
         if positive { s } else { -s }
     }
 
-    fn advance(&mut self, market: &Market<'_>, start: usize) {
+    // A normalized row mixes signs almost at random. Compact both sides in
+    // column order without branching on the sign. Never add padding zeros:
+    // they would change the shape of the NumPy reduction tree.
+    fn sides(&mut self, free_only: bool) -> (f64, f64) {
+        self.positive.resize(self.target.len(), 0.0);
+        self.negative.resize(self.target.len(), 0.0);
+        let (mut pos, mut neg) = (0, 0);
+        for (j, &v) in self.target.iter().enumerate() {
+            if free_only && self.frozen[j] {
+                continue;
+            }
+            self.positive[pos] = v;
+            self.negative[neg] = v;
+            pos += usize::from(v > 0.0);
+            neg += usize::from(v < 0.0);
+        }
+        (sum(&self.positive[..pos]), -sum(&self.negative[..neg]))
+    }
+
+    fn advance(&mut self, market: &Market<'_>, start: usize, indexed: bool) {
         self.frozen.clear();
         self.frozen.resize(self.cols.len(), false);
         let buy_row = if market.buy.is_empty() {
@@ -127,8 +148,8 @@ impl Scratch {
                 let col = self.cols[j];
                 let buy = buy_row.is_empty() || buy_row[col];
                 let sell = sell_row.is_empty() || sell_row[col];
-                if (cand > prev + TOL && !direction_allowed(true, buy, sell))
-                    || (cand < prev - TOL && !direction_allowed(false, buy, sell))
+                if (!direction_allowed(true, buy, sell) && cand > prev + TOL)
+                    || (!direction_allowed(false, buy, sell) && cand < prev - TOL)
                 {
                     self.frozen[j] = true;
                     changed = true;
@@ -138,28 +159,56 @@ impl Scratch {
                 return;
             }
         }
-        let long = self.selected_sum(false, true, None);
-        let short = self.selected_sum(false, false, None);
+        let (long, short) = if indexed {
+            self.sides(false)
+        } else {
+            (
+                self.selected_sum(false, true, None),
+                self.selected_sum(false, false, None),
+            )
+        };
         loop {
-            let sl = if long > 0.0 {
-                let used_long = self.selected_sum(true, true, Some(true));
-                let free_long = self.selected_sum(false, true, Some(false));
-                if free_long > 0.0 {
-                    positive(long - used_long) / free_long
-                } else {
-                    0.0
+            let (used_long, used_short, free_long, free_short) = if indexed {
+                let (fl, fs) = self.sides(true);
+                self.select.clear();
+                let mut neg = 0;
+                for (&frozen, &prev) in self.frozen.iter().zip(&self.previous) {
+                    if frozen {
+                        if prev > 0.0 {
+                            self.select.push(prev);
+                        } else if prev < 0.0 {
+                            self.negative[neg] = prev;
+                            neg += 1;
+                        }
+                    }
                 }
+                (sum(&self.select), -sum(&self.negative[..neg]), fl, fs)
+            } else {
+                let (ul, fl) = if long > 0.0 {
+                    (
+                        self.selected_sum(true, true, Some(true)),
+                        self.selected_sum(false, true, Some(false)),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                let (us, fs) = if short > 0.0 {
+                    (
+                        self.selected_sum(true, false, Some(true)),
+                        self.selected_sum(false, false, Some(false)),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                (ul, us, fl, fs)
+            };
+            let sl = if long > 0.0 && free_long > 0.0 {
+                positive(long - used_long) / free_long
             } else {
                 0.0
             };
-            let ss = if short > 0.0 {
-                let used_short = self.selected_sum(true, false, Some(true));
-                let free_short = self.selected_sum(false, false, Some(false));
-                if free_short > 0.0 {
-                    positive(short - used_short) / free_short
-                } else {
-                    0.0
-                }
+            let ss = if short > 0.0 && free_short > 0.0 {
+                positive(short - used_short) / free_short
             } else {
                 0.0
             };
@@ -169,20 +218,18 @@ impl Scratch {
                 let target = self.target[j];
                 let cand = if self.frozen[j] {
                     prev
-                } else if target > 0.0 {
-                    target * sl
-                } else if target < 0.0 {
-                    target * ss
-                } else {
+                } else if target == 0.0 {
                     0.0
+                } else {
+                    target * if target > 0.0 { sl } else { ss }
                 };
                 self.current[j] = cand;
                 if !self.frozen[j] {
                     let col = self.cols[j];
                     let buy = buy_row.is_empty() || buy_row[col];
                     let sell = sell_row.is_empty() || sell_row[col];
-                    if (cand > prev + TOL && !direction_allowed(true, buy, sell))
-                        || (cand < prev - TOL && !direction_allowed(false, buy, sell))
+                    if (!direction_allowed(true, buy, sell) && cand > prev + TOL)
+                        || (!direction_allowed(false, buy, sell) && cand < prev - TOL)
                     {
                         self.frozen[j] = true;
                         changed = true;
@@ -199,6 +246,8 @@ impl Scratch {
 /// A target row, with group member columns in ascending order.
 pub enum RowTarget<'a> {
     Hold,
+    /// Ascending pool columns and matching compact weights (including gaps).
+    Indexed(&'a [usize], &'a [f64]),
     Dense(&'a [f64]),
     Groups {
         long: &'a [usize],
@@ -260,12 +309,31 @@ impl Engine {
         scratch.returns.clear();
         scratch.huge_target = false;
         let ret_row = &market.returns[start..start + market.cols];
+        let indexed = matches!(plan, RowTarget::Indexed(..));
         let hold = matches!(plan, RowTarget::Hold);
         match plan {
             RowTarget::Hold => {
                 for &col in live.iter() {
                     let prev = previous[col];
                     scratch.push_finite_want(col, prev, prev, ret_row[col]);
+                }
+            }
+            RowTarget::Indexed(columns, weights) => {
+                // Frozen holdings can outlive pool membership. Merge them
+                // back in the exact order used by the dense dot and turnover.
+                let mut i = 0;
+                for (&col, &want) in columns.iter().zip(weights) {
+                    while i < live.len() && live[i] < col {
+                        let prev = live[i];
+                        scratch.push(prev, 0.0, previous[prev], ret_row[prev]);
+                        i += 1;
+                    }
+                    let prev = previous[col];
+                    i += usize::from(prev != 0.0);
+                    scratch.push(col, want, prev, ret_row[col]);
+                }
+                for &col in &live[i..] {
+                    scratch.push(col, 0.0, previous[col], ret_row[col]);
                 }
             }
             RowTarget::Dense(target) => {
@@ -350,7 +418,7 @@ impl Engine {
         } else if market.buy.is_empty() && market.sell.is_empty() {
             scratch.current.copy_from_slice(&scratch.target);
         } else {
-            scratch.advance(market, start);
+            scratch.advance(market, start, indexed);
         }
         let pnl = dot(&scratch.current, &scratch.returns);
         scratch.select.clear();
