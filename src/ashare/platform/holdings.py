@@ -1,5 +1,6 @@
 """实际多空持仓：按调仓日存稀疏快照，单日查询只解压相邻两次快照。"""
 
+import sys
 from functools import cached_property
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -10,12 +11,28 @@ def mean_days(snapshot, stop):
     """只计窗口内观察到的连续同侧区间，窗口两端不外推。
 
     多头、空头各自：总持仓天数 ÷ 新进次数（上一快照同侧没有这只即算新进）。
-    整数运算，向量化；与逐快照集合运算的写法结果完全相同（测试有对照）。
+    整数运算，与逐快照集合运算的写法结果完全相同（测试有对照）。
     """
-    days = np.asarray(snapshot["days"], dtype=np.int64)
-    n = len(days)
+    n = len(snapshot["days"])
     if n == 0:
         return None, None
+    # 研究任务已经装入分组引擎。独立读取历史归档不应为统计两个数字加载整套回测库。
+    kernel = getattr(sys.modules.get("panelbt._core"), "holding_intervals", None)
+    if kernel is not None:
+        fields = ("days", "offsets", "columns", "weights")
+        values = tuple(snapshot[name] for name in fields)
+        dtypes = (np.uintp, np.uintp, np.uint32, np.float64)
+        if all(
+            isinstance(a, np.ndarray)
+            and a.dtype == dtype
+            and a.ndim == 1
+            and a.flags.c_contiguous
+            and a.flags.aligned
+            for a, dtype in zip(values, dtypes, strict=True)
+        ):
+            pairs = kernel(*values, int(stop))
+            return tuple(total / count if count else None for total, count in pairs)
+    days = np.asarray(snapshot["days"], dtype=np.int64)
     offsets = np.asarray(snapshot["offsets"], dtype=np.int64)
     columns = np.asarray(snapshot["columns"], dtype=np.int64)
     weights = np.asarray(snapshot["weights"])

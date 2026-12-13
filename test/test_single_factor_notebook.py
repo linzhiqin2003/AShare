@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -240,3 +241,15 @@ def test_run_single_factor_validation_and_missing_plotly_hint(monkeypatch):
         panel=panel,
     )
     assert len(res["figures"]) == 8
+
+
+def test_import_does_not_leak_ashare_data_dir(monkeypatch):
+    """回归（2026-12-12 CI run 48972675967）：导入单因子辅助模块不得向 os.environ
+    写入 ASHARE_DATA_DIR，否则随机执行顺序下会污染同 worker 的后续测试。"""
+    monkeypatch.delenv("ASHARE_DATA_DIR", raising=False)
+    mod = _load_helper()
+    assert "ASHARE_DATA_DIR" not in os.environ
+    assert mod._default_data_root() == mod.DATA_DIR
+
+    monkeypatch.setenv("ASHARE_DATA_DIR", "/tmp/custom-ashare-data")
+    assert mod._default_data_root() == Path("/tmp/custom-ashare-data")
