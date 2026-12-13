@@ -428,6 +428,8 @@ impl Engine<SimpleCosts, SimpleLots> {
             || state.auction_done.len() != state.config.symbols
             || state.corporate_done.len() != state.config.symbols
             || state.corporate_dates.len() != state.config.symbols
+            // Reject an unrepresentable final ID before checking individual orders.
+            || state.order_offset > u64::MAX - state.orders.len() as u64
             || state.orders.iter().enumerate().any(|(i, o)| {
                 o.symbol >= state.config.symbols || o.id != state.order_offset + i as u64 + 1
             })
