@@ -2304,11 +2304,9 @@ impl Simulator {
     #[pyo3(signature = (blob, digest=None))]
     fn load(&mut self, py: Python<'_>, blob: &[u8], digest: Option<&[u8]>) -> PyResult<()> {
         let header = self.header(py, digest.unwrap_or(&self.market_digest))?;
-        let mut fresh = self.stepper.clone();
-        with_vectors!(py, self.arrays, |v| fresh.decode(blob, &header, v))
-            .map_err(PyValueError::new_err)?;
-        self.stepper = fresh;
-        Ok(())
+        // decode validates the full payload before it changes either owner.
+        with_vectors!(py, self.arrays, |v| self.stepper.decode(blob, &header, v))
+            .map_err(PyValueError::new_err)
     }
 }
 
