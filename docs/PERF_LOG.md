@@ -93,6 +93,10 @@ AB、BA 两对独立进程。312 项完整回测中位 64.56 → 20.04 秒（3.2
 | [P-036](perf_log.d/P-036-portfolio-presolve.md) | 组合优化固定股票精确消元预处理（折叠进预算/暴露/换手/跟踪误差 SOC 标量行）与 `portopt.solve_many` 零克隆 | `portfolio_N2000_40pctFixed_clarabel` `76.61 → 43.87 ms`（**1.75×**）；`rust` `81.92 → 47.53 ms`（**1.72×**） | `dw = 2.56e-7`、`dobj = 1.17e-13`；覆盖全冻结与 `update_vectors` | `main`（本批） |
 | [P-037](perf_log.d/P-037-panelbt-tall-batch.md) | `panelbt` 标量时间参数长度 1 零拷贝（省 78.4 MB）、`Output.written_daily` 稀疏平面追踪、新增恒定内存 `bt.run_batch_summary` | BTC 5m（700k×1）：全张量 `batch K=64` `1161.8 → 507.7 ms`（**2.29×**）；单次现货/永续 **1.18× – 1.29×**；新 `run_batch_summary` K=64 **300.5 ms**（4.70 ms/策，**3.84×**）、K=256 **1103.7 ms**（4.31 ms/策） | 既有接口 100% 逐位一致；跨快照哈希兼容；摘要与 `bt.run` 精确一致 | `main`（本批） |
 
+## P-063 两钱包指纹与快照（2026-12-12）
+
+`934f657` 分块计算市场指纹和 TWALLET1 快照，恒定面值保留只读广播，恢复时避免重复复制普通目标数组。八个合成场景 72 对摘要逐位一致，耗时中位数降低 12.6%–77.6%，跟踪分配峰值降低 16.1%–73.6%。逐行有持仓的快照由 71.15 降至 40.76 ms。[过程及原始记录](perf_log.d/P-063-wallets.md)
+
 ## 回测引擎第二轮全面优化（2026-12-06，基于 `c1fc005`）
 
 本轮围绕 `panelbt` 内核、PyO3 绑定与 `ashare.backtest` 适配层实施 7 项无损（100% 逐位一致）优化，所有变更均以冻结的 `c1fc005` 构建在同机（Apple M5 Pro 15 核 / 24 GB / macOS 25.6 arm64）上做交替 AB/BA 配对实测与 SHA-256 逐位核对，并全部通过 `make check`（`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测与 6,844 项 pytest，0 失败）。
