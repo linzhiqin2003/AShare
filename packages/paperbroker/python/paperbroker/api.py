@@ -218,7 +218,7 @@ class Broker:
         result = self.apply(
             dict(
                 type="append",
-                time=time if time is not None else self.session_state()["time"],
+                time=time if time is not None else json.loads(self.dump())["time"],
                 instruments=[self._instrument(s) for s in symbols],
             )
         )
