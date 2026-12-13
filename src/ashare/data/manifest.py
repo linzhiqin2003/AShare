@@ -283,6 +283,7 @@ class Manifest:
                 row = self.db.execute(
                     "SELECT rowid, body FROM partitions WHERE key=?", (key,)
                 ).fetchone()
+                rowid = row[0] if row else None
                 if callable(changes):
                     # 事务中读出当前记录再替换，沿用先读后写的本地键序。
                     old_epoch = self.epoch
@@ -290,14 +291,15 @@ class Manifest:
                     entry.update(changes(entry))
                 else:
                     entry = {**(json.loads(row[1]) if row else {}), **changes}
+                del row  # 编码新记录前释放旧的 JSON 字符串。
                 self.db.execute(
                     "INSERT OR REPLACE INTO partitions VALUES (?, ?)",
                     (key, json.dumps(entry, ensure_ascii=False)),
                 )
             if self.cache is not None:
                 self.cache[key] = entry
-            elif row and old_epoch == self.epoch:
-                self._replaced_rowids.setdefault(key, row[0])
+            elif rowid is not None and old_epoch == self.epoch:
+                self._replaced_rowids.setdefault(key, rowid)
             return entry
 
     def predecessor(self, name, partition):
