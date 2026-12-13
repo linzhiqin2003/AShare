@@ -23,11 +23,14 @@ import json
 import time
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 
+from ._verify_tables import duplicate_keys
+from ._verify_tables import read_table as _read
 from .etf_coverage import EtfCoverage
 from .store import atomic_json
 
@@ -50,6 +53,13 @@ KEYS = {
     "cb_basic": ("ts_code",),
     "cb_daily": ("ts_code", "trade_date"),
     "cb_rate": ("ts_code", "rate_start_date"),
+}
+# 只有这些原始列参与后续检查，完整分区成功解码后再缩窄常驻表。
+_DAILY_COLUMNS = ("ts_code", "trade_date", "vol", "high", "low", "close", "amount")
+_REUSED_COLUMNS = {
+    "fund_daily": _DAILY_COLUMNS,
+    "fund_adj": KEYS["fund_adj"],
+    "cb_daily": (*_DAILY_COLUMNS, "open"),
 }
 EVENT = 0.005  # 面板事件推出的参考价、持有收益与交易所前收盘、复权因子的容差
 REGISTER_KEYS = {
@@ -142,17 +152,6 @@ def _entries(store, name):
     return {k: v for k, v in store.manifest().items() if v.get("dataset") == name}
 
 
-def _read(store, name):
-    frames = []
-    for v in _entries(store, name).values():
-        if v.get("status") == "complete" and v.get("rows"):
-            try:
-                frames.append(pl.read_parquet(store.root / v["file"]))
-            except Exception:  # noqa: BLE001 - 损坏文件由 manifest_files 报告
-                continue
-    return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
-
-
 # ------------------------------------------------------------ 原始库
 
 
@@ -185,7 +184,19 @@ def open_days(store):
     )
 
 
-def check_partitions(store, days, register):
+def _reader(store, tables):
+    if tables is None:
+        return partial(_read, store)
+
+    def read(name):
+        columns = _REUSED_COLUMNS.get(name)
+        return _read(store, name, tables, retain=columns, columns=columns)
+
+    return read
+
+
+def check_partitions(store, days, register, *, tables=None):
+    read = _reader(store, tables)
     out = {}
     for name in DAY_SETS:
         entries = _entries(store, name)
@@ -195,10 +206,8 @@ def check_partitions(store, days, register):
                 e["partition"] for e in _entries(store, "fund_daily").values()
             )
             window = days[(days >= daily[0]) & (days <= daily[-1])] if daily else days
-            coverage = EtfCoverage(
-                _read(store, "etf_basic"), _read(store, "fund_basic")
-            )
-            finite = _etf_finite_dates(_read(store, name), coverage)
+            coverage = EtfCoverage(read("etf_basic"), read("fund_basic"))
+            finite = _etf_finite_dates(read(name), coverage)
             status = {e["partition"]: e for e in entries.values()}
             problems = []
             for day in window:
@@ -249,20 +258,23 @@ def check_partitions(store, days, register):
     return out
 
 
-def check_unique(store):
+def check_unique(store, *, tables=None):
     problems, checked = [], 0
     for name, keys in KEYS.items():
-        frame = _read(store, name)
+        if tables is not None and name in tables:
+            frame = _read(store, name, tables, columns=keys)
+        else:
+            frame = _read(store, name)
         if not len(frame):
             continue
         checked += len(frame)
-        dup = frame.filter(pl.struct(list(keys)).is_duplicated())
+        dup = duplicate_keys(frame, keys)
         if len(dup):
             problems.append(
                 dict(
                     dataset=name,
                     rows=len(dup),
-                    example=dup.select(list(keys)).head(3).to_dicts(),
+                    example=dup.head(3).to_dicts(),
                 )
             )
     return _strict(
@@ -798,10 +810,11 @@ def known_conversion_price(dates, symbols, basic, changes, listed):
     return out
 
 
-def check_cb_conversion(store, path, meta, register):
+def check_cb_conversion(store, path, meta, register, *, tables=None):
     dates = np.array(meta["dates"])
     symbols = np.array(meta["symbols"])
-    basic = _read(store, "cb_basic").unique("ts_code", keep="last")
+    read = _reader(store, tables)
+    basic = read("cb_basic").unique("ts_code", keep="last")
     changes = _read(store, "cb_price_chg").unique(
         ["ts_code", "publish_date", "change_date", "convertprice_aft"], keep="last"
     )
@@ -857,18 +870,24 @@ def verify_funds(store, *, write=True, known=None):
     known = load_known() if known is None else known
     register = Register(known)
     days = open_days(store)
-    fund_basic = _read(store, "fund_basic")
-    fund_daily = _read(store, "fund_daily")
-    fund_adj = _read(store, "fund_adj")
-    fund_div = _read(store, "fund_div")
-    cb_basic = _read(store, "cb_basic")
-    cb_daily = _read(store, "cb_daily")
-    calls = _read(store, "cb_call")
+    tables = {}
+    read = _reader(store, tables)
+    fund_basic = read("fund_basic")
+    fund_daily = read("fund_daily")
     checks = {"manifest_files": check_manifest(store)}
-    checks.update(check_etf(store))
-    for name, item in check_partitions(store, days, register).items():
+    checks.update(check_etf(store, tables=tables))
+    for name, item in check_partitions(store, days, register, tables=tables).items():
         checks[f"partitions_{name}"] = item
-    checks["unique_keys"] = check_unique(store)
+    # ETF 证券日去重完成后再载入复权和转债表。
+    fund_adj = read("fund_adj")
+    fund_div = _read(store, "fund_div")
+    cb_basic = read("cb_basic")
+    cb_daily = read("cb_daily")
+    calls = _read(store, "cb_call")
+    checks["unique_keys"] = check_unique(store, tables=tables)
+    # 后面的面板检查只复用两张基础表和 ETF 专题表。
+    for name in ("fund_daily", "fund_adj", "fund_share", "cb_daily"):
+        tables.pop(name, None)
     checks["fund_vwap"] = check_vwap(
         fund_daily, register, check="fund_vwap", volume_scale=100, amount_scale=1000
     )
@@ -881,6 +900,8 @@ def verify_funds(store, *, write=True, known=None):
     )
     checks["cb_traded_outside_life"] = check_cb_life(cb_daily, cb_basic, register)
     checks["cb_after_end"] = check_cb_after_end(cb_daily, cb_basic, calls, days)
+    # 稠密面板校验会载入多张矩阵，避免同时保留已检查完的原始长表。
+    del fund_daily, fund_adj, fund_div, cb_daily, calls
     versions = {}
     for kind in ("fund", "cb"):
         found = _panel(store, kind)
@@ -893,7 +914,8 @@ def verify_funds(store, *, write=True, known=None):
         versions[kind] = meta["version"]
         checks[f"{kind}_panel_listing"] = check_panel_listing(path, meta, kind)
         if kind == "fund":
-            checks["etf_panel"] = check_etf_panel(store, path, meta)
+            checks["etf_panel"] = check_etf_panel(store, path, meta, tables=tables)
+            tables.pop("etf_share_size", None)
             gap, fac, miss = check_fund_events(path, meta, register)
             checks["fund_gap"] = gap
             checks["fund_factor"] = fac
@@ -902,7 +924,9 @@ def verify_funds(store, *, write=True, known=None):
             checks["fund_close_corrected"] = check_close_corrections(path, meta)
             checks["fund_price_limits"] = check_fund_limits(path, meta, register)
         else:
-            strict, loose = check_cb_conversion(store, path, meta, register)
+            strict, loose = check_cb_conversion(
+                store, path, meta, register, tables=tables
+            )
             checks["cb_panel_conversion_price"] = strict
             checks["cb_conversion_value_source"] = loose
             checks["cb_price_limits"] = check_cb_limits(path, meta)
@@ -950,12 +974,14 @@ def verify_funds(store, *, write=True, known=None):
 __all__ = ["Register", "load_known", "verify_funds"]
 
 
-def check_etf(store):
+def check_etf(store, *, tables=None):
     """专题表覆盖与份额交叉核对；两源差异只报告，不覆盖已有 fund_share。"""
-    basic, size = _read(store, "etf_basic"), _read(store, "etf_share_size")
-    fund_basic, daily, share = (
-        _read(store, n) for n in ("fund_basic", "fund_daily", "fund_share")
+    read = _reader(store, tables)
+    basic, size = (
+        read("etf_basic"),
+        read("etf_share_size"),
     )
+    fund_basic, daily = read("fund_basic"), read("fund_daily")
     expected = (
         set(fund_basic.filter(pl.col("name").str.contains("ETF"))["ts_code"])
         if len(fund_basic)
@@ -979,11 +1005,11 @@ def check_etf(store):
         )
     }
     expected_days = (
-        daily.filter(
+        daily.select("ts_code", "trade_date")
+        .filter(
             pl.col("ts_code").is_in(sorted(expected | available))
             & (pl.col("trade_date") >= "20090105")
         )
-        .select("ts_code", "trade_date")
         .unique()
         if len(daily)
         else pl.DataFrame()
@@ -1010,6 +1036,8 @@ def check_etf(store):
         ),
         "2009-01-05 起有行情 ETF 的证券日覆盖；分区缺口另作硬检查",
     )
+    del expected_days, present
+    share = read("fund_share") if len(size) else pl.DataFrame()
     if len(size) and len(share):
         joined = size.join(
             share.select("ts_code", "trade_date", "fd_share"),
@@ -1061,14 +1089,15 @@ def _etf_finite_dates(raw, coverage):
     return valid
 
 
-def check_etf_panel(store, path, meta):
+def check_etf_panel(store, path, meta, *, tables=None):
     """独立从原始专题表逐格复算单位，并检查对外说明仍标为次日可知。"""
     fields = ("total_share", "total_size")
     if not set(fields) <= set(meta["fields"]):
         return _check("info", 0, 0, {}, "旧面板没有 ETF 字段；需重建")
-    raw = _read(store, "etf_share_size")
-    basic = _read(store, "etf_basic")
-    coverage = EtfCoverage(basic, _read(store, "fund_basic"))
+    read = _reader(store, tables)
+    raw = read("etf_share_size")
+    basic = read("etf_basic")
+    coverage = EtfCoverage(basic, read("fund_basic"))
     required = [d for d in meta["dates"] if coverage.required(d)]
     finite = _etf_finite_dates(raw, coverage)
     dates = {d: i for i, d in enumerate(meta["dates"])}
