@@ -191,8 +191,13 @@ impl BrokerCore {
             .iter()
             .map(|p| p.name.as_str())
             .collect();
-        serde_json::to_string(&(self.engine.account(), names, &state.marks, &state.orders))
-            .expect("integer report")
+        serde_json::to_string(&(
+            self.engine.account_snapshot(),
+            names,
+            &state.marks,
+            &state.orders,
+        ))
+        .expect("integer report")
     }
 }
 #[pymodule]
