@@ -144,13 +144,28 @@ def test_own_run_entries_are_not_recalled(tmp_path):
     assert "## 以往研究" not in client.user(1)
 
 
+def _whitelist_memory(tmp_path):
+    # 整份 JSONL 还要核对被过滤的数值。真实时间戳的小数点两侧可能恰好是
+    # 7.7（Linux 随机顺序测试曾命中）或 9.9，仅在这两项检查中固定写入时钟。
+    return mem(tmp_path, clock=lambda: 1_700_000_000.0)
+
+
+def _stored_feedback(raw):
+    return [
+        factor["train"]
+        for line in raw.splitlines()
+        for factor in json.loads(line).get("factors", [])
+    ]
+
+
 def test_only_train_whitelist_is_stored(tmp_path):
     leak = {"stage": "backtest", "ic_t": 2.0, "valid_ir": 9.9, "holdout_excess": 0.5}
-    research(tmp_path, Scripted([answer(A)]), mem(tmp_path),
+    research(tmp_path, Scripted([answer(A)]), _whitelist_memory(tmp_path),
              FakeEvaluate({norm(A): 0.4}, {norm(A): leak}), rounds=1, batch=1)  # fmt: skip
     raw = (tmp_path / "memory" / "entries.jsonl").read_text()
     assert "valid_ir" not in raw and "holdout_excess" not in raw and "9.9" not in raw
     assert '"ic_t": 2.0' in raw
+    assert _stored_feedback(raw) == [{"stage": "backtest", "ic_t": 2.0}]
 
 
 # ---- 防泄漏与口径 ----------------------------------------------------------------------
@@ -364,7 +379,7 @@ def test_similar_k_without_embedder_lists_distinct_entries(tmp_path):
 
 def test_memory_reapplies_train_whitelist(tmp_path):
     """记忆自己再过一遍白名单：调用方给了验证段字段也不落盘。"""
-    m = mem(tmp_path)
+    m = _whitelist_memory(tmp_path)
     ctx = Context(
         "cn", "information_ratio", 0.0, SPLIT["train_start"], SPLIT["valid_start"]
     )
@@ -373,6 +388,7 @@ def test_memory_reapplies_train_whitelist(tmp_path):
                      "train": {"stage": "backtest", "ic_t": 1.5, "valid_ir": 7.7}}])  # fmt: skip
     raw = (tmp_path / "memory" / "entries.jsonl").read_text()
     assert "valid_ir" not in raw and "7.7" not in raw and '"ic_t": 1.5' in raw
+    assert _stored_feedback(raw) == [{"stage": "backtest", "ic_t": 1.5}]
 
 
 # ---- 独立审查发现（2026-11-14）------------------------------------------------------------

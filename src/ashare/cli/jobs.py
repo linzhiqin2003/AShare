@@ -1,0 +1,209 @@
+"""CLI 跨进程 FIFO 队列；计算在当前进程执行，不使用 multiprocessing.spawn。"""
+
+import _thread
+import ctypes
+import fcntl
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+
+from .core import SCHEMA, CLIError, dumps, readonly_uri, result_root
+
+
+@contextmanager
+def connect(write=False):
+    root = result_root()
+    if write:
+        root.mkdir(parents=True, exist_ok=True)
+    path = root / "platform.sqlite3"
+    db = sqlite3.connect(
+        path if write else readonly_uri(path), uri=not write, timeout=30
+    )
+    db.row_factory = sqlite3.Row
+    if write:
+        # CL1 回归：先切 WAL 再启心跳，避免 Store 初始化被心跳读锁阻塞。
+        db.execute("PRAGMA journal_mode=WAL")
+    try:
+        with db:
+            if write:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS cli_jobs (id TEXT PRIMARY KEY, command TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL, pid INTEGER NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT)"
+                )
+            yield db
+    finally:
+        db.close()
+
+
+def read_jobs(limit=50):
+    if not (result_root() / "platform.sqlite3").exists():
+        return []
+    with connect() as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='cli_jobs'"
+        ).fetchone():
+            return []
+        return [
+            dict(r)
+            for r in db.execute(
+                "SELECT id,command,status,created,updated,cancel_requested FROM cli_jobs ORDER BY created DESC LIMIT ?",
+                (limit,),
+            )
+        ]
+
+
+def list_jobs(args):
+    if not 1 <= args.limit <= 1000:
+        raise CLIError("--limit 须在 1–1000 之间")
+    return {"items": read_jobs(args.limit)}
+
+
+def show(args):
+    if not any(r["id"] == args.job for r in read_jobs(100000)):
+        raise CLIError("没有这个 CLI 任务")
+    with connect() as db:
+        row = dict(
+            db.execute("SELECT * FROM cli_jobs WHERE id=?", (args.job,)).fetchone()
+        )
+    row.pop("pid")
+    row["result"] = json.loads(row["result"]) if row["result"] else None
+    return row
+
+
+def cancel(args):
+    show(args)
+    with connect(True) as db:
+        changed = db.execute(
+            "UPDATE cli_jobs SET cancel_requested=1,updated=? WHERE id=? AND status IN ('queued','running')",
+            (time.time(), args.job),
+        ).rowcount
+    return {"id": args.job, "cancel_requested": bool(changed)}
+
+
+def lower_priority():
+    priority = {"nice": False, "qos": False}
+    try:
+        os.nice(max(0, 15 - os.nice(0)))
+        priority["nice"] = True
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        try:
+            priority["qos"] = (
+                ctypes.CDLL(None).pthread_set_qos_class_self_np(0x09, 0) == 0
+            )
+        except (OSError, AttributeError):
+            pass
+    return priority
+
+
+def _update(key, state, *, result=None, error=None):
+    with connect(True) as db:
+        db.execute(
+            "UPDATE cli_jobs SET status=?,updated=?,result=?,error=? WHERE id=?",
+            (
+                state,
+                time.time(),
+                dumps(result) if result is not None else None,
+                error,
+                key,
+            ),
+        )
+
+
+def _cancelled(key):
+    with connect() as db:
+        return bool(
+            db.execute(
+                "SELECT cancel_requested FROM cli_jobs WHERE id=?", (key,)
+            ).fetchone()[0]
+        )
+
+
+def _reap(db):
+    # 遇到被 SIGKILL 的队首不永久阻塞。僵尸/重用 PID 由心跳超时兜底。
+    for row in db.execute(
+        "SELECT id,pid,updated FROM cli_jobs WHERE status IN ('queued','running')"
+    ):
+        try:
+            os.kill(row["pid"], 0)
+            stale = time.time() - row["updated"] > 60
+        except ProcessLookupError:
+            stale = True
+        except PermissionError:
+            stale = False
+        if stale:
+            db.execute(
+                "UPDATE cli_jobs SET status='interrupted' WHERE id=?", (row["id"],)
+            )
+
+
+def execute(args, handler):
+    key, stamp = uuid.uuid4().hex, time.time()
+    args.job_id = key
+    args.priority = (
+        lower_priority() if not args.foreground else {"nice": False, "qos": False}
+    )
+    with connect(True) as db:
+        db.execute(
+            "INSERT INTO cli_jobs (id,command,status,created,updated,pid) VALUES (?,?,?,?,?,?)",
+            (key, args.command, "queued", stamp, stamp, os.getpid()),
+        )
+    stream = getattr(args, "progress_stream", sys.__stderr__)
+    event = {"schema": SCHEMA, "event": "job", "id": key, "status": "queued"}
+    print(
+        dumps(event) if args.json else f"任务 {key}，等待计算槽位",
+        file=stream,
+        flush=True,
+    )
+    stop = threading.Event()
+
+    def heartbeat():
+        while not stop.wait(0.2):
+            if _cancelled(key):
+                _thread.interrupt_main()
+                return
+            with connect(True) as db:
+                db.execute(
+                    "UPDATE cli_jobs SET updated=? WHERE id=?", (time.time(), key)
+                )
+
+    watcher = threading.Thread(target=heartbeat, daemon=True)
+    watcher.start()
+    try:
+        with (result_root() / ".cli-compute.lock").open("a") as handle:
+            while True:
+                if _cancelled(key):
+                    raise KeyboardInterrupt
+                with connect(True) as db:
+                    _reap(db)
+                    first = db.execute(
+                        "SELECT id FROM cli_jobs WHERE status='queued' ORDER BY created,id LIMIT 1"
+                    ).fetchone()
+                if first and first[0] == key:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        pass
+                time.sleep(0.1)
+            _update(key, "running")
+            result = handler(args)
+            _update(key, "complete", result=result)
+            return result
+    except BaseException as error:
+        from .core import classify
+
+        _update(
+            key,
+            "cancelled" if isinstance(error, KeyboardInterrupt) else "failed",
+            error=classify(error).category,
+        )
+        raise
+    finally:
+        stop.set()
+        watcher.join(timeout=2)
