@@ -1,0 +1,511 @@
+{
+  "help": {
+    "exit": 0,
+    "keys": [
+      "commands",
+      "exit_codes"
+    ]
+  },
+  "guide": {
+    "exit": 0,
+    "keys": [
+      "windows"
+    ]
+  },
+  "status": {
+    "exit": 0,
+    "keys": [
+      "data",
+      "jobs",
+      "library_count",
+      "locations",
+      "platform_jobs"
+    ]
+  },
+  "alpha check": {
+    "exit": 0,
+    "keys": [
+      "rewrites",
+      "rewritten",
+      "source",
+      "variants",
+      "warnings"
+    ]
+  },
+  "alpha run": {
+    "exit": 0,
+    "keys": [
+      "charts",
+      "items",
+      "job",
+      "platform_job",
+      "priority",
+      "rewrites",
+      "rewritten",
+      "saved",
+      "source",
+      "warnings"
+    ]
+  },
+  "alpha test": {
+    "exit": 0,
+    "keys": [
+      "entry",
+      "expression_id",
+      "rewrites",
+      "rewritten",
+      "source",
+      "summary",
+      "warnings",
+      "window"
+    ]
+  },
+  "alpha import-views": {
+    "exit": 0,
+    "keys": [
+      "duplicates",
+      "imported",
+      "records"
+    ]
+  },
+  "alpha corr": {
+    "exit": 0,
+    "keys": [
+      "items",
+      "rewrites",
+      "rewritten",
+      "source",
+      "warnings"
+    ]
+  },
+  "library list": {
+    "exit": 0,
+    "keys": [
+      "counts",
+      "facets",
+      "groups",
+      "items",
+      "limit",
+      "offset",
+      "total"
+    ]
+  },
+  "library show": {
+    "exit": 0,
+    "keys": [
+      "annual_return",
+      "benchmark",
+      "category",
+      "coverage",
+      "drawdown",
+      "expression_id",
+      "family",
+      "fitness",
+      "holding_days",
+      "id",
+      "latest",
+      "margin",
+      "name",
+      "settings",
+      "sharpe",
+      "source",
+      "status",
+      "summary",
+      "t",
+      "tags",
+      "turnover",
+      "updated",
+      "validation"
+    ]
+  },
+  "library series": {
+    "exit": 0,
+    "keys": [
+      "entry",
+      "items",
+      "part"
+    ]
+  },
+  "library compare": {
+    "exit": 0,
+    "keys": [
+      "correlation",
+      "dates",
+      "items",
+      "series"
+    ]
+  },
+  "library rename": {
+    "exit": 0,
+    "keys": [
+      "entry",
+      "name",
+      "updated"
+    ]
+  },
+  "library tag": {
+    "exit": 0,
+    "keys": [
+      "entry",
+      "tags"
+    ]
+  },
+  "library export": {
+    "exit": 0,
+    "keys": [
+      "exported",
+      "output",
+      "total"
+    ]
+  },
+  "backtest entry": {
+    "exit": 0,
+    "keys": [
+      "id",
+      "parts",
+      "settings"
+    ]
+  },
+  "backtest weights": {
+    "exit": 0,
+    "keys": [
+      "id",
+      "parts",
+      "settings"
+    ]
+  },
+  "eval factor": {
+    "exit": 0,
+    "keys": [
+      "autocorr",
+      "correlation",
+      "name",
+      "rewrites",
+      "rewritten",
+      "segments",
+      "source",
+      "warnings"
+    ]
+  },
+  "mine run": {
+    "exit": 0,
+    "keys": [
+      "candidates",
+      "selected",
+      "summary"
+    ]
+  },
+  "mine status": {
+    "exit": 0,
+    "keys": [
+      "records",
+      "skipped_lines",
+      "trials",
+      "unlocked"
+    ]
+  },
+  "mine ledger": {
+    "exit": 0,
+    "keys": [
+      "items",
+      "skipped_lines",
+      "total"
+    ]
+  },
+  "mine unlock": {
+    "exit": 3,
+    "keys": [
+      "command",
+      "error",
+      "hint",
+      "message",
+      "schema"
+    ],
+    "error": "refused"
+  },
+  "report show": {
+    "exit": 0,
+    "keys": [
+      "range",
+      "summary"
+    ]
+  },
+  "report html": {
+    "exit": 0,
+    "keys": [
+      "output"
+    ]
+  },
+  "data status": {
+    "exit": 0,
+    "keys": [
+      "available",
+      "fields",
+      "first",
+      "latest",
+      "shape",
+      "version"
+    ]
+  },
+  "data fields": {
+    "exit": 0,
+    "keys": [
+      "items"
+    ]
+  },
+  "data field": {
+    "exit": 0,
+    "keys": [
+      "available",
+      "dataset",
+      "dtype",
+      "known_at",
+      "name",
+      "unit"
+    ]
+  },
+  "data search": {
+    "exit": 0,
+    "keys": [
+      "fields",
+      "symbols"
+    ]
+  },
+  "data quote": {
+    "exit": 0,
+    "keys": [
+      "adjusted",
+      "items",
+      "symbol",
+      "version"
+    ]
+  },
+  "data locations": {
+    "exit": 0,
+    "keys": [
+      "items"
+    ]
+  },
+  "jobs list": {
+    "exit": 0,
+    "keys": [
+      "items"
+    ]
+  },
+  "jobs show": {
+    "exit": 0,
+    "keys": [
+      "cancel_requested",
+      "command",
+      "created",
+      "error",
+      "id",
+      "result",
+      "status",
+      "updated"
+    ]
+  },
+  "jobs cancel": {
+    "exit": 0,
+    "keys": [
+      "cancel_requested",
+      "id"
+    ]
+  },
+  "data sync": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data verify": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data build-panel": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "futures sync": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "futures build": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "futures verify": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "funds sync": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "funds build": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "funds verify": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "crypto sync": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "crypto build": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "crypto verify": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "crypto signals-sync": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "crypto signals-build": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "crypto signals-verify": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "paper status": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "paper run": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "paper report": {
+    "exit": 0,
+    "keys": [
+      "account",
+      "fills"
+    ]
+  },
+  "platform serve": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "platform service": {
+    "exit": 0,
+    "keys": [
+      "action",
+      "output"
+    ]
+  },
+  "spec": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "timing": {
+    "exit": 0,
+    "keys": [
+      "guide",
+      "reference",
+      "stages"
+    ]
+  },
+  "crypto metrics": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "paper plugins": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "paper daily": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data oss": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "alpha sweep": {
+    "exit": 0,
+    "keys": [
+      "job",
+      "passed_count",
+      "survivors",
+      "threads",
+      "timing",
+      "total_sims",
+      "weights_only",
+      "workers"
+    ]
+  }
+}

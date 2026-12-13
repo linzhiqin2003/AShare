@@ -498,6 +498,45 @@ enum CrossOp {
     Neutralize,
 }
 
+/// A compact range of group IDs admits direct addressing. Limit scratch by
+/// the number of included observations, never by an arbitrary external ID.
+/// Both paths use exactly the same per-group summation order and correction.
+fn group_demean(x: &[f64], groups: &[i64], ids: &mut [usize], first: usize, row: &mut [f64]) {
+    let (mut lo, mut hi) = (i64::MAX, 0);
+    for &i in ids.iter() {
+        lo = lo.min(groups[i]);
+        hi = hi.max(groups[i]);
+    }
+    // Only nonnegative groups reach this point, so subtract before adding one.
+    let span = (hi - lo) as u64;
+    if span < (ids.len() / 2).clamp(1, 2048) as u64 {
+        let mut totals = vec![(Sum::default(), 0usize); span as usize + 1];
+        for &i in ids.iter() {
+            let (total, count) = &mut totals[(groups[i] - lo) as usize];
+            total.add(x[i]);
+            *count += 1;
+        }
+        for &i in ids.iter() {
+            let (total, count) = totals[(groups[i] - lo) as usize];
+            row[i - first] = x[i] - total.value() / count as f64;
+        }
+    } else {
+        // A stable sort keeps observations of each group in input order.
+        // Only the scratch indices move, and no table scales with the ID range.
+        ids.sort_by_key(|&i| groups[i]);
+        for group in ids.chunk_by(|&a, &b| groups[a] == groups[b]) {
+            let mut total = Sum::default();
+            for &i in group {
+                total.add(x[i]);
+            }
+            let mean = total.value() / group.len() as f64;
+            for &i in group {
+                row[i - first] = x[i] - mean;
+            }
+        }
+    }
+}
+
 pub fn cs(pan: Panel<'_>, op: &str, p: &CrossOptions<'_>) -> Vec<f64> {
     let op = match op {
         "rank" => CrossOp::Rank,
@@ -609,6 +648,10 @@ pub fn cs(pan: Panel<'_>, op: &str, p: &CrossOptions<'_>) -> Vec<f64> {
             if ids.is_empty() {
                 return;
             }
+            if op == CrossOp::GroupDemean {
+                group_demean(pan.x, p.groups, ids, t * pan.n, row);
+                return;
+            }
             v.clear();
             v.extend(ids.iter().map(|&i| pan.x[i]));
             if op == CrossOp::Rank {
@@ -636,21 +679,6 @@ pub fn cs(pan: Panel<'_>, op: &str, p: &CrossOptions<'_>) -> Vec<f64> {
                         (med - p.scale * mad, med + p.scale * mad)
                     };
                     v.iter().map(|v| v.clamp(lo, hi)).collect()
-                }
-                CrossOp::GroupDemean => {
-                    let mut groups: BTreeMap<i64, (Sum, usize)> = BTreeMap::new();
-                    for (&i, &v) in ids.iter().zip(v.iter()) {
-                        let e = groups.entry(p.groups[i]).or_default();
-                        e.0.add(v);
-                        e.1 += 1;
-                    }
-                    ids.iter()
-                        .zip(v.iter())
-                        .map(|(&i, &v)| {
-                            let e = groups[&p.groups[i]];
-                            v - e.0.value() / e.1 as f64
-                        })
-                        .collect()
                 }
                 CrossOp::Neutralize => {
                     // Frisch-Waugh: remove the weighted industry intercept first.
@@ -699,7 +727,11 @@ pub fn cs(pan: Panel<'_>, op: &str, p: &CrossOptions<'_>) -> Vec<f64> {
                         .collect();
                     residual(&dependent, design, &weights, p.rcond)
                 }
-                CrossOp::Rank | CrossOp::Zscore | CrossOp::Demean | CrossOp::Scale => {
+                CrossOp::Rank
+                | CrossOp::Zscore
+                | CrossOp::Demean
+                | CrossOp::Scale
+                | CrossOp::GroupDemean => {
                     unreachable!()
                 }
             };

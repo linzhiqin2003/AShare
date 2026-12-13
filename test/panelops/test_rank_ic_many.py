@@ -117,3 +117,71 @@ def test_numpy_dispatch_keeps_mask_and_follows_backends(monkeypatch):
     got = po.rank_ic_many(xs, y, mask=mask)
     for g, x in zip(got, xs, strict=True):
         assert g.tobytes() == po.rank_ic(x, y, mask=mask).tobytes()
+
+
+@pytest.mark.parametrize("backend", ["rust", "numpy"])
+def test_consumed_score_is_released_before_generator_resumes(backend):
+    # 此前循环局部变量仍持有上一个面板，生成器构建下一份时会同时驻留两份。
+    import weakref
+
+    ret = panels("ints", seed=83)
+
+    def source():
+        for i in range(4):
+            x = panels("normal", seed=i)
+            ref = weakref.ref(x)
+            yield x
+            del x
+            assert ref() is None
+
+    result = po.rank_ic_many(source(), ret, backend=backend)
+    assert len(result) == 4
+    for i, row in enumerate(result):
+        single = po.rank_ic(panels("normal", seed=i), ret, backend=backend)
+        assert row.tobytes() == single.tobytes()
+
+
+@pytest.mark.parametrize("n", [0, 1, 2, 127, 32767, 32768, 32769, 65536])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_compact_and_wide_return_orders_match_fresh_ranks(n, threads):
+    rng = np.random.default_rng(37)
+    shape = (7, n)
+    ret = rng.integers(-8, 9, size=shape).astype(float)
+    ret[0] = np.arange(n)[::-1]
+    ret[1] = 1.0
+    ret[2, ::2] = -0.0
+    ret[2, 1::4] = 0.0
+    ret[3, ::7] = np.nan
+    ret[4, ::4] = np.inf
+    ret[5, 1::3] = -np.inf
+    ret[6] = np.nan
+    mask = rng.random(shape) < 0.65
+    mask[:2] = True
+    score = rng.standard_normal(shape)
+    score[2:, ::3] = np.nan
+    score[3:, 1::5] = np.inf
+    if n > 1:
+        # 最后一列在 32768 列处占满低 15 位，和上一列并列时最高位也要置位。
+        ret[1, : n // 2] = -1
+        score[1] = np.arange(n)
+    original = ret.copy()
+    ret.setflags(write=False)
+    old = po.get_num_threads()
+    po.set_num_threads(threads)
+    try:
+        xs = (score, np.ascontiguousarray(score[:, ::-1]), ret)
+        actual = po.rank_ic_many(xs, ret, mask=mask)
+        for x, got in zip(xs, actual, strict=True):
+            ref = po.rank_ic(x, ret, mask=mask)
+            assert got.tobytes() == ref.tobytes()
+    finally:
+        po.set_num_threads(old)
+    assert ret.tobytes() == original.tobytes()
+
+
+def test_empty_date_axis_and_changed_score_shape():
+    ret = np.empty((0, 48))
+    (actual,) = po.rank_ic_many([ret], ret)
+    assert actual.shape == (0,)
+    with pytest.raises(ValueError):
+        po.rank_ic_many([ret, np.empty((0, 7))], ret)
