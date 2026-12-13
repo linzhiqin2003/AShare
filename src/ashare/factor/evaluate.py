@@ -149,16 +149,42 @@ def equal_weight_benchmark(panel, universe):
     price = np.asarray(panel["close"], dtype=np.float64) * np.asarray(
         panel["adj_factor"], dtype=np.float64
     )
-    price = np.where(np.isfinite(price) & (price > 0), price, np.nan)
+    valid = np.isfinite(price) & (price > 0)
+    if not valid.all():
+        price = np.where(valid, price, np.nan)
+    del valid
     out = np.full(price.shape[0], np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
-        ret = price[1:] / price[:-1] - 1
+        ret = price[1:] / price[:-1]
+        ret -= 1
+    del price
     ok = np.asarray(universe, dtype=bool)[:-1] & np.isfinite(ret)
     count = ok.sum(axis=1)
     total = np.where(ok, ret, 0.0).sum(axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
         out[1:] = np.where(count > 0, total / np.maximum(count, 1), np.nan)
     return out
+
+
+def _same_prices(want, got):
+    """保持 array_equal(equal_nan=True) 的口径，独立面板分块核对。"""
+    if want.shape != got.shape:
+        return False
+    if want is got or (
+        want.strides == got.strides and want.ctypes.data == got.ctypes.data
+    ):
+        return True
+    if want.ndim != 2:
+        return np.array_equal(want, got, equal_nan=True)
+    step = max(1, 262144 // max(1, want.shape[1]))
+    for start in range(0, len(want), step):
+        a, b = want[start : start + step], got[start : start + step]
+        if (a.view(np.uint64) == b.view(np.uint64)).all():
+            continue
+        # 允许符号不同的零和不同位型的 NaN，和原先的比较一致。
+        if not ((a == b) | (np.isnan(a) & np.isnan(b))).all():
+            return False
+    return True
 
 
 class _RankIC:
@@ -391,12 +417,22 @@ class FactorEvaluator:
         # 标签：每个持有期一份，买入日不可买的置缺失（不进 IC）
         self.returns = {}
         horizons_needed = sorted(set(self.horizons) | {self.screen_horizon})
+        eligible = self.universe
         for h in horizons_needed:
             values = _labels.compute(
-                panel, _labels.Label(horizon=h, lag=self.lag, exec=exec), self.universe
+                panel, _labels.Label(horizon=h, lag=self.lag, exec=exec), eligible
             )
-            ret = np.where(values.buyable, values.raw, np.nan)
+            if h == horizons_needed[0]:
+                ret = np.where(values.buyable, values.raw, np.nan)
+                if len(horizons_needed) > 1:
+                    # 同一成交时点、同一滞后。最短持有期的可买掩码覆盖后续所有
+                    # 完整窗口；更长持有期直接在标签计算时过滤，末尾仍由标签留空。
+                    eligible = self.universe & values.buyable
+            else:
+                ret = values.raw
             self.returns[h] = np.ascontiguousarray(ret)
+            del values
+        del eligible
         self._ic = {h: _RankIC(r) for h, r in self.returns.items()}
         self.span = {h: self.lag + h for h in self.returns}
         # 市值段（按信号日截面分位）
@@ -464,14 +500,19 @@ class FactorEvaluator:
             cap = np.asarray(panel["total_market_cap"], dtype=np.float64)
         except (KeyError, FileNotFoundError):
             return {}
-        cap = np.where(self.universe & np.isfinite(cap) & (cap > 0), cap, np.nan)
-        rank = panelops.cs_rank(np.ascontiguousarray(cap), normalize=True)
+        # 排名已排除非有限值。只传入正市值资格，不复制整张双精度市值面板。
+        cap = np.broadcast_to(cap, self.shape) if cap.shape != self.shape else cap
+        rank = panelops.cs_rank(
+            np.require(cap, requirements=["C", "A"]),
+            normalize=True,
+            mask=self.universe & (cap > 0),
+        )
         k = self.size_buckets
         names = ["小", "中", "大"] if k == 3 else [f"段{i + 1}" for i in range(k)]
         out = {}
         for i in range(k):
             lo, hi = i / k, (i + 1) / k
-            m = np.isfinite(rank) & (rank > lo if i else rank >= 0) & (rank <= hi)
+            m = (rank > lo if i else rank >= 0) & (rank <= hi)
             out[names[i]] = m
         return out
 
@@ -495,7 +536,7 @@ class FactorEvaluator:
 
             want = np.asarray(self.panel[EXEC_PRICES[self.exec]], dtype=np.float64)
             got = np.asarray(market.exec_price, dtype=np.float64)
-            if not np.array_equal(want, got, equal_nan=True):
+            if not _same_prices(want, got):
                 raise ValueError(
                     f"market: 成交价不是面板的 {EXEC_PRICES[self.exec]!r}（exec={self.exec!r}），"
                     "标签和多头端会用不同的成交价"
@@ -522,11 +563,21 @@ class FactorEvaluator:
 
     def rebalance_days(self, scores):
         """调仓信号日：调仓日表里从第一个有因子值的行起的那些。"""
-        rows = np.flatnonzero(np.isfinite(scores).any(axis=1))
-        if not len(rows):
+        scores = np.asarray(scores)
+        n = scores.shape[1]
+        if not n:
             return np.empty(0, dtype=np.int64)
-        days = self.grid()
-        return days[days >= int(rows[0])]
+        # 按元素数限制临时布尔数组。按行扫描，避免为全空窄面板逐行归约。
+        step = max(1, 262144 // n)
+        for start in range(0, len(scores), step):
+            valid = np.isfinite(scores[start : start + step], order="C").ravel()
+            index = int(valid.argmax())
+            if valid[index]:
+                first = start + index // n
+                days = self.grid()
+                return days[days >= first]
+            del valid
+        return np.empty(0, dtype=np.int64)
 
     def _long_targets(self, scores, days):
         from ..backtest import execution_targets
@@ -543,8 +594,21 @@ class FactorEvaluator:
         if self._benchmark is None:
             from ..backtest import execution_targets
 
-            scores = np.ascontiguousarray(np.where(self.universe, 1.0, np.nan))
-            sparse = panelops.targets(scores, days=self.grid(), fraction=1.0)
+            # 全体等权没有选股排序。按信号日行主序生成列号，保留空调仓日。
+            eligible = self.universe[:: self.rebalance]
+            counts = eligible.sum(axis=1, dtype=np.int64)
+            ptr = np.empty(len(counts) + 1, np.int64)
+            ptr[0] = 0
+            np.cumsum(counts, out=ptr[1:])
+            names = np.broadcast_to(
+                np.arange(self.shape[1], dtype=np.int64), eligible.shape
+            )
+            sparse = panelops.SparseTargets(
+                self.grid(),
+                ptr,
+                names[eligible],
+                np.repeat(1.0 / np.maximum(counts, 1), counts),
+            )
             tg = execution_targets(sparse, t=self.shape[0], lag=self.lag)
             r = self.run_long([tg])[0]["returns"]
             out = np.asarray(r, dtype=np.float64).copy()
@@ -723,7 +787,7 @@ class FactorEvaluator:
             names.append(name)
             if long:
                 targets.append(self.targets(scores))
-            del scores
+            del values, scores
         longs = self.run_long(targets) if long else [None] * len(names)
         return {
             name: self.finish(name, partials[name], longs[k])
