@@ -188,3 +188,77 @@ def test_all_negative_industries_are_missing():
         snapshot(oracle.run(factor, panel, **options)),
         snapshot(groupbt.run(factor, panel, **options)),
     )
+
+
+@pytest.mark.parametrize("mode", ["industry", "cap+industry"])
+@pytest.mark.parametrize("rebalance", [1, 5])
+def test_three_decays_share_batch_and_weights_only_matches(
+    monkeypatch, mode, rebalance
+):
+    import panelbt
+
+    panel, factor = synthetic(n=303)
+    base = dict(
+        universe="TOP1800",
+        group_neutralize=mode,
+        rebalance=rebalance,
+        window=("20150101", "20250101"),
+    )
+    configs = [
+        dict(base, decay=d, weights_portfolio=True, record_holdings=True)
+        for d in (0, 6, 12)
+    ]
+    expected = [groupbt.run(factor, panel, **c) for c in configs]
+    calls = []
+    native = panelbt.run_group_weights_batch
+
+    def batch(*args, **kw):
+        calls.append([v["decay"] for v in kw["variants"]])
+        return native(*args, **kw)
+
+    monkeypatch.setattr(panelbt, "run_group_weights_batch", batch)
+    results = groupbt.run_many([factor] * 3, panel, configs)
+    fast = groupbt.run_many(
+        [factor] * 3,
+        panel,
+        [dict(base, decay=d) for d in (0, 6, 12)],
+        weights_only=True,
+    )
+    assert calls == [[0, 6, 12]] * 2
+    for reference, actual, only in zip(expected, results, fast, strict=True):
+        compare(snapshot(reference), snapshot(actual))
+        compare(reference.holdings, actual.holdings)
+        assert list(only.subs) == ["TOP800"]
+        for a, b in (
+            (reference, only),
+            (reference.subs["TOP800"], only.subs["TOP800"]),
+        ):
+            assert b.exposure == {} and set(b.pnl) == {"weights"}
+            for key in ("pnl", "turnover"):
+                assert (
+                    getattr(a, key)["weights"].tobytes()
+                    == getattr(b, key)["weights"].tobytes()
+                )
+            assert a.table("weights").to_dicts() == b.to_dict()["weights"]
+
+
+def test_task_prices_not_reused_after_mutation_or_across_modes():
+    panel, x = synthetic()
+    panel.arrays["open"] = np.asfortranarray(panel["open"])
+    signals = [x, -x, x, -x]
+    configs = [
+        dict(universe="TOP1800", weights_portfolio=True, weights_only=only, decay=3.0)
+        for only in (False, False, True, True)
+    ]
+    before = groupbt.run_many(signals, panel, configs, workers=4)
+    panel["open"][260] *= 1.125
+    after = groupbt.run_many(signals, panel, configs, workers=4)
+    assert before[0].pnl["weights"].tobytes() != after[0].pnl["weights"].tobytes()
+    for signal, c, result in zip(signals, configs, after, strict=True):
+        reference = groupbt.run(signal, panel, **c)
+        assert reference.pnl["weights"].tobytes() == result.pnl["weights"].tobytes()
+        assert (
+            reference.turnover["weights"].tobytes()
+            == result.turnover["weights"].tobytes()
+        )
+        assert bool(result.exposure) != c["weights_only"]
