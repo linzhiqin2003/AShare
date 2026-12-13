@@ -1,0 +1,488 @@
+"""命令、参数、示例和 agent 说明的唯一登记表；不导入计算模块。"""
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Argument:
+    flags: tuple
+    options: dict = field(default_factory=dict)
+
+    def describe(self):
+        return {
+            "flags": list(self.flags),
+            "default": self.options.get(
+                "default", False if self.options.get("action") == "store_true" else None
+            ),
+            **{k: (v.__name__ if k == "type" else v) for k, v in self.options.items()},
+        }
+
+
+def arg(name, **options):
+    return Argument((name,), options)
+
+
+def flag(name, help=""):
+    return arg(name, action="store_true", help=help)
+
+
+@dataclass(frozen=True)
+class Command:
+    name: str
+    handler: str
+    description: str
+    example: str
+    arguments: tuple = ()
+    heavy: bool = False
+    forward: bool = False
+
+    def describe(self):
+        forwarded = []
+        if self.name in FORWARDS:
+            from .forward import argument_metadata
+
+            forwarded = argument_metadata(self.name)
+        return {
+            "name": self.name,
+            "description": self.description,
+            "example": self.example,
+            "arguments": [a.describe() for a in (*self.arguments, *GLOBAL)] + forwarded,
+            "heavy": self.heavy,
+            "forward": self.forward,
+        }
+
+
+GLOBAL = (
+    flag("--json", "稳定 JSON；错误写 stderr"),
+    flag("--debug", "显示脱敏后的诊断栈"),
+    flag("--foreground", "不主动降低进程优先级"),
+)
+ALPHA = (
+    arg("--universe", default="TOP1800", help="TOP800、TOP1800、ALL；逗号分隔扫描"),
+    arg(
+        "--neutralize",
+        default="none",
+        help="none、industry、cap、cap+industry；可用逗号扫描",
+    ),
+    arg("--rebalance", default="1"),
+    arg("--decay", default="0"),
+    flag("--weights-portfolio"),
+    arg("--trade-at", default="open", choices=["open", "close"]),
+)
+DATES = (arg("--start"), arg("--end"))
+LIST = tuple(
+    arg("--" + k.replace("_", "-"), default="")
+    for k in ("search", "status", "universe", "neutralize", "category", "rebalance")
+) + (
+    arg("--sort", default="updated"),
+    flag("--ascending"),
+    arg("--group", default="none"),
+    arg("--metric", default="sharpe"),
+    arg("--minimum", type=float),
+    arg("--maximum", type=float),
+    arg("--sharpe-min", type=float),
+    arg("--turnover-max", type=float),
+    arg("--t-min", type=float),
+    arg("--offset", type=int, default=0),
+    arg("--limit", type=int, default=50),
+)
+COMMANDS = [
+    Command(
+        "help",
+        "discovery:help_command",
+        "全部命令和参数",
+        "ashare help --json",
+        (arg("topic", nargs="?"),),
+    ),
+    Command(
+        "guide",
+        "discovery:guide",
+        "研究纪律和常用口径",
+        "ashare guide windows --json",
+        (arg("topic", nargs="?", default="all"),),
+    ),
+    Command(
+        "status",
+        "data:status",
+        "快速数据、位置、任务和因子库总览",
+        "ashare status --json",
+    ),
+    Command(
+        "alpha check",
+        "alpha:check",
+        "检查表达式和等价改写",
+        "ashare alpha check 'ts_ir(turnover,20)' --json",
+        (arg("expression"),),
+    ),
+    Command(
+        "alpha run",
+        "alpha:run",
+        "平台样本内和验证期回测，默认入库",
+        "ashare alpha run '-ts_std(turnover,20)' --universe ALL --neutralize industry --json",
+        (
+            arg("expression"),
+            *ALPHA,
+            arg("--name"),
+            flag("--no-save"),
+            arg("--chart", metavar="PNG"),
+        ),
+        True,
+    ),
+    Command(
+        "alpha sweep",
+        "sweep:run",
+        "批量筛选 BRAIN 模板，默认仅 IS、连续权重，不入因子库",
+        "ashare alpha sweep --expr '-ts_std(turnover,[5,20,60])' --max-corr 0.70 --json",
+        (
+            arg("--expr", action="append", help="表达式或模板，可重复"),
+            arg("--file", help="UTF-8 每行一个表达式，- 读标准输入"),
+            arg("--universe", default="TOP1800", help="股票池，逗号分隔"),
+            arg(
+                "--neutralize",
+                default="industry,cap+industry",
+                help="none、industry、cap、cap+industry",
+            ),
+            arg("--decay", default="0,6,12", help="连续权重衰减天数，逗号分隔"),
+            arg("--rebalance", default="1", help="调仓间隔交易日，逗号分隔"),
+            arg("--trade-at", default="open", choices=["open", "close"]),
+            flag("--full", "同时运行完整分组回测，指标仍取连续权重"),
+            flag("--no-sub-universes", "不评估嵌套小池"),
+            arg("--min-sharpe", type=float),
+            arg("--min-fitness", type=float),
+            arg("--max-turnover", type=float, default=0.70),
+            arg("--min-sub-sharpe", type=float, help="所有嵌套小池的最低夏普"),
+            arg("--min-coverage", type=float, help="窗口末日池内覆盖率下限，0–1"),
+            arg(
+                "--max-corr", type=float, help="与已入选者的 IS 日盈亏绝对相关上限，0–1"
+            ),
+            arg("--top", type=int, default=20),
+            arg(
+                "--validate-top",
+                type=int,
+                default=0,
+                help="仅对冻结的前 K 名追加验证期指标",
+            ),
+            arg(
+                "--workers",
+                type=int,
+                help="批量回测并发上限 1–8，默认 parallel_budget()",
+            ),
+            arg("--threads", type=int, help="panelops 线程数 1–64，默认 ops_threads()"),
+        ),
+        heavy=True,
+    ),
+    Command(
+        "alpha test",
+        "alpha:test",
+        "完整面板的测试期，只许一次",
+        "ashare alpha test ENTRY --once --json",
+        (arg("entry"), flag("--once"), arg("--import-views"), *ALPHA),
+        True,
+    ),
+    Command(
+        "alpha import-views",
+        "alpha:import_views_command",
+        "导入既有测试期查看记录",
+        "ashare alpha import-views test_views.jsonl --json",
+        (arg("path"),),
+    ),
+    Command(
+        "alpha corr",
+        "alpha:corr",
+        "与库内独立因子的样本内收益相关",
+        "ashare alpha corr ENTRY --json",
+        (arg("entry"), *ALPHA),
+        True,
+    ),
+    Command(
+        "library list",
+        "library:list_entries",
+        "按网页口径筛选排序分组",
+        "ashare library list --sort sharpe --json",
+        LIST,
+    ),
+    Command(
+        "library show",
+        "library:show",
+        "查看条目和完整指标",
+        "ashare library show ENTRY --json",
+        (arg("entry"),),
+    ),
+    Command(
+        "library series",
+        "library:series",
+        "导出多空、分组、IC 日序列",
+        "ashare library series ENTRY --part validation --output series.csv --json",
+        (
+            arg("entry"),
+            arg("--part", default="is", choices=["is", "validation", "test"]),
+            arg(
+                "--view", default="returns", choices=["returns", "groups", "ic", "all"]
+            ),
+            *DATES,
+            arg("--output"),
+        ),
+    ),
+    Command(
+        "library compare",
+        "library:compare",
+        "比较条目；验证期需显式指定",
+        "ashare library compare A B --validation --json",
+        (arg("entries", nargs="+"), flag("--validation")),
+    ),
+    Command(
+        "library rename",
+        "library:rename",
+        "同表达式所有配置同步更名",
+        "ashare library rename ENTRY 新名字 --json",
+        (arg("entry"), arg("name")),
+    ),
+    Command(
+        "library tag",
+        "library:tag",
+        "设置条目标签",
+        "ashare library tag ENTRY reviewed --json",
+        (arg("entry"), arg("tags", nargs="+")),
+    ),
+    Command(
+        "library export",
+        "library:export",
+        "导出因子库 JSON",
+        "ashare library export --output library.json --json",
+        (*LIST, arg("--output", required=True)),
+    ),
+    Command(
+        "backtest entry",
+        "backtest:entry",
+        "网页送去回测的策略计算",
+        "ashare backtest entry ENTRY --json",
+        (arg("entry"), arg("--settings", default="{}", help="策略配置 JSON")),
+        True,
+    ),
+    Command(
+        "backtest weights",
+        "backtest:weights",
+        "外部目标权重的 A 股策略回测",
+        "ashare backtest weights weights.npz --json",
+        (arg("path"), arg("--settings", default="{}")),
+        True,
+    ),
+    Command(
+        "eval factor",
+        "research:evaluate",
+        "单因子完整评估，止于验证期末",
+        "ashare eval factor 'rank(turnover)' --json",
+        (arg("expression"), arg("--rebalance", type=int, default=5), arg("--output")),
+        True,
+    ),
+    Command(
+        "mine run",
+        "research:mine",
+        "枚举、随机、进化或 LLM 挖掘",
+        "ashare mine run --strategy random --count 20 --json",
+        (
+            arg(
+                "--strategy",
+                choices=["enumerate", "random", "evolution", "llm"],
+                default="random",
+            ),
+            arg("--count", type=int, default=20),
+            arg("--seed", type=int, default=0),
+            arg("--screen-t", type=float, default=1.0),
+            arg("--root"),
+            arg(
+                "--llm-args",
+                default="",
+                help="传给已有 LLM CLI 的参数字符串，不可含密钥",
+            ),
+        ),
+        True,
+    ),
+    Command(
+        "mine status",
+        "research:mine_status",
+        "挖掘次数和留出段状态",
+        "ashare mine status --json",
+        (arg("--root"),),
+    ),
+    Command(
+        "mine ledger",
+        "research:ledger",
+        "读取挖掘台账",
+        "ashare mine ledger --json",
+        (arg("--root"), arg("--limit", type=int, default=50)),
+    ),
+    Command(
+        "mine unlock",
+        "research:unlock",
+        "解锁一次搜索的留出段",
+        "ashare mine unlock SEARCH --once --json",
+        (arg("search"), arg("--root"), flag("--once")),
+        True,
+    ),
+    Command(
+        "report show",
+        "reports:show",
+        "读取已保存的 Tearsheet",
+        "ashare report show report.json --json",
+        (
+            arg("path"),
+            arg("--section", action="append"),
+            *DATES,
+            arg("--lang", default="zh", choices=["zh", "en"]),
+        ),
+    ),
+    Command(
+        "report html",
+        "reports:html",
+        "生成 Tearsheet HTML",
+        "ashare report html report.json --output report.html --json",
+        (arg("path"), arg("--output", required=True)),
+    ),
+    Command(
+        "data status",
+        "data:data_status",
+        "快速读取面板元数据",
+        "ashare data status --json",
+    ),
+    Command(
+        "data fields",
+        "data:fields",
+        "字段、单位和可知时点",
+        "ashare data fields --json",
+    ),
+    Command(
+        "data field",
+        "data:field",
+        "单个字段说明",
+        "ashare data field close --json",
+        (arg("name"),),
+    ),
+    Command(
+        "data search",
+        "data:search",
+        "按关键词查字段或证券",
+        "ashare data search 收盘 --json",
+        (arg("query"),),
+    ),
+    Command(
+        "data quote",
+        "data:quote",
+        "仅读取一只证券最近 N 天",
+        "ashare data quote 000001.SZ --days 5 --json",
+        (
+            arg("symbol"),
+            arg("--days", type=int, default=5),
+            flag("--adjusted", "按 alpha 口径复权价格和成交量"),
+            *DATES,
+        ),
+    ),
+    Command(
+        "data locations",
+        "data:locations",
+        "不扫描全目录的位置检查",
+        "ashare data locations --json",
+    ),
+    Command(
+        "jobs list",
+        "jobs:list_jobs",
+        "查询 CLI 任务",
+        "ashare jobs list --json",
+        (arg("--limit", type=int, default=50),),
+    ),
+    Command(
+        "jobs show",
+        "jobs:show",
+        "查询任务和结果",
+        "ashare jobs show JOB --json",
+        (arg("job"),),
+    ),
+    Command(
+        "jobs cancel",
+        "jobs:cancel",
+        "取消排队或运行中的 CLI 任务",
+        "ashare jobs cancel JOB --json",
+        (arg("job"),),
+    ),
+]
+
+# 转调的每个叶子命令也必须登记。额外参数原样交给现有入口。
+FORWARDS = {
+    "data sync": ("ashare.data.__main__", ["sync"]),
+    "data verify": ("ashare.data.__main__", ["verify"]),
+    "data build-panel": ("ashare.data.__main__", ["build-panel"]),
+    **{
+        f"{group} {command}": ("ashare.data.__main__", [f"{command}-{group}"])
+        for group in ("futures", "funds")
+        for command in ("sync", "build", "verify")
+    },
+    **{
+        f"crypto {command}": ("ashare.data.crypto.__main__", [command])
+        for command in (
+            "sync",
+            "build",
+            "verify",
+            "signals-sync",
+            "signals-build",
+            "signals-verify",
+        )
+    },
+    "spec": ("ashare.data.spec.__main__", []),
+    "crypto metrics": ("ashare.data.crypto.metrics", []),
+    "data oss": ("ashare.data.__main__", ["oss"]),
+    "paper plugins": ("ashare.paper.ops.cli", ["plugins"]),
+    "paper daily": ("ashare.paper.ops.cli", ["daily"]),
+    "paper status": ("ashare.paper.__main__", ["status"]),
+    "paper run": ("ashare.paper.__main__", ["start"]),
+    "platform serve": ("ashare.platform.__main__", ["--service-results"]),
+}
+for name, (module, prefix) in FORWARDS.items():
+    COMMANDS.append(
+        Command(
+            name,
+            "forward:run",
+            f"转调 {module} {' '.join(prefix)}".rstrip(),
+            f"ashare {name} --json -- --help",
+            (),
+            name not in ("paper status", "paper plugins", "platform serve"),
+            True,
+        )
+    )
+COMMANDS.append(
+    Command(
+        "platform service",
+        "forward:service",
+        "管理既有常驻服务目标",
+        "ashare platform service status --json",
+        (
+            arg(
+                "action",
+                choices=["install", "restart", "stop", "status"],
+                default="status",
+                nargs="?",
+            ),
+        ),
+    )
+)
+COMMANDS.extend(
+    [
+        Command(
+            "paper report",
+            "reports:paper_report",
+            "读取账户目录的 latest.json",
+            "ashare paper report ACCOUNT --json",
+            (arg("directory", nargs="?", help="默认使用模拟盘数据目录"),),
+        ),
+        Command(
+            "timing",
+            "discovery:timing",
+            "只读择时研究指南或检查研究设定，不预约验证和确认",
+            "ashare timing guide --json",
+            (
+                arg("action", choices=["guide", "check"], nargs="?", default="guide"),
+                arg("path", nargs="?", help="check 所需的研究设定 JSON"),
+            ),
+        ),
+    ]
+)
+REGISTRY = {command.name: command for command in COMMANDS}
