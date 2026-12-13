@@ -5,6 +5,9 @@ license = "Apache-2.0"
 requires-python = ">=3.13"
 dependencies = ["panelbt", "panelops", "paperbroker", "portopt", "httpx>=0.28.1", "matplotlib>=3.9", "polars>=1.35", "pyarrow>=21", "scipy>=1.14", "cvxpy>=1.6", "clarabel>=0.11", "osqp>=1.0"]
 
+[project.scripts]
+ashare = "ashare.cli:main"
+
 [project.optional-dependencies]
 platform = ["fastapi", "uvicorn[standard]"]
 # 境外期货的 Databento 来源（docs/FOREIGN_FUTURES.md），默认不装。Bloomberg 的 blpapi 只在 Bloomberg 自己的
