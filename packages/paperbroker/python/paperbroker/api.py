@@ -390,53 +390,51 @@ class Broker:
             or protection_ticks < 0
         ):
             raise ValueError("invalid target weights")
-        state = json.loads(self.dump())
-        equity = self.account()["equity"]
+        equity, rows, orders = self._core._target_state()
+        resting_by_symbol: dict[int, list[tuple[int, int]]] = {}
+        for i, order_id, signed in orders:
+            resting_by_symbol.setdefault(i, []).append((order_id, signed))
+        del orders
         plans = []
         results = []
         self.last_target_shares.clear()
-        for i, symbol in enumerate(self.symbols):
-            quote = state["quotes"][i]
-            if quote is None:
-                continue
-            shares = Decimal(str(weights.get(symbol, 0))) * equity / quote[2]
+        for row in rows:
+            i = row.symbol
+            symbol = self.symbols[i]
+            shares = Decimal(str(weights.get(symbol, 0))) * equity / row.last
             self.last_target_shares[symbol] = shares
-            if quote[15]:
+            if row.halted:
                 continue
-            profile = state["config"]["instruments"][i]
-            step = profile["lots"]["step"]
-            minimum = max(step, profile["lots"]["minimum"])
+            step = row.step
+            minimum = max(step, row.minimum)
             target = int(shares) // step * step
-            delta = target - state["positions"][i]["total"]
-            resting = [
-                o for o in state["orders"] if o["symbol"] == i and o["status"] == "open"
-            ]
-            pending = sum(
-                o["remaining"] * (1 if o["side"] == "buy" else -1) for o in resting
-            )
+            delta = target - row.total
+            resting = resting_by_symbol.get(i, ())
+            pending = sum(signed for _, signed in resting)
             if pending and delta * pending > 0 and abs(pending) <= abs(delta) + step:
                 delta -= pending
             else:
-                for o in resting:
-                    results.append(self.cancel(time, o["id"]))
+                for order_id, _ in resting:
+                    results.append(self.cancel(time, order_id))
             if not delta:
                 continue
             side: Side = "buy" if delta > 0 else "sell"
-            tick = profile["tick"]
-            touch = quote[9 if side == "buy" else 11]
-            protection = (touch if touch > 0 else quote[2]) + (
+            tick = row.tick
+            touch = row.ask if side == "buy" else row.bid
+            protection = (touch if touch > 0 else row.last) + (
                 1 if side == "buy" else -1
             ) * protection_ticks * tick
             protection = (
                 (protection + tick - 1) // tick if side == "buy" else protection // tick
             ) * tick
-            if quote[13] > 0:
-                protection = min(protection, quote[13])
-            if quote[14] > 0:
-                protection = max(protection, quote[14])
+            if row.upper > 0:
+                protection = min(protection, row.upper)
+            if row.lower > 0:
+                protection = max(protection, row.lower)
             qty = abs(delta)
             if side == "sell":
-                available = self.account()["positions"][i]["sellable"]
+                # A cancellation above can have released frozen shares.
+                available = self._core._sellable(i)
                 qty = min(qty, available)
                 if step > 1 and qty % step not in (0, available % step):
                     # Preserve the whole residual lot, or use whole lots only.
@@ -450,38 +448,39 @@ class Broker:
                     qty = 0
             else:
                 qty = qty // step * step
-            if qty and (
-                qty >= minimum
-                or side == "sell"
-                and (step > 1 or qty == self.account()["positions"][i]["sellable"])
-            ):
-                plans.append([side, i, qty, protection, profile])
+            if qty and (side == "sell" or qty >= minimum):
+                plans.append([side, i, qty, protection, step, minimum])
+        del rows, resting_by_symbol
 
-        def required(plan: list) -> int:
-            _, symbol, qty, price, _ = plan
+        def required(symbol: int, qty: int, price: int) -> int:
             value = qty * price
             return value + self._core.buy_fees(symbol, value)
 
         buys = [p for p in plans if p[0] == "buy"]
-        cash = self.account()["cash"]
-        need = sum(required(p) for p in buys)
+        cash = self._core._cash()
+        need = sum(required(p[1], p[2], p[3]) for p in buys)
         if need > cash:
             # Allocate in proportion to all shortfalls, not symbol iteration order.
             for p in buys:
-                step = p[4]["lots"]["step"]
+                step = p[4]
                 p[2] = p[2] * cash // need // step * step
-        for side, i, qty, protection, profile in sorted(
+        for side, i, qty, protection, step, minimum in sorted(
             plans, key=lambda p: p[0] == "buy"
         ):
             if side == "buy":
-                step = profile["lots"]["step"]
-                while (
-                    qty
-                    and required([side, i, qty, protection, profile])
-                    > self.account()["cash"]
-                ):
-                    qty -= step
-                if qty < max(step, profile["lots"]["minimum"]):
+                cash = self._core._cash()
+                if qty and required(i, qty, protection) > cash:
+                    # All fixed fees are nondecreasing, including capped minimums.
+                    # Search whole lots using the same exact fee calculation.
+                    low, high = 0, qty // step
+                    while high - low > 1:
+                        mid = (low + high) // 2
+                        if required(i, mid * step, protection) <= cash:
+                            low = mid
+                        else:
+                            high = mid
+                    qty = low * step
+                if qty < minimum:
                     continue
             if qty:
                 results.append(

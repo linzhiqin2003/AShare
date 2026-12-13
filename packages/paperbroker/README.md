@@ -93,6 +93,13 @@ in the future cannot advance the receipt clock. If `received_at` is omitted, the
 from another trading date are ignored. Small synthetic clocks are supported for
 tests and have no civil date.
 
+Account valuations use signed 128-bit arithmetic. Python receives integer
+market value and equity even above the 64-bit range. Rust consumers can use
+`Engine::valuation()` directly, or serialize `account_snapshot()` and call
+`drain_json()` for JSON integers. The older `account()` and `drain()` APIs return
+`serde_json::Value`. A value outside the supported `Number` range is represented
+there as an exact decimal string.
+
 ## Events, configuration and settlement
 
 `MarketConfig.ashare()` supplies the provisional T+1 cash profile. Tick size,
