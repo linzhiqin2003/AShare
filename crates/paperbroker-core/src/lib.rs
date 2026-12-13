@@ -428,10 +428,10 @@ impl Engine<SimpleCosts, SimpleLots> {
             || state.auction_done.len() != state.config.symbols
             || state.corporate_done.len() != state.config.symbols
             || state.corporate_dates.len() != state.config.symbols
+            // Reject an unrepresentable final ID before checking individual orders.
+            || state.order_offset > u64::MAX - state.orders.len() as u64
             || state.orders.iter().enumerate().any(|(i, o)| {
-                // An invalid offset must fail validation before any addition can overflow.
-                o.symbol >= state.config.symbols
-                    || o.id.checked_sub(state.order_offset) != Some(i as u64 + 1)
+                o.symbol >= state.config.symbols || o.id != state.order_offset + i as u64 + 1
             })
         {
             return Err("invalid state layout".into());
