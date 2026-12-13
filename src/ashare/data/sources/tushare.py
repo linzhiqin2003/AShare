@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import polars as pl
 
+from .. import _table_json
 from .base import FetchResult, SourceError
 
 LOG = logging.getLogger(__name__)
@@ -276,7 +277,7 @@ class Tushare:
             pages.append(table)
             if not page_size or len(table) < page_size:
                 break
-            digest = hashlib.sha256(table.write_json().encode()).hexdigest()
+            digest = _table_json.digest(table)
             if digest in hashes:
                 raise SourceError(
                     api, "pagination", message="源忽略 offset，拒绝静默截断"
