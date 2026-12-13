@@ -11,7 +11,7 @@ from ashare.paths import dataset_dir
 from .._ipc import update_ipc_hash
 from ..store import atomic_json, lock
 from .coverage import coverage
-from .storage import digest, encoded
+from .storage import digest, encoded, read_verified_parquet
 from .timeutil import DAY, HOUR, millis
 
 
@@ -120,9 +120,7 @@ class CryptoDataset:
         frames = []
         for filename, sha in sorted(self.meta["chunks"].items()):
             path = self.folder / filename
-            if digest(path.read_bytes()) != sha:
-                raise ValueError(f"面板分块损坏: {filename}")
-            frames.append(pl.read_parquet(path))
+            frames.append(read_verified_parquet(path, sha, f"面板分块损坏: {filename}"))
         frame = pl.concat(frames)
         if start is not None:
             frame = frame.filter(pl.col("time") >= millis(start))
