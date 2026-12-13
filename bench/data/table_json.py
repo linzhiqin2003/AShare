@@ -21,8 +21,8 @@ import polars as pl
 from ashare.data.sources.base import FetchResult
 from ashare.data.store import Store, assert_no_secret
 
-if importlib.util.find_spec("ashare.data._table_json"):
-    from ashare.data._table_json import contains, digest
+if importlib.util.find_spec("ashare.data.sources._table_json"):
+    from ashare.data.sources._table_json import contains, digest
 else:
 
     def digest(table):

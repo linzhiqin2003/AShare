@@ -14,7 +14,6 @@ from ashare.locks import lock  # noqa: F401  数据层内部沿用 store.lock �
 from ashare.paths import data_root as resolve_data_root
 from ashare.paths import dataset_dir
 
-from . import _table_json
 from ._ipc import update_ipc_hash
 from .catalog import ALL_DATASETS, FUND_DATASETS, FUTURES_DATASETS
 from .etf_coverage import from_store as etf_coverage
@@ -170,6 +169,9 @@ class Store:
             table = pl.DataFrame(
                 schema={c: pl.String for c in spec.columns.split(",") if c}
             )
+        # 只读入口无需导入包含网络客户端的源适配层。
+        from .sources import _table_json
+
         if _table_json.contains(table, os.environ.get("TUSHARE_TOKEN")):
             raise ValueError("拒绝写入含鉴权信息的内容")
         # 对原始值排序后求哈希，抓取时间不参与内容版本。

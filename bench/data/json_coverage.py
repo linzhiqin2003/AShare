@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import polars as pl
 
-from ashare.data import _table_json
+from ashare.data.sources import _table_json
 
 
 def make_table(i, rng):

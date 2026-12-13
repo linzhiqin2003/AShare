@@ -59,7 +59,7 @@ def test_pages_with_same_prefix_are_distinct():
 def test_complete_json_bytes_and_scan(monkeypatch, cells):
     import hashlib
 
-    from ashare.data import _table_json
+    from ashare.data.sources import _table_json
 
     monkeypatch.setattr(_table_json, "_BATCH_CELLS", cells)
     mixed = pl.DataFrame(

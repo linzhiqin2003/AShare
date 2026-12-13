@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import polars as pl
 
-from .. import _table_json
+from . import _table_json
 from .base import FetchResult, SourceError
 
 LOG = logging.getLogger(__name__)
