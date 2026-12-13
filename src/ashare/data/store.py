@@ -245,9 +245,12 @@ class Store:
             table = pl.DataFrame(
                 schema={c: pl.String for c in spec.columns.split(",") if c}
             )
-        if os.environ.get("TUSHARE_TOKEN"):
+        if secret := os.environ.get("TUSHARE_TOKEN"):
             assert_no_secret(result.fetched_at)
-            assert_no_secret(table.write_json())
+            from .sources import _table_json
+
+            if _table_json.contains(table, secret):
+                raise ValueError("拒绝写入含鉴权信息的内容")
         # 对原始值排序后求哈希，抓取时间不参与内容版本。
         identity = hashlib.sha256()
         update_ipc_hash(
