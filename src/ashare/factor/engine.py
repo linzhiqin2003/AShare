@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import threading
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Protocol
@@ -74,23 +74,28 @@ def _checksum(path):
     futures = []
     try:
         size = os.fstat(fd).st_size
-        pool = _hash_pool()
-        futures = [
-            pool.submit(_chunk_digest, fd, start, min(_CHUNK, size - start))
-            for start in range(0, size, _CHUNK)
-        ]
-        parts = [future.result() for future in futures]
+        total = hashlib.sha256(f"ashare-factor-cache:{CACHE_FORMAT}:{size}:".encode())
+        if size <= _CHUNK:
+            # 只有一块时交给线程池没有并行收益，还要等待线程唤醒。
+            if size:
+                total.update(_chunk_digest(fd, 0, size))
+        else:
+            pool = _hash_pool()
+            # 提交到一半也可能抛异常。立即登记每个已启动的任务，以便关 fd 前等待。
+            for start in range(0, size, _CHUNK):
+                length = min(_CHUNK, size - start)
+                futures.append(pool.submit(_chunk_digest, fd, start, length))
+            for future in futures:
+                total.update(future.result())
+        return total.hexdigest()
     finally:
         # 某一块失败时其余块可能还在读：全部结束（或取消）后才关 fd，免得它们读到
         # 被别的文件复用的同一个 fd 号。
         for future in futures:
             future.cancel()
-        wait(futures)
+        if futures:
+            wait(futures)
         os.close(fd)
-    total = hashlib.sha256(f"ashare-factor-cache:{CACHE_FORMAT}:{size}:".encode())
-    for part in parts:
-        total.update(part)
-    return total.hexdigest()
 
 
 def _implementation_id():
@@ -199,7 +204,12 @@ class Evaluator:
             or memory_limit <= 0
         ):
             raise ValueError("memory_limit 必须是正整数字节数")
-        paths = [self._cache_path(e, source, mask, universe_id) for _, e in items]
+        # 每次调用重新取身份，允许调用方在两次求值之间更换日期、代码或掩码。
+        if items and self.cache_dir is not None:
+            identity = self._cache_identity(source, mask, universe_id)
+            paths = [self._path_for(e, identity) for _, e in items]
+        else:
+            paths = [None] * len(items)
         return self._many(items, paths, source, shape, mask, memory_limit)
 
     def _many(self, items, paths, source, shape, mask, memory_limit):
@@ -208,13 +218,20 @@ class Evaluator:
         self.last_peak_arrays = 0
         self.last_batch = {"expressions": len(items), "cache_hits": 0, "batches": 0}
         panel_bytes = 8 * shape[0] * shape[1]
-        pending, hits = [], {}  # 未命中的位置；命中的在原位置直接给出
+        # 命中项已经按位置有序，给出后立即释放求值器对映射的引用。
+        pending, hits = [], deque()
+
+        def pop_hit():
+            position, result = hits.popleft()
+            return items[position][0], result
+
         for position, path in enumerate(paths):
             cached = self._load(path, shape)
             if cached is None:
                 pending.append(position)
             else:
-                hits[position] = cached
+                hits.append((position, cached))
+                del cached
                 self.last_batch["cache_hits"] += 1
         self.cache_hit = bool(items) and not pending
         stored = set()  # 本次已写过的缓存文件；重复的表达式不再写第二遍
@@ -245,9 +262,8 @@ class Evaluator:
                 _release(node, uses, memo)
                 while emitted < len(roots) and roots[emitted].digest in memo:
                     position = positions[emitted]
-                    while hits and min(hits) < position:
-                        first = min(hits)
-                        yield items[first][0], hits.pop(first)
+                    while hits and hits[0][0] < position:
+                        yield pop_hit()
                     root = roots[emitted]
                     result = _finish(memo[root.digest], shape, mask)
                     if paths[position] not in stored:
@@ -259,8 +275,8 @@ class Evaluator:
                     emitted += 1
                     yield items[position][0], result
                     del result
-        for first in sorted(hits):
-            yield items[first][0], hits[first]
+        while hits:
+            yield pop_hit()
 
     def _check(self, source, mask, universe_id):
         shape = (len(source.dates), len(source.symbols))
@@ -275,42 +291,57 @@ class Evaluator:
     def _cache_path(self, expression, source, mask, universe_id):
         if self.cache_dir is None:
             return None  # 没有缓存目录时缓存键用不上，不必对日期和代码表做哈希
+        return self._path_for(
+            expression, self._cache_identity(source, mask, universe_id)
+        )
+
+    @staticmethod
+    def _cache_identity(source, mask, universe_id):
         axes = hashlib.sha256(
             json.dumps(
                 [list(map(str, source.dates)), list(map(str, source.symbols))],
                 ensure_ascii=False,
             ).encode()
         ).hexdigest()
-        key = [
-            expression.digest,
+        # 普通布尔面板直接散列 C 连续缓冲区。MaskedArray 等子类可重写
+        # tobytes（例如用填充值替换被遮盖的元素），保留其既有序列化语义。
+        if mask is not None and (
+            type(mask) not in (np.ndarray, np.memmap) or not mask.flags.c_contiguous
+        ):
+            mask = mask.tobytes()
+        return (
             source.version,
             universe_id,
             panelops.build_id,
             _implementation_id(),
             axes,
-            None if mask is None else hashlib.sha256(mask.tobytes()).hexdigest(),
-        ]
+            None if mask is None else hashlib.sha256(mask).hexdigest(),
+        )
+
+    def _path_for(self, expression, identity):
         digest = hashlib.sha256(
-            json.dumps(key, separators=(",", ":")).encode()
+            json.dumps((expression.digest, *identity), separators=(",", ":")).encode()
         ).hexdigest()
         return self.cache_dir / (digest + ".npy")
 
     @staticmethod
     def _load(path, shape):
-        if path is None or not path.exists():
+        if path is None:
             return None
         try:
+            size = path.stat().st_size
             metadata = json.loads(path.with_suffix(".json").read_text())
             # 先比格式、键和长度（不读数据），再做完整的分块 SHA-256。
             if (
                 metadata["format"] != CACHE_FORMAT
                 or metadata["key"] != path.stem
-                or metadata["bytes"] != path.stat().st_size
+                or metadata["bytes"] != size
             ):
                 raise ValueError("缓存元数据不符")
             if metadata["tree_sha256"] != _checksum(path):
                 raise ValueError("缓存校验和不符")
-            result = np.load(path, mmap_mode="r", allow_pickle=False)
+            # 格式固定为单数组 NPY，直接读其头部并映射；不接受压缩包等其他容器。
+            result = np.lib.format.open_memmap(path, mode="r")
             if (
                 result.shape != shape
                 or result.dtype != np.float64

@@ -57,6 +57,13 @@ def field_unit(name):
     return spec.unit if spec else ""
 
 
+def field_specs():
+    """返回面板字段目录的只读副本（字段名 → FieldSpec）。"""
+    from .catalog import FIELDS
+
+    return dict(FIELDS)
+
+
 __all__ = [
     "CB",
     "CB_LOT",
@@ -66,6 +73,7 @@ __all__ = [
     "PutEvent",
     "cb_market",
     "coupon_cashflows",
+    "field_specs",
     "field_unit",
     "index_names",
     "market_root",
