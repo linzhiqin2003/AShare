@@ -414,6 +414,11 @@ impl Engine<SimpleCosts, SimpleLots> {
     }
     pub fn restore(s: &str) -> Result<Self, String> {
         let state: State = serde_json::from_str(s).map_err(|_| "invalid state".to_string())?;
+        Self::from_state(state)
+    }
+    /// Validate a detached state and rebuild active orders with an empty output queue.
+    /// The same checks apply to a persisted snapshot and a live preflight copy.
+    pub fn from_state(state: State) -> Result<Self, String> {
         state.config.validate()?;
         if state.version != 3
             || state.positions.len() != state.config.symbols
@@ -429,11 +434,9 @@ impl Engine<SimpleCosts, SimpleLots> {
         {
             return Err("invalid state layout".into());
         }
-        Ok(Self::with_models(
-            state.clone(),
-            state.config.costs,
-            state.config.lots,
-        ))
+        let costs = state.config.costs.clone();
+        let lots = state.config.lots.clone();
+        Ok(Self::with_models(state, costs, lots))
     }
 }
 impl<C: CostModel, L: LotRule> Engine<C, L> {
@@ -1110,6 +1113,39 @@ mod regression_tests {
             0, time, 100000, 100000, 100000, 100000, 100000, volume, 0, 100000, 1000, 100000, 1000,
             110000, 90000, 0, 0, 0,
         ]
+    }
+    #[test]
+    fn preflight_checks_the_same_layout_as_restoring_a_snapshot() {
+        let state = broker().state;
+        for invalid in [
+            State {
+                version: 0,
+                ..state.clone()
+            },
+            State {
+                marks: vec![],
+                ..state.clone()
+            },
+            State {
+                quotes: vec![],
+                ..state.clone()
+            },
+            State {
+                quote_received: vec![],
+                ..state.clone()
+            },
+            State {
+                config: Config {
+                    tick: 0,
+                    ..state.config.clone()
+                },
+                ..state.clone()
+            },
+        ] {
+            let json = serde_json::to_string(&invalid).unwrap();
+            let from_json = Engine::restore(&json).err().unwrap();
+            assert_eq!(Engine::from_state(invalid).err().unwrap(), from_json);
+        }
     }
     #[test]
     fn civil_dates_and_injected_offset() {

@@ -161,6 +161,12 @@ impl BrokerCore {
             .and_then(|v| v.checked_add(fees.other))
             .ok_or_else(|| PyOverflowError::new_err("fee overflow"))
     }
+    /// Fork only persisted state, just like restore(dump()), and return its clock.
+    fn _trial(&self) -> PyResult<(Self, i32, i64)> {
+        let state = &self.engine.state;
+        let engine = Engine::from_state(state.clone()).map_err(PyValueError::new_err)?;
+        Ok((Self { engine }, state.day, state.time))
+    }
     fn dump(&self) -> String {
         self.engine.dump()
     }
