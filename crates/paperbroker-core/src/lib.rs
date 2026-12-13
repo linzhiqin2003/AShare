@@ -429,7 +429,9 @@ impl Engine<SimpleCosts, SimpleLots> {
             || state.corporate_done.len() != state.config.symbols
             || state.corporate_dates.len() != state.config.symbols
             || state.orders.iter().enumerate().any(|(i, o)| {
-                o.symbol >= state.config.symbols || o.id != state.order_offset + i as u64 + 1
+                // An invalid offset must fail validation before any addition can overflow.
+                o.symbol >= state.config.symbols
+                    || o.id.checked_sub(state.order_offset) != Some(i as u64 + 1)
             })
         {
             return Err("invalid state layout".into());
