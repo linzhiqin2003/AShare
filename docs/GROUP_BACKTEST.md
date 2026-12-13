@@ -30,7 +30,9 @@ open("report.html", "w").write(res.html())   # 图和表，含嵌套的小池
 | `record_holdings` | 布尔 | `False` | 记录主池多空组合调仓后的稀疏实际持仓 |
 | `by` | `year` / `quarter` | `year` | 绩效表的分段 |
 | `weights_portfolio` | 布尔 | `False` | 另算按全池归一化权重持仓的多空组合 |
+| `weights_only` | 布尔 | `False` | 仅算连续权重组合，跳过分组、多空和暴露 |
 | `sub_universes` | 布尔 | `True` | 用大池时把嵌套的小池各跑一遍 |
+| `rank_ic` | 布尔 | `False` | 额外算逐日 RankIC（全池与 top 1/10 组内），见「RankIC 诊断」 |
 | `window` | `(起, 止)` | `groupbt.IS` | 回测窗口，见下 |
 
 ## 回测窗口
@@ -122,7 +124,11 @@ IS、VALIDATION 和显式传入的其他窗口各自重新起算，不继承前�
 
 ## 输出
 
-- `res.chart()`：`n_groups` 条分组累计盈亏线加一条多空线的 SVG，逐日相加（cumsum）。`res.curves(name)` 同时给出 cumsum 和 cumprod。
+- `res.chart()`：`n_groups` 条分组累计盈亏线加多空线的 SVG，逐日相加（cumsum）。
+  `res.chart(long_only=True)` 额外把纯多头 top 10%（只支持 10 分组，第 1 组就是 top 10%）
+  从分组线里拿出来，用绿色实线画在多空线旁边（图例 `Top 10%`）；默认保持原来的画法，
+  公开输出逐位不变。`res.curves(name)` 同时给出 cumsum 和 cumprod。
+- `res.rank_ic_chart()`：累计 RankIC 的 SVG（`rank_ic=True` 才有），见「RankIC 诊断」。
 - `res.table("long_short")`、`res.table("top")`：行是年份或季度，最后一行 `ALL`；列如下。
 
 | 指标 | 定义 |
@@ -139,6 +145,58 @@ IS、VALIDATION 和显式传入的其他窗口各自重新起算，不继承前�
   - `reversal_60`：`1 − close / ts_delay(close, 60)`
   - `momentum`：`ts_delay(close, 20) / ts_delay(close, 240) − 1`
 - `res.group_pnl`、`res.pnl`、`res.turnover`：原始日序列。`res.text()`、`res.to_dict()`、`res.html()`。
+
+## 批量扫描连续权重
+
+仅比较全池权重组合时，可在 `run`、`run_many` 或单条配置中设 `weights_only=True`。
+`run_many` 的开关是各配置的默认值，配置可单独覆盖。不必再开 `weights_portfolio`。
+同一因子的各配置传同一个数组对象，便于识别可以合并的计算。
+
+```python
+configs = [
+    dict(universe="TOP1800", group_neutralize=mode, decay=d, rebalance=5)
+    for mode in ("industry", "cap+industry")
+    for d in (0, 6, 12)
+]
+results = groupbt.run_many(
+    [factor] * len(configs), panel, configs, weights_only=True, workers=4
+)
+print(results[0].table("weights"))
+print(results[0].subs["TOP800"].text())
+```
+
+快速模式沿用全市场中性化、池内归一化、每日衰减历史、成交限制与调仓节奏。
+跳过组合分位排序、分组和多空账本、收盘风险面板与风险暴露。`"cap"` 中性化本身仍需按市值分组。
+不检查能否切成足够多组。对能正常完成分组回测的输入，`pnl["weights"]` 和
+`turnover["weights"]` 与完整模式逐位相同，包括开头与结尾的 NaN。完整模式按分组多空
+首次成交日统一截取各组合；快速模式在确定起点时用部分选择找出两端能否成交，
+连续权重仍从首个信号日独立推进。
+
+此时 `group_pnl` 形状为 (0, 日期数)，`exposure` 和 `exposure_mean()` 为空字典。
+`table("weights")`、`curves("weights")`、`text()` 和 `to_dict()` 提供权重结果，
+子池口径相同。`table()` 的默认组合仍为 `"long_short"`，与 `table("top")`、分组图
+`chart()` 和 `html()` 一样会抛出 `ValueError`。需要多空持仓 `record_holdings` 或
+`rank_ic` 时请用完整模式，这两个选项与快速模式互斥。
+
+## RankIC 诊断
+
+`run(..., rank_ic=True)` 额外算两条逐日 RankIC 序列，存到 `res.rank_ic`；默认不算是为了
+不给平台的大批量回测增加开销。口径与盈亏一致：信号行（因子第 t-1 行）对成交行 t 到
+下一行的收益，复权价与前向收益直接沿用 `api._adjusted` / `api._forward_return`，
+秩相关直接调用 `panelops.rank_ic`（并列取平均秩；因子或收益截面为常数时为 NaN）。
+
+- `long_short`：全池 RankIC，池内所有有因子值的股票与未来收益的 Spearman 相关；
+- `top`：池内按因子从高到低排序（并列按面板列顺序）取前 1/10，组内再做 Spearman 相关。
+  10 分组时对应多头端内部的判别力。
+
+RankIC 基于传入的原始因子 `x` 计算；如果开启了 `group_neutralize` 或 `vector_neut`，
+分组会按中性化后的信号排序，此时 `top` 组内 RankIC 选出的是原始因子前 1/10，不一定与
+中性化后的第 1 组完全重合。如需与中性化后的分组严格对应，请先做中性化再传入因子。
+
+有效股票数不够（全池 20 只、top 组 10 只）或没有未来收益的日期是 NaN；窗口第一行之前没有
+因子行、最后一行没有未来收益，也是 NaN。`res.rank_ic_mean()` 给出两条序列的全历史均值，
+`res.rank_ic_chart()` 画累计 RankIC（橙色 `L/S 多空 RankIC`、绿色 `Top 10% 多头 RankIC`，
+与盈亏图配色一致），`res.to_dict()` 多一个 `rank_ic_mean` 键，`res.text()` 多一段 `rank_ic (mean)`。
 
 ## 已知局限
 
@@ -177,14 +235,24 @@ results = groupbt.run_many(
 )
 ```
 
-一次调用内按窗口共享对数市值、股票池和风险均值；相同信号、股票池、中性化、风险
-向量、成交规则和 decay 的变体，通过 `panelbt.run_group_weights_batch` 共享每日目标。
-调仓周期分别记账，相同调仓周期复用共同账本，是否另算权重组合或记录持仓由各变体决定。
+一次调用内按窗口共享对数市值、股票池和风险均值。同一信号、窗口、池、中性化、向量、
+成交规则、组数和模式的变体通过 `panelbt.run_group_weights_batch` 共享每日目标。
+相同调仓周期只算一次分组、多空与暴露；需要持仓时记录一份，按配置分别交付。
+`variants` 可逐项指定 `decay`，省略时沿用外层值。每个周期只推进不同有效衰减期的
+连续权重账本，0 与 1 等价。衰减按当天池内列计算，历史缺值按零、当天缺值仍缺失，
+离池后冻结的旧仓继续参与换手与收益。
 组合序列和持仓数值数组独立。可选 `on_result(index, result)` 在调用线程按完成顺序通知，
 供平台将统计与剩余回测重叠执行；也可传入由调用方管理的 `executor` 共用线程预算，
 最终列表仍按输入顺序排列。所有缓存只活到本次任务结束，不跨任务
-复用可变输入。IS 和 VALIDATION 的因子活动区间分开，各自保持历史截止边界；不缓存
-完整的风险面板。暴露加权和保留全长求和树，压缩零项会改变浮点结果。
+复用可变输入。自建线程池遇到至少 100 万个单元的活动面板时最多同时调度 4 批，
+避免与 Rust 内部并行争用；`workers=1` 和调用方提供的线程池仍沿用指定预算。
+
+IS 和 VALIDATION 各自保持历史截止边界。同一窗口、成交价、股票池和模式有多批使用时，
+可在只读保护下复用收益与风险块。单次任务按 512 MiB 预算选择缓存，按每单元完整模式
+32 字节、快速模式 8 字节估算，超限或仅一批时继续分块计算。预算不含信号、返回结果、
+均值和工作区。池较小时只保留池内四项已去均值的风险值及列号，求和前恢复到原列位置；
+池较大时保留三张收盘风险面板和每日均值。暴露仍按全宽归约，压缩零项会改变浮点结果。
+实测与复跑方式见 [P-068](perf_log.d/P-068-groupbt-batch.md)。
 
 `bench/groupbt/check.py` 以冻结的 main 实现为基准，覆盖 384 组参数和所有公开输出；
 合成数据另加 32 组 193 行与 300 行长窗口，共 416 组，跨越多个 64 行工作块。

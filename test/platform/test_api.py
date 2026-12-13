@@ -310,12 +310,19 @@ def test_worker_budget_queue_and_idle_reaping(tmp_path):
     )
     try:
         tabs = [manager.create_tab() for _ in range(3)]
-        jobs = [
-            manager.submit(tab, "rank(close)", {"sub_universes": False}, "synthetic")
-            for tab in tabs
-        ]
-        assert sum(bool(state["process"]) for state in manager.tabs.values()) == 1
-        assert sum(bool(state["pending"]) for state in manager.tabs.values()) == 2
+        # 在同一调度快照里观察队列。否则监控线程可在两次提交之间完成首项。
+        with manager.lock:
+            jobs = [
+                manager.submit(
+                    tab, "rank(close)", {"sub_universes": False}, "synthetic"
+                )
+                for tab in tabs
+            ]
+            assert sum(bool(state["process"]) for state in manager.tabs.values()) == 1
+            assert sum(bool(state["pending"]) for state in manager.tabs.values()) == 2
+            assert manager.tabs[tabs[0]]["pending"] is None
+            assert all(manager.tabs[t]["pending"] for t in tabs[1:])
+            assert [manager.tabs[t]["job"] for t in tabs] == jobs
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and (
             manager.running or any(s["process"] for s in manager.tabs.values())

@@ -18,11 +18,35 @@ from .analysis import checks
 from .holdings import archive_arrays, write_archive
 
 LOG = logging.getLogger(__name__)
+EVENT_PAGE = 128
 _HOLDINGS_BYTES = 64 << 20  # 包括写入中的持仓数组。单个超大档案只允许独占。
 
 
 def dumps(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _correlation(dates, x, other, y):
+    # 只有日期轴完全相同且严格递增时，交集才是两边的原顺序。
+    # 旧档案可能缺日、乱序或重复，仍按 intersect1d 取每个日期的首次记录。
+    dates = np.asarray(dates)
+    if not (
+        dates.ndim == 1
+        and x.shape == y.shape == dates.shape
+        and dates.dtype == other.dtype
+        and dates.dtype.kind in "USiu"
+        and np.array_equal(dates, other)
+        and np.all(dates[1:] > dates[:-1])
+    ):
+        _, ix, iy = np.intersect1d(dates, other, return_indices=True)
+        x, y = x[ix], y[iy]
+    valid = np.isfinite(x) & np.isfinite(y)
+    if valid.sum() < 3:
+        return None
+    x, y = x[valid], y[valid]
+    if np.std(x) == 0 or np.std(y) == 0:
+        return None
+    return float(np.corrcoef(x, y)[0, 1])
 
 
 class Store:
@@ -196,40 +220,47 @@ class Store:
         with self.connect() as db:
             self._event(db, job, payload)
 
-    def events(self, job, after):
+    def poll_events(self, job, after):
+        """用同一个 SQLite 读视图取任务状态和事件，空页也能区分运行中和已结束。"""
+        status, batch = None, []
         with self.connect() as db:
-            return [
-                {"id": r["seq"], **json.loads(r["payload"])}
-                for r in db.execute(
-                    "SELECT seq,payload FROM events WHERE job=? AND seq>? ORDER BY seq LIMIT 128",
-                    (job, after),
-                )
-            ]
+            for row in db.execute(
+                """SELECT j.status,e.seq,e.payload FROM jobs j
+                   LEFT JOIN events e ON e.job=j.id AND e.seq>?
+                   WHERE j.id=? ORDER BY e.seq LIMIT ?""",
+                (after, job, EVENT_PAGE),
+            ):
+                status = row["status"]
+                if row["seq"] is not None:
+                    batch.append({"id": row["seq"], **json.loads(row["payload"])})
+        return status, batch
+
+    def events(self, job, after):
+        return self.poll_events(job, after)[1]
 
     def trials(self):
         with self.connect() as db:
             return db.execute("SELECT count(*) FROM entries").fetchone()[0]
 
-    def correlations(self, entry, dates, pnl, job=None):
+    def correlations(self, entry, dates, pnl, job=None, *, family=None):
         with self.connect() as db:
             rows = db.execute(
                 """SELECT e.id,e.name,e.latest,e.sharpe FROM entries e
                    WHERE e.latest IS NOT NULL AND e.id!=?
-                   AND e.family != (SELECT family FROM entries WHERE id=?)
+                   AND e.family != coalesce(?, (SELECT family FROM entries WHERE id=?))
                    AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.entry=e.id AND r.job=?)""",
-                (entry, entry, job),
+                (entry, family, entry, job),
             ).fetchall()
         values = []
         for row in rows:
             with np.load(
                 self.root / "series" / f"{row['latest']}.npz", allow_pickle=False
             ) as old:
-                _, ix, iy = np.intersect1d(dates, old["is.dates"], return_indices=True)
-                x, y = pnl[ix], old["is.pnl.long_short"][iy]
-                valid = np.isfinite(x) & np.isfinite(y)
-                if valid.sum() < 3 or np.std(x[valid]) == 0 or np.std(y[valid]) == 0:
+                value = _correlation(
+                    dates, pnl, old["is.dates"], old["is.pnl.long_short"]
+                )
+                if value is None:
                     continue
-                value = float(np.corrcoef(x[valid], y[valid])[0, 1])
                 values.append(
                     {
                         "entry": row["id"],
@@ -361,11 +392,14 @@ class Store:
                 ).fetchall()
             trials = self.trials()
             for row in completed:
-                arrays = self.series(row["id"])
+                # completed 已按状态筛选，文件名只取库内 ID。关闭本次试验的
+                # 归档后再扫描对照组，只读相关性用到的两列。
+                with np.load(
+                    self.root / "series" / f"{row['id']}.npz", allow_pickle=False
+                ) as file:
+                    dates, pnl = file["is.dates"], file["is.pnl.long_short"]
                 summary = json.loads(row["summary"])
-                correlation = self.correlations(
-                    row["entry"], arrays["is.dates"], arrays["is.pnl.long_short"], job
-                )
+                correlation = self.correlations(row["entry"], dates, pnl, job)
                 summary.update(
                     correlations=correlation[:20],
                     checks=checks(summary, trials, correlation),
@@ -420,13 +454,22 @@ class Store:
             ]
         }
 
-    def series(self, run):
+    @contextmanager
+    def open_series(self, run):
+        """按需解压已完成试验的单个成员，调用方在上下文内取值。"""
         # ID 来自数据库；不允许用户提供任意文件路径。
         with self.connect() as db:
             row = db.execute("SELECT status FROM runs WHERE id=?", (run,)).fetchone()
         if row is None or row["status"] != "complete":
-            return None
+            yield None
+            return
         with np.load(self.root / "series" / f"{run}.npz", allow_pickle=False) as file:
+            yield file
+
+    def series(self, run):
+        with self.open_series(run) as file:
+            if file is None:
+                return None
             return {k: file[k] for k in file.files}
 
     def best(self):
@@ -466,10 +509,7 @@ class Store:
             "summary": json.loads(row["summary"]) if row["summary"] else None,
         }
 
-    def correlation_matrix(self, ids):
-        # 只计算当前页能画下的条目，避免全库平方级响应和文件读取。
-        if len(ids) > 12 or len(set(ids)) != len(ids):
-            raise ValueError("相关矩阵最多选择 12 个不同因子")
+    def _matrix_series(self, ids):
         series = {}
         with self.connect() as db:
             rows = db.execute(
@@ -483,21 +523,24 @@ class Store:
                 self.root / "series" / f"{row['latest']}.npz", allow_pickle=False
             ) as file:
                 series[row["id"]] = (file["is.dates"], file["is.pnl.long_short"])
+        return series
+
+    def correlation_matrix(self, ids, *, series=None):
+        # 限制到当前页可展示的条目。对比页传入已读的样本内序列，
+        # 避免再次打开同一归档或读到并发更新后的另一个版本。
+        if len(ids) > 12 or len(set(ids)) != len(ids):
+            raise ValueError("相关矩阵最多选择 12 个不同因子")
+        if series is None:
+            series = self._matrix_series(ids)
         matrix = [[None for _ in ids] for _ in ids]
         for i, left in enumerate(ids):
             for j in range(i, len(ids)):
                 right = ids[j]
                 if left not in series or right not in series:
                     continue
-                dates, x = series[left]
-                other_dates, y = series[right]
-                _, ix, iy = np.intersect1d(dates, other_dates, return_indices=True)
-                x, y = x[ix], y[iy]
-                valid = np.isfinite(x) & np.isfinite(y)
-                if valid.sum() < 3 or np.std(x[valid]) == 0 or np.std(y[valid]) == 0:
-                    continue
-                value = round(float(np.corrcoef(x[valid], y[valid])[0, 1]), 4)
-                matrix[i][j] = matrix[j][i] = value
+                value = _correlation(*series[left], *series[right])
+                if value is not None:
+                    matrix[i][j] = matrix[j][i] = round(value, 4)
         return {"ids": ids, "matrix": matrix}
 
     def library(

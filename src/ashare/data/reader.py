@@ -144,7 +144,10 @@ class Data:
             else None,
         }
 
-    def panel(self, fields, start=None, end=None, symbols=None):
+    def panel(
+        self, fields, start=None, end=None, symbols=None, *, include_actions=True
+    ):
+        """按字段和日期读取。仅做分组研究时可关闭整代公司行为档案的加载。"""
         self._require()
         if isinstance(fields, str):
             fields = [fields]
@@ -194,7 +197,7 @@ class Data:
                 arrays[name] = np.load(path, mmap_mode="r")
 
         action_slice = None
-        if self.has_corporate_actions():
+        if include_actions and self.has_corporate_actions():
             action_slice = (
                 self._action_columns,
                 row_slice,

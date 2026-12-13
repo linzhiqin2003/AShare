@@ -124,6 +124,8 @@ make dev      # 把 Rust 扩展编译进工作区环境
 make check    # 代码检查和全部测试
 ```
 
+运行 `.venv/bin/ashare help --json` 查看[统一命令行](docs/CLI.md)。用 `alpha sweep` 在样本内批量筛选模板，冻结后再验证。可用 `make install-cli` 安装到用户目录。
+
 一次回测：
 
 ```python

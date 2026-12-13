@@ -100,8 +100,12 @@ class Preprocess:
         if self.standardize == "zscore":
             x = panelops.cs_zscore(x, mask=mask)
         elif self.standardize == "rank":
-            x = panelops.cs_rank(x, normalize=True, mask=mask) - 0.5
+            x = panelops.cs_rank(x, normalize=True, mask=mask)
+            x -= 0.5
+        # 每个截面算子都返回新数组，池外已经是 NaN。未做变换时单独构造结果，
+        # 避免改写外部特征或尝试写入只读文件映射。
+        elif not self.winsor and not self.neutralize:
+            x = np.where(mask, x, np.nan)
         if self.fill == "zero":
-            x = np.where(mask & ~np.isfinite(x), 0.0, x)
-        x[~mask] = np.nan
+            x[mask & ~np.isfinite(x)] = 0.0
         return x
