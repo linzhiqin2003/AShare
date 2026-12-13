@@ -242,14 +242,14 @@ class Store:
         with self.connect() as db:
             return db.execute("SELECT count(*) FROM entries").fetchone()[0]
 
-    def correlations(self, entry, dates, pnl, job=None):
+    def correlations(self, entry, dates, pnl, job=None, *, family=None):
         with self.connect() as db:
             rows = db.execute(
                 """SELECT e.id,e.name,e.latest,e.sharpe FROM entries e
                    WHERE e.latest IS NOT NULL AND e.id!=?
-                   AND e.family != (SELECT family FROM entries WHERE id=?)
+                   AND e.family != coalesce(?, (SELECT family FROM entries WHERE id=?))
                    AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.entry=e.id AND r.job=?)""",
-                (entry, entry, job),
+                (entry, family, entry, job),
             ).fetchall()
         values = []
         for row in rows:
