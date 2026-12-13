@@ -86,15 +86,8 @@ def _vector(value, n, name, dtype):
 
 
 def _ffill(matrix):
-    """Forward fill each column (earlier values only)."""
-    out = matrix.copy()
-    t = out.shape[0]
-    index = np.where(np.isfinite(out), np.arange(t)[:, None], -1)
-    np.maximum.accumulate(index, axis=0, out=index)
-    seen = index >= 0
-    rows, cols = np.nonzero(seen)
-    out[rows, cols] = matrix[index[rows, cols], cols]
-    return out
+    """Forward fill a private row-major copy of a float64 panel."""
+    return _core._fill_forward(np.asarray(matrix))
 
 
 class FuturesBook:
