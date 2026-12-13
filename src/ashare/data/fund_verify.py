@@ -500,6 +500,36 @@ def _quote_pairs(has):
     return np.concatenate(cols), np.concatenate(ps), np.concatenate(ts)
 
 
+def _apply_quote_events(close, split, cash, cols, ps, span):
+    """按 (p, t] 内真实交易日数推进各报价对。返回参考价和含分红再投资的份数。"""
+    mark = close[ps, cols]  # 高级索引已经给出独立副本。
+    shares = np.ones(len(cols))
+
+    def advance(live, step):
+        rows = ps[live] + step
+        symbols = cols[live]
+        c = cash[rows, symbols]
+        s = split[rows, symbols]
+        before = mark[live]
+        after = np.maximum(before - c, 0)
+        with np.errstate(all="ignore"):
+            # 分红按除息后的参考价再投资，再按拆分改份数。
+            shares[live] *= np.where(c > 0, before / after, 1.0) * s
+        mark[live] = after / s
+
+    # 每对至少推进一天。首日用连续切片限制临时数组，余下只处理跨停牌的报价对。
+    block = 65_536
+    for start in range(0, len(cols), block):
+        advance(slice(start, start + block), 1)
+    active = np.flatnonzero(span > 1)
+    step = 2
+    while len(active):
+        advance(active, step)
+        active = active[span[active] > step]
+        step += 1
+    return mark, shares
+
+
 def check_fund_events(path, meta, register):
     """面板的拆分、分红能不能解释交易所前收盘和复权因子：两条路径，都跨停牌、覆盖全部有行情日。
 
@@ -533,20 +563,8 @@ def check_fund_events(path, meta, register):
     )
     graded = np.array([str(s) in graded_codes for s in symbols])
     cols, ps, ts = _quote_pairs(has)
-    mark = close[ps, cols].copy()
-    shares = np.ones(len(cols))
     span = ts - ps
-    for step in range(1, int(span.max()) + 1 if len(span) else 1):
-        live = span >= step
-        rows = ps[live] + step
-        c = cash[rows, cols[live]]
-        s = split[rows, cols[live]]
-        before = mark[live]
-        after = np.maximum(before - c, 0)
-        with np.errstate(all="ignore"):
-            # 分红按除息后的参考价再投资：份数 × before / after；再按拆分改份数。
-            shares[live] *= np.where(c > 0, before / after, 1.0) * s
-        mark[live] = after / s
+    mark, shares = _apply_quote_events(close, split, cash, cols, ps, span)
     with np.errstate(all="ignore"):
         gap_dev = mark / prev[ts, cols] - 1
         held = shares * close[ts, cols] / close[ps, cols]
