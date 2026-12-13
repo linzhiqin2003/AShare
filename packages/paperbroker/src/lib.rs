@@ -7,6 +7,24 @@ use pyo3::{
     prelude::*,
 };
 
+/// Owned planning data. No references into engine state survive cancellation.
+#[pyclass(frozen, get_all, module = "paperbroker._core")]
+struct TargetRow {
+    symbol: usize,
+    last: i64,
+    total: i64,
+    halted: bool,
+    ask: i64,
+    bid: i64,
+    upper: i64,
+    lower: i64,
+    tick: i64,
+    step: i64,
+    minimum: i64,
+}
+
+type TargetState = (i128, Vec<TargetRow>, Vec<(usize, u64, i128)>);
+
 #[pyclass]
 struct BrokerCore {
     engine: Engine,
@@ -76,6 +94,59 @@ impl BrokerCore {
         Engine::<SimpleCosts, SimpleLots>::validate_quotes(quotes.as_slice()?, symbols)
             .map_err(PyValueError::new_err)
     }
+    /// Capture the quoted symbols and outstanding signed quantities in ledger order.
+    fn _target_state(&self) -> PyResult<TargetState> {
+        let state = &self.engine.state;
+        let (_, equity) = self.engine.valuation();
+        let mut rows = Vec::new();
+        for (symbol, quote) in state.quotes.iter().enumerate() {
+            let Some(q) = quote else { continue };
+            let profile = state
+                .config
+                .instruments
+                .get(symbol)
+                .ok_or_else(|| PyValueError::new_err("missing instrument profile"))?;
+            rows.push(TargetRow {
+                symbol,
+                last: q[2],
+                total: state.positions[symbol].total,
+                halted: q[15] != 0,
+                ask: q[9],
+                bid: q[11],
+                upper: q[13],
+                lower: q[14],
+                tick: profile.tick,
+                step: profile.lots.step,
+                minimum: profile.lots.minimum,
+            });
+        }
+        let orders = state
+            .orders
+            .iter()
+            .filter(|o| o.status == "open")
+            .map(|o| {
+                let remaining = i128::from(o.remaining);
+                let signed = if o.side == Side::Buy {
+                    remaining
+                } else {
+                    -remaining
+                };
+                (o.symbol, o.id, signed)
+            })
+            .collect();
+        Ok((equity, rows, orders))
+    }
+    fn _cash(&self) -> i64 {
+        self.engine.state.cash
+    }
+    fn _sellable(&self, symbol: usize) -> PyResult<i64> {
+        self.engine
+            .state
+            .positions
+            .get(symbol)
+            .map(|p| p.sellable)
+            .ok_or_else(|| PyValueError::new_err("invalid symbol"))
+    }
     fn buy_fees(&self, symbol: usize, notional: i64) -> PyResult<i64> {
         let config = &self.engine.state.config;
         if symbol >= config.symbols || notional < 0 {
@@ -89,6 +160,12 @@ impl BrokerCore {
             .checked_add(fees.tax)
             .and_then(|v| v.checked_add(fees.other))
             .ok_or_else(|| PyOverflowError::new_err("fee overflow"))
+    }
+    /// Fork only persisted state, just like restore(dump()), and return its clock.
+    fn _trial(&self) -> PyResult<(Self, i32, i64)> {
+        let state = &self.engine.state;
+        let engine = Engine::from_state(state.clone()).map_err(PyValueError::new_err)?;
+        Ok((Self { engine }, state.day, state.time))
     }
     fn dump(&self) -> String {
         self.engine.dump()

@@ -53,11 +53,12 @@ def configure_logging(root):
 class PanelCache:
     """只读 mmap 按字段缓存，整个 tab 的数据版本固定；没有调用写数据接口。"""
 
-    def __init__(self, root):
+    def __init__(self, root, *, include_actions=True):
         import ashare.data
 
         self.data = ashare.data.open(root)
-        meta = self.data.panel([])
+        self.include_actions = include_actions
+        meta = self.data.panel([], include_actions=include_actions)
         available = np.asarray(meta.dates)
         allowed = available[available < groupbt.VALIDATION[1]]
         if not len(allowed):
@@ -79,7 +80,10 @@ class PanelCache:
         if "industry_l1" in wanted and "industry" not in self.arrays:
             raw.add("industry")
         if raw:
-            panel = self.data.panel(sorted(raw), end=self.end)
+            kwargs = {"end": self.end}
+            if not getattr(self, "include_actions", True):
+                kwargs["include_actions"] = False
+            panel = self.data.panel(sorted(raw), **kwargs)
             self.arrays.update({name: panel[name] for name in raw})
         if "industry_l1" in wanted:
             a = self.arrays["industry"].astype(np.int64)
