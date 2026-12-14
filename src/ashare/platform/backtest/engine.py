@@ -206,7 +206,7 @@ def window_market(view, trade_at, markets):
     return cached[1]
 
 
-def run_window(panel, alpha, settings, window, context):
+def run_window(panel, alpha, settings, window, context, *, targets=None):
     """一个窗口的完整回测，返回 (panelbt 结果, 行情, 目标, 报告数据)。"""
     dates = np.asarray(panel.dates)
     start = int(np.searchsorted(dates, window[0]))
@@ -214,11 +214,12 @@ def run_window(panel, alpha, settings, window, context):
     if stop - start < 2:
         raise ValueError("窗口内交易日不足")
     view = WindowPanel(panel, start, stop)
-    pool = universe_mask(view, settings["universe"])
-    days = signal_days(panel, start, stop, settings["rebalance"])
-    targets = build_targets(
-        np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
-    )
+    if targets is None:
+        pool = universe_mask(view, settings["universe"])
+        days = signal_days(panel, start, stop, settings["rebalance"])
+        targets = build_targets(
+            np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
+        )
     market = window_market(view, settings["trade_at"], context["markets"])
     symbols = np.asarray(panel.symbols)
     window_dates = iso_dates(view.dates)

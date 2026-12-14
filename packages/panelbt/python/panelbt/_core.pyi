@@ -7,7 +7,7 @@ SOURCE_SHA256: str
 VALIDATION_CHUNK: int
 
 class ExposureCache:
-    def __init__(self, rows: int, pools: int) -> None: ...
+    def __init__(self, rows: int, pools: int, cache_prices: bool = False) -> None: ...
 
 def _numpy_sums(probes: list[NDArray]) -> NDArray: ...
 def run_weights_batch(
@@ -27,9 +27,9 @@ def run_group_weights(
     adjustment: NDArray,
     buy: NDArray,
     sell: NDArray,
-    options: tuple[int, int, int, int, int, bool, bool, bool, int, bool],
+    options: tuple[int, int, int, int, int, bool, bool, bool, int, bool, bool],
     cache: ExposureCache | None = None,
-    variants: list[tuple[int, bool, bool]] | None = None,
+    variants: list[tuple[int, bool, bool, int]] | None = None,
 ) -> list[dict[str, Any]] | list[list[dict[str, Any]]]: ...
 
 _ProductMarket = tuple[

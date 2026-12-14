@@ -253,3 +253,37 @@ def test_import_does_not_leak_ashare_data_dir(monkeypatch):
 
     monkeypatch.setenv("ASHARE_DATA_DIR", "/tmp/custom-ashare-data")
     assert mod._default_data_root() == Path("/tmp/custom-ashare-data")
+
+
+@pytest.mark.parametrize("value", [None, "", " ", "  \t", "other"])
+def test_changed_root_never_reuses_import_directory(monkeypatch, tmp_path, value):
+    # 旧版在取消配置和空值时会退回导入时的目录，或把空串变成当前目录。
+    import ashare.data
+    from ashare.paths import DataLocationError, data_root
+
+    monkeypatch.setenv("ASHARE_DATA_DIR", str(tmp_path / "previous"))
+    mod = _load_helper()
+    if value is None:
+        monkeypatch.delenv("ASHARE_DATA_DIR")
+    else:
+        if value == "other":
+            value = str(tmp_path / "new root")
+        monkeypatch.setenv("ASHARE_DATA_DIR", value)
+
+    class Resolved(Exception):
+        pass
+
+    def probe(root=None):
+        # 走实际路径校验，但在接触行情前停下。
+        raise Resolved(data_root(root))
+
+    if value is not None and not value.strip():
+        with pytest.raises(DataLocationError, match="ASHARE_DATA_DIR"):
+            mod.run_single_factor("pe")
+    else:
+        monkeypatch.setattr(ashare.data, "open", probe)
+        expected = Path(value) if value else REPO_ROOT.parent / "ashare-data"
+        with pytest.raises(Resolved) as seen:
+            mod.run_single_factor("pe")
+        assert seen.value.args == (expected.resolve(),)
+    assert os.environ.get("ASHARE_DATA_DIR") == value
