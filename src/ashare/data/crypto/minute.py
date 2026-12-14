@@ -16,7 +16,7 @@ import polars as pl
 from ..store import atomic_json, lock
 from .archive import archive_key as hourly_archive_key
 from .sources import PublicClient
-from .storage import RawStore, digest, encoded
+from .storage import RawStore, check_archive, digest, encoded, read_verified_parquet
 from .timeutil import DAY, HOUR, iso, millis, month_end, months
 
 MINUTE = 60_000
@@ -323,21 +323,11 @@ def sync(
             client.client.close()
 
 
-def _raw(root, key, ref):
-    sha = ref["sha256"]
-    _hash_name(sha)
-    payload = (root / "objects" / sha).read_bytes()
-    parts = ref["checksum_text"].split()
-    if (
-        digest(payload) != sha
-        or len(payload) != ref["bytes"]
-        or ref["checksum"] != sha
-        or len(parts) != 2
-        or parts[0] != sha
-        or parts[1].lstrip("*") != key.rsplit("/", 1)[-1]
-    ):
-        raise ValueError(f"原始归档或 CHECKSUM 损坏: {key}")
-    return payload
+def _raw(root, key, ref, *, verify_only=False):
+    _hash_name(ref["sha256"])
+    return check_archive(
+        root, key, ref, f"原始归档或 CHECKSUM 损坏: {key}", verify_only=verify_only
+    )
 
 
 def _bounds(key):
@@ -463,12 +453,10 @@ def _read_partition(root, part_id, part):
     ):
         raise ValueError("分钟分区路径损坏")
     for key, ref in part["archives"].items():
-        _raw(root, key, ref)
-    path = root / part["file"]
-    payload = path.read_bytes()
-    if digest(payload) != part["sha256"] or len(payload) != part["bytes"]:
-        raise ValueError("分钟 Parquet 损坏")
-    frame = pl.read_parquet(path)
+        _raw(root, key, ref, verify_only=True)
+    frame = read_verified_parquet(
+        root / part["file"], part["sha256"], "分钟 Parquet 损坏", size=part["bytes"]
+    )
     if frame.schema != _schema(part["kind"]):
         raise ValueError("分钟 Parquet schema 损坏")
     return frame

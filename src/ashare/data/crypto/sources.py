@@ -200,18 +200,14 @@ class PublicClient:
             )
             return payload
         except Exception as exc:
-            previous = store.manifest.read().get(key, {})
-            store.manifest.put(
-                key,
-                {
-                    "error": type(exc).__name__,
-                    **(
-                        {}
-                        if previous.get("status") == "complete"
-                        else {"status": "failed"}
-                    ),
-                },
-            )
+            error = type(exc).__name__
+
+            def failure(previous):
+                if previous.get("status") == "complete":
+                    return {"error": error}
+                return {"error": error, "status": "failed"}
+
+            store.manifest.put(key, failure)
             raise
 
     def funding(self, symbol, start, end):
