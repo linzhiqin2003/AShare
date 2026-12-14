@@ -25,14 +25,19 @@ from scipy.stats import rankdata
 ASHARE_DIR = Path(__file__).resolve().parents[2]  # docs/notebooks -> 仓库根目录
 if not (ASHARE_DIR / "src" / "ashare").is_dir():
     ASHARE_DIR = Path(os.environ.get("ASHARE_REPO", Path.cwd()))
-DATA_DIR = Path(os.environ.get("ASHARE_DATA_DIR", ASHARE_DIR.parent / "ashare-data"))
+_DEFAULT_DATA_DIR = ASHARE_DIR.parent / "ashare-data"
+DATA_DIR = Path(os.environ.get("ASHARE_DATA_DIR", _DEFAULT_DATA_DIR))
 if str(ASHARE_DIR / "src") not in sys.path:
     sys.path.insert(0, str(ASHARE_DIR / "src"))
 
 
-def _default_data_root() -> Path:
+def _default_data_root() -> Path | None:
     configured = os.environ.get("ASHARE_DATA_DIR")
-    return Path(configured) if configured else DATA_DIR
+    if configured is None:
+        return _DEFAULT_DATA_DIR
+    # 空值交给公共入口按当前环境报错。直接转 Path 会把空串变成当前目录。
+    return Path(configured) if configured.strip() else None
+
 
 ANN_FACTOR = 240  # 与 ashare.factor.groupbt.PERIODS 一致
 
