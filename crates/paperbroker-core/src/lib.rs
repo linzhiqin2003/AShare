@@ -361,8 +361,12 @@ pub struct State {
     pub settled_day: i32,
     pub quote_received: Vec<i64>,
 }
+mod output;
+pub use output::AccountSnapshot;
+
 #[derive(Clone)]
 struct OutputQueue {
+    wide: bool,
     day: i32,
     pending: Vec<Value>,
 }
@@ -385,12 +389,14 @@ impl Engine<SimpleCosts, SimpleLots> {
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
         let n = config.symbols;
+        let costs = config.costs.clone();
+        let lots = config.lots.clone();
         let state = State {
             version: 3,
             cash: config.initial_cash,
             flows: config.initial_cash,
             dividend_tax: 0,
-            config: config.clone(),
+            config,
             day: 0,
             time: 0,
             phase: Phase::Closed,
@@ -410,7 +416,7 @@ impl Engine<SimpleCosts, SimpleLots> {
             day_fees: Fees::default(),
             settled_day: 0,
         };
-        Ok(Self::with_models(state, config.costs, config.lots))
+        Ok(Self::with_models(state, costs, lots))
     }
     pub fn restore(s: &str) -> Result<Self, String> {
         let state: State = serde_json::from_str(s).map_err(|_| "invalid state".to_string())?;
@@ -458,13 +464,17 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             events: OutputQueue {
                 day,
                 pending: vec![],
+                wide: false,
             },
         }
     }
     pub fn dump(&self) -> String {
         serde_json::to_string(&self.state).expect("integer state")
     }
+    /// Return events as Value objects. See account() for the wide-integer convention.
+    /// Use drain_json() to retain JSON integers over the full valuation range.
     pub fn drain(&mut self) -> Vec<Value> {
+        self.events.wide = false;
         std::mem::take(&mut self.events.pending)
     }
     /// Marked value and total equity, in exact ledger units.
@@ -479,13 +489,10 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         let equity = self.state.cash as i128 + self.state.frozen as i128 + market_value;
         (market_value, equity)
     }
+    /// Return a legacy Value. Amounts outside the supported Number range are
+    /// exact decimal strings. Serialize account_snapshot() for JSON integers.
     pub fn account(&self) -> Value {
-        let (market_value, equity) = self.valuation();
-        let mut account = json!({"cash":self.state.cash,"frozen":self.state.frozen,"market_value":market_value,"equity":equity,"positions":self.state.positions,"fees":self.state.fees,"day_fees":self.state.day_fees,"flows":self.state.flows,"day":self.state.day,"phase":self.state.phase});
-        if self.state.config.dividend_tax_ppm != 0 {
-            account["dividend_tax"] = json!(self.state.dividend_tax);
-        }
-        account
+        self.account_snapshot().into_value()
     }
     fn emit(&mut self, event: Value) {
         self.state.event_sequence += 1;
@@ -521,21 +528,18 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         self.state.time = input.time();
         match input {
             Input::Append { instruments, .. } => {
-                let existing: std::collections::BTreeSet<_> = self
-                    .state
-                    .config
-                    .instruments
-                    .iter()
-                    .map(|p| p.name.clone())
-                    .collect();
-                let added: std::collections::BTreeSet<_> =
-                    instruments.iter().map(|p| p.name.clone()).collect();
-                if self.state.config.instruments.len() != self.state.config.symbols
+                // Index only the additions. Existing names are borrowed and scanned once.
+                let mut added = std::collections::BTreeSet::new();
+                let config = &self.state.config;
+                if config.instruments.len() != config.symbols
+                    || config.symbols + instruments.len() > 100_000
                     || instruments
                         .iter()
-                        .any(|p| !p.valid() || existing.contains(&p.name))
-                    || added.len() != instruments.len()
-                    || self.state.config.symbols + instruments.len() > 100_000
+                        .any(|p| !p.valid() || !added.insert(p.name.as_str()))
+                    || config
+                        .instruments
+                        .iter()
+                        .any(|p| added.contains(p.name.as_str()))
                 {
                     self.reject(Reject::InvalidAction, None);
                     return;
@@ -673,7 +677,12 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 }
                 self.state.settled_day = day;
                 self.changed(None);
-                self.emit(json!({"type":"settled","time":self.state.time,"day":day,"account":self.account()}));
+                let account = self.account();
+                self.events.wide |=
+                    account["equity"].is_string() || account["market_value"].is_string();
+                let mut event = json!({"type":"settled", "time":self.state.time, "day":day});
+                event["account"] = account;
+                self.emit(event);
             }
         }
     }

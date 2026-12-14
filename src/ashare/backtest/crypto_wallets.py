@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import io
 import json
 from dataclasses import asdict, dataclass, fields, replace
 
@@ -80,6 +81,110 @@ def _json(value):
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
+
+
+def _hash_array(h, array):
+    """保持原指纹的 C 序字节。连续数组直接借用，跨步视图分段读取。"""
+    if array.dtype.hasobject:
+        h.update(array.tobytes())
+    elif array.flags.c_contiguous:
+        h.update(array.reshape(-1).view(np.uint8))
+    elif array.ndim == 2 and array.strides[0] == 0:
+        row = array[0].tobytes()
+        count = min(len(array), max(1, (128 * 1024) // len(row)))
+        block = row * count
+        for _ in range(len(array) // count):
+            h.update(block)
+        h.update(memoryview(block)[: (len(array) % count) * len(row)])
+    else:
+        for block in np.nditer(
+            array, flags=["external_loop", "buffered"], order="C", buffersize=65536
+        ):
+            h.update(np.ascontiguousarray(block).view(np.uint8))
+
+
+_JSON_CELLS = 8192
+_PRINTABLE_ASCII = bytes(range(32, 127))
+
+
+def _json_rows(array):
+    """按行拼出与整张表 tolist 后一次编码完全相同的 JSON。"""
+    if array.size <= _JSON_CELLS:
+        yield _json(array.tolist())
+        return
+    rows = max(1, min(4096, 4 * _JSON_CELLS // (array.size // len(array))))
+    yield b"["
+    for i in range(0, len(array), rows):
+        if i:
+            yield b","
+        part = array[i : i + rows]
+        # 只复用逐字节相同的行，区分正负零。对象表按引用比较，
+        # 不执行对象的相等运算，也不将地址写入指纹。
+        if part.ndim == 2 and len(part) > 1 and _same_rows(part):
+            row = _json(part[0].tolist())
+            yield row
+            yield (b"," + row) * (len(part) - 1)
+        else:
+            yield _encode_rows(part)
+    yield b"]"
+
+
+def _encode_rows(part):
+    rows = part.tolist()
+    if part.ndim == 2 and part.dtype.kind in ("O", "U"):
+        # 常见的合约名、状态均是无需 JSON 转义的可打印 ASCII。
+        # 引号数必须刚好等于每个字段两个。反斜杠、控制符、非字符串等一律交回标准编码器。
+        try:
+            text = '["' + '"],["'.join(map('","'.join, rows)) + '"]'
+        except TypeError:
+            pass
+        else:
+            if text.isascii() and "\\" not in text and text.count('"') == 2 * part.size:
+                payload = text.encode("ascii")
+                if not payload.translate(None, _PRINTABLE_ASCII):
+                    return payload
+    return memoryview(_json(rows))[1:-1]
+
+
+def _same_rows(part):
+    # 块大小有上限。先比较两行，逐行变化的表无需检查整块。
+    first = part[0].tobytes()
+    return first == part[1].tobytes() and part[2:].tobytes() == first * (len(part) - 2)
+
+
+def _snapshot_bytes(data, panels):
+    """先预留摘要位置，再按 TWALLET1 原有的键序逐段输出。"""
+    if all(array.size <= _JSON_CELLS for array in panels.values()):
+        data.update((key, array.tolist()) for key, array in panels.items())
+        payload = _json(data)
+        return b"TWALLET1" + hashlib.sha256(payload).digest() + payload
+    out = io.BytesIO()
+    out.write(b"TWALLET1" + bytes(32))
+    digest = hashlib.sha256()
+
+    def write(block):
+        digest.update(block)
+        out.write(block)
+
+    write(b"{")
+    for i, name in enumerate(sorted(data.keys() | panels.keys())):
+        if i:
+            write(b",")
+        write(_json(name) + b":")
+        if name in panels:
+            for block in _json_rows(panels[name]):
+                write(block)
+        elif name in ("spot", "usdm"):
+            # 两个子快照均为不含转义字符的 Base64。
+            write(b'"')
+            write(data[name].encode("ascii"))
+            write(b'"')
+        else:
+            write(_json(data[name]))
+    write(b"}")
+    out.seek(8)
+    out.write(digest.digest())
+    return out.getvalue()
 
 
 def _strategy(strategy, *, require=False):
@@ -235,6 +340,7 @@ class TwoWallet:
         self.coins = tuple(
             dict.fromkeys(p["coin"] for m in (spot, usdm) for p in m.profiles)
         )
+        columns = {coin: i for i, coin in enumerate(self.coins)}
         self._indices = []
         self._units = []
         for m in (spot, usdm):
@@ -243,15 +349,19 @@ class TwoWallet:
                 raise ValueError(
                     "每个钱包每币只允许一列；多季度/永续选择须由调用方明确"
                 )
-            self._indices.append(np.array([self.coins.index(c) for c in names]))
+            self._indices.append(np.array([columns[c] for c in names]))
             units = np.asarray(
                 m.arrays.get("coin_units", [[p["coin_units"] for p in m.profiles]]),
                 float,
             )
-            units = np.broadcast_to(units, m.market.shape).copy()
+            # 复制原始单位以隔离调用方修改，固定面值无需再为每个小时复制。
+            units = np.broadcast_to(units, m.market.shape)
+            if units.strides[0] == 0:
+                units = units[:1]
+            units = units.copy()
             if not np.isfinite(units).all() or np.any(units <= 0):
                 raise ValueError("coin_units 必须为有限正数")
-            self._units.append(units)
+            self._units.append(np.broadcast_to(units, m.market.shape))
         self._mult = np.asarray(usdm.futures.multiplier)
         self.hedge, self.kind, self.trade_hour = hedge, kind, trade_hour
         self.residual_limit, self.allow_residual = residual_limit, allow_residual
@@ -354,15 +464,16 @@ class TwoWallet:
         h.update(_json(config))
         for a in (self.times, *self._indices, *self._units, self._mult):
             h.update(f"{a.shape}{a.dtype}".encode())
-            h.update(a.tobytes())
+            _hash_array(h, a)
         if isinstance(self.targets, np.ndarray):
-            h.update(self.targets.tobytes())
+            _hash_array(h, self.targets)
         # 公告版本与信号价格会影响退出和目标换算，也必须纳入指纹。
         for m in (self.spot_market, self.usdm_market):
             h.update(_json(m.events))
-            h.update(np.asarray(m.signal_prices).tobytes())
+            _hash_array(h, np.asarray(m.signal_prices))
             for name in ("execution_symbol", "lifecycle"):
-                h.update(_json(np.asarray(m.arrays[name]).tolist()))
+                for block in _json_rows(np.asarray(m.arrays[name])):
+                    h.update(block)
         return h.hexdigest()
 
     def _check(self):
@@ -842,21 +953,25 @@ class TwoWallet:
             transfers=self.transfers,
             ratio=self._ratio.tolist(),
             exit_pending=self._exit_pending.tolist(),
-            equity=self._equity[: self.day].tolist(),
-            residual=self._residual[: self.day].tolist(),
-            residual_value=self._residual_value[: self.day].tolist(),
-            rounding_value=self._rounding_value[: self.day].tolist(),
-            underfill_value=self._underfill_value[: self.day].tolist(),
             transfer_state=None if self.transfer is None else self.transfer.state(),
             target_state=self.targets.state() if callable(self.targets) else None,
         )
-        payload = _json(data)
-        return b"TWALLET1" + hashlib.sha256(payload).digest() + payload
+        panels = dict(
+            equity=self._equity[: self.day],
+            residual=self._residual[: self.day],
+            residual_value=self._residual_value[: self.day],
+            rounding_value=self._rounding_value[: self.day],
+            underfill_value=self._underfill_value[: self.day],
+        )
+        return _snapshot_bytes(data, panels)
 
     @classmethod
     def restore(cls, snapshot, spot, usdm, targets=None, **kwargs):
         blob = bytes(snapshot)
-        if blob[:8] != b"TWALLET1" or hashlib.sha256(blob[40:]).digest() != blob[8:40]:
+        if (
+            blob[:8] != b"TWALLET1"
+            or hashlib.sha256(memoryview(blob)[40:]).digest() != blob[8:40]
+        ):
             raise ValueError("两钱包快照格式或校验和错误")
         data = json.loads(blob[40:])
         required_fields = {
@@ -884,7 +999,9 @@ class TwoWallet:
         kwargs = dict(kwargs)
         if "transfer" in kwargs:
             kwargs["transfer"] = _clone_strategy(kwargs["transfer"])
-        targets = _clone_strategy(targets)
+        # 普通数值数组在 _prepare_targets 内已经复制，策略仍需隔离后恢复。
+        if type(targets) is not np.ndarray or targets.dtype.hasobject:
+            targets = _clone_strategy(targets)
         fresh = cls(spot, usdm, targets, **kwargs)
         if data["version"] != 1 or data["fingerprint"] != fresh._fingerprint:
             raise ValueError(
@@ -917,7 +1034,7 @@ class TwoWallet:
             ("_underfill_value", "underfill_value"),
         ):
             if day:
-                getattr(fresh, name)[:day] = np.asarray(data[key])
+                getattr(fresh, name)[:day] = np.asarray(data.pop(key))
         fresh._ratio[:] = data["ratio"]
         fresh._exit_pending[:] = data["exit_pending"]
         fresh.transfers = copy.deepcopy(data["transfers"])
