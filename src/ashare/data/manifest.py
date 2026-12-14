@@ -164,6 +164,24 @@ class Manifest:
                 self._replaced_rowids.clear()
             return self.cache
 
+    def completed_snapshot(self, *, omit=()):
+        """给按键排序的版本文件用。没有热缓存时逐行投影，不为导出保留历史修订。"""
+        with self.guard:
+            cache = self._current_cache()
+            items = (
+                cache.items()
+                if cache is not None
+                else (
+                    (k, json.loads(v))
+                    for k, v in self.db.execute("SELECT key, body FROM partitions")
+                )
+            )
+            return {
+                key: {k: v for k, v in item.items() if k not in omit}
+                for key, item in items
+                if item.get("status") == "complete"
+            }
+
     def get(self, key):
         with self.guard:
             cache = self._current_cache()
@@ -268,6 +286,7 @@ class Manifest:
             return row[0] if row else None
 
     def put(self, key, changes):
+        """changes 为字段映射，或在写事务中根据最新记录计算字段映射的函数。"""
         if self.readonly:
             raise PermissionError("只读数据句柄不能修改清单")
         with self.guard:
@@ -278,34 +297,42 @@ class Manifest:
                 row = self.db.execute(
                     "SELECT rowid, body FROM partitions WHERE key=?", (key,)
                 ).fetchone()
-                before = json.loads(row[1]) if row else {}
-                entry = {**before, **changes}
-                if (
-                    before.get("file")
-                    and before.get("file_hash")
-                    and before["file"] != entry.get("file")
-                ):
-                    # 仅修订切换时记录，和当前清单在同一事务中提交。
-                    self.db.execute(
-                        "CREATE TABLE IF NOT EXISTS revision_hashes "
-                        "(path_hash BLOB PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
-                    )
-                    self.db.execute(
-                        "INSERT INTO revision_hashes VALUES (?, ?) ON CONFLICT(path_hash) "
-                        "DO UPDATE SET digest=excluded.digest WHERE digest!=excluded.digest",
-                        (
-                            hashlib.sha256(before["file"].encode()).digest(),
-                            before["file_hash"],
-                        ),
-                    )
+                rowid = row[0] if row else None
+                if callable(changes):
+                    # 事务中读出当前记录再替换，沿用先读后写的本地键序。
+                    old_epoch = self.epoch
+                    entry = json.loads(row[1]) if row else {}
+                    entry.update(changes(entry))
+                else:
+                    before = json.loads(row[1]) if row else {}
+                    entry = {**before, **changes}
+                    if (
+                        before.get("file")
+                        and before.get("file_hash")
+                        and before["file"] != entry.get("file")
+                    ):
+                        # 仅修订切换时记录，和当前清单在同一事务中提交。
+                        self.db.execute(
+                            "CREATE TABLE IF NOT EXISTS revision_hashes "
+                            "(path_hash BLOB PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
+                        )
+                        self.db.execute(
+                            "INSERT INTO revision_hashes VALUES (?, ?) ON CONFLICT(path_hash) "
+                            "DO UPDATE SET digest=excluded.digest WHERE digest!=excluded.digest",
+                            (
+                                hashlib.sha256(before["file"].encode()).digest(),
+                                before["file_hash"],
+                            ),
+                        )
+                del row  # 编码新记录前释放旧的 JSON 字符串。
                 self.db.execute(
                     "INSERT OR REPLACE INTO partitions VALUES (?, ?)",
                     (key, json.dumps(entry, ensure_ascii=False)),
                 )
             if self.cache is not None:
                 self.cache[key] = entry
-            elif row and old_epoch == self.epoch:
-                self._replaced_rowids.setdefault(key, row[0])
+            elif rowid is not None and old_epoch == self.epoch:
+                self._replaced_rowids.setdefault(key, rowid)
             return entry
 
     def predecessor(self, name, partition):

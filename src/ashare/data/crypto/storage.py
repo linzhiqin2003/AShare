@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import uuid
 
 import polars as pl
 
@@ -95,19 +96,27 @@ class RawStore:
     def put(self, key, payload, **meta):
         sha = digest(payload)
         path = self.root / "objects" / sha
-        path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() or digest(path.read_bytes()) != sha:
-            tmp = path.with_suffix(".part")
-            tmp.write_bytes(payload)
-            tmp.replace(path)
-        previous = self.manifest.read().get(key, {})
-        revisions = previous.get("revisions", [])
+            tmp = path.with_suffix(f".{uuid.uuid4().hex}.part")
+            try:
+                try:
+                    tmp.write_bytes(payload)
+                except FileNotFoundError:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp.write_bytes(payload)
+                tmp.replace(path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         entry = dict(sha256=sha, bytes=len(payload), **meta)
-        if entry not in revisions:
-            revisions = [*revisions, entry]
-        return self.manifest.put(
-            key, dict(**entry, status="complete", revisions=revisions)
-        )
+
+        def append_revision(previous):
+            revisions = previous.get("revisions", [])
+            if entry not in revisions:
+                revisions = [*revisions, entry]
+            return dict(**entry, status="complete", revisions=revisions)
+
+        return self.manifest.put(key, append_revision)
 
     def get(self, key, *, sha=None):
         entry = self.manifest.read()[key]
@@ -128,11 +137,7 @@ class RawStore:
             return False
 
     def freeze(self):
-        entries = {
-            k: {n: v for n, v in e.items() if n != "revisions"}
-            for k, e in self.manifest.read().items()
-            if e.get("status") == "complete"
-        }
+        entries = self.manifest.completed_snapshot(omit=("revisions",))
         version = digest(encoded(entries))
         atomic_json(self.root / "raw_versions" / f"{version}.json", entries)
         return version
