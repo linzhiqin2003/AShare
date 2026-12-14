@@ -252,7 +252,7 @@ def _value(node, names):
     raise ExpressionError("不支持此表达式", node)
 
 
-def parse(source, factors=None):
+def parse(source, factors=None, *, rewrite=None):
     tree, lists = _tree(source)
     factors = registry() if factors is None else factors
     variants = []
@@ -269,6 +269,11 @@ def parse(source, factors=None):
                 )
 
         resolved = Expand().visit(copy.deepcopy(tree))
+        if rewrite is not None:
+            # CL1：先展开原始扫描，再改写，ts_ir 的窗口只选择一次。
+            resolved = ast.fix_missing_locations(rewrite(resolved))
+            # 改写也必须遵守平台原有的大小、深度和语法边界。
+            resolved, _ = _tree(ast.unparse(resolved))
         names = {
             factor_name(name): f.expression for name, f in factors.items()
         } | FIELD_NODES

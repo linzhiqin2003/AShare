@@ -21,6 +21,7 @@ from pathlib import Path
 
 import polars as pl
 
+from ._ipc import update_ipc_hash
 from .futures_schema import Column, conform
 
 MONTH_CODES = "FGHJKMNQUVXZ"
@@ -419,7 +420,7 @@ def content_name(prefix, tables):
     digest = hashlib.sha256()
     for name in sorted(tables):
         digest.update(name.encode())
-        digest.update(tables[name].write_ipc(None).getvalue())
+        update_ipc_hash(digest, tables[name])
     return f"{prefix} {digest.hexdigest()[:12]}"
 
 

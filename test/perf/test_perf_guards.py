@@ -4,6 +4,8 @@
 来源：2026-11-14 测试体系补全（性能回归测试，pytest 里的比例与复杂度守卫）。
 """
 
+import time
+
 import numpy as np
 import panelbt as bt
 import panelops as po
@@ -45,7 +47,10 @@ def _variants(configurations, alpha, source):
         for c in configurations:
             groupbt.run(alpha, source, **c)
 
-    return paired_ratio(separate, shared, rounds=5)
+    # run_many 内部会通过 Rayon 多线程展开变体；CI 下 `pytest -n auto` 并行抢占
+    # 会把墙时比拉高（2026-12-13 PR #28 偶发 0.53 > 0.50）。改用进程 CPU 时间，
+    # 实测空闲 0.44 / 0.18、20 进程满载下 0.55 / 0.27，不受外部调度抢占干扰。
+    return paired_ratio(separate, shared, rounds=5, clock=time.process_time)
 
 
 def test_run_many_shares_pools_and_exposures(alpha, source):

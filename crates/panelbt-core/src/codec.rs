@@ -4,6 +4,9 @@
 //! string and a format number and are rejected on mismatch.
 
 pub trait Codec: Sized {
+    /// Lower bound for one encoded element, independent of Rust padding.
+    const MIN_BYTES: usize = 1;
+
     fn put(&self, w: &mut Vec<u8>);
     fn take(r: &mut &[u8]) -> Result<Self, String>;
 }
@@ -18,6 +21,8 @@ fn bytes<const K: usize>(r: &mut &[u8]) -> Result<[u8; K], String> {
 }
 
 impl Codec for u64 {
+    const MIN_BYTES: usize = 8;
+
     fn put(&self, w: &mut Vec<u8>) {
         w.extend_from_slice(&self.to_le_bytes());
     }
@@ -26,6 +31,8 @@ impl Codec for u64 {
     }
 }
 impl Codec for i64 {
+    const MIN_BYTES: usize = 8;
+
     fn put(&self, w: &mut Vec<u8>) {
         w.extend_from_slice(&self.to_le_bytes());
     }
@@ -34,6 +41,8 @@ impl Codec for i64 {
     }
 }
 impl Codec for f64 {
+    const MIN_BYTES: usize = 8;
+
     fn put(&self, w: &mut Vec<u8>) {
         w.extend_from_slice(&self.to_bits().to_le_bytes());
     }
@@ -42,6 +51,8 @@ impl Codec for f64 {
     }
 }
 impl Codec for usize {
+    const MIN_BYTES: usize = 8;
+
     fn put(&self, w: &mut Vec<u8>) {
         (*self as u64).put(w)
     }
@@ -84,16 +95,21 @@ pub fn put_option_slice<T: Codec>(s: Option<&[T]>, w: &mut Vec<u8>) {
 }
 
 impl<T: Codec> Codec for Vec<T> {
+    const MIN_BYTES: usize = 8;
+
     fn put(&self, w: &mut Vec<u8>) {
         put_slice(self, w);
     }
     fn take(r: &mut &[u8]) -> Result<Self, String> {
         let k = usize::take(r)?;
-        // Every element takes at least one byte: reject impossible lengths early.
-        if k > r.len() {
+        // Bound the reservation by the wire format before decoding any rows.
+        // Dividing the remaining size avoids overflowing count * element size.
+        if k > r.len() / T::MIN_BYTES.max(1) {
             return Err("snapshot: truncated".into());
         }
-        let mut out = Vec::with_capacity(k);
+        let mut out = Vec::new();
+        out.try_reserve_exact(k)
+            .map_err(|_| "snapshot: cannot allocate vector".to_string())?;
         for _ in 0..k {
             out.push(T::take(r)?);
         }
@@ -116,6 +132,8 @@ impl<T: Codec> Codec for Option<T> {
     }
 }
 impl<const K: usize> Codec for [u64; K] {
+    const MIN_BYTES: usize = K * u64::MIN_BYTES;
+
     fn put(&self, w: &mut Vec<u8>) {
         for x in self {
             x.put(w);
@@ -132,6 +150,8 @@ impl<const K: usize> Codec for [u64; K] {
 macro_rules! tuple {
     ($($name:ident),+) => {
         impl<$($name: Codec),+> Codec for ($($name,)+) {
+            const MIN_BYTES: usize = 0 $(+ $name::MIN_BYTES)+;
+
             #[allow(non_snake_case)]
             fn put(&self, w: &mut Vec<u8>) {
                 let ($($name,)+) = self;
@@ -218,6 +238,50 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn impossible_counts_are_rejected_before_reading_the_payload() {
+        fn reject<T: Codec>(count: usize, payload: usize) {
+            let mut encoded = Vec::new();
+            count.put(&mut encoded);
+            encoded.resize(8 + payload, 0);
+            let mut rest = encoded.as_slice();
+            assert_eq!(
+                Vec::<T>::take(&mut rest).err().as_deref(),
+                Some("snapshot: truncated")
+            );
+            assert_eq!(rest.len(), payload);
+        }
+        reject::<f64>(64, 511);
+        reject::<i64>(32, 32);
+        reject::<usize>(usize::MAX, 8);
+        reject::<(usize, f64)>(32, 511);
+        reject::<(usize, usize, f64, f64, f64, f64, f64, f64, f64)>(1024, 1024);
+        reject::<[u64; 3]>(8, 191);
+        reject::<Vec<u8>>(4, 31);
+        reject::<(Option<f64>, bool)>(9, 17);
+    }
+
+    #[test]
+    fn encoded_width_is_not_the_in_memory_stride() {
+        fn check<T: Codec>(items: Vec<T>) {
+            let mut data = Vec::new();
+            items.put(&mut data);
+            let mut r = data.as_slice();
+            let read = Vec::<T>::take(&mut r).unwrap();
+            assert!(r.is_empty());
+            let mut out = Vec::new();
+            read.put(&mut out);
+            assert_eq!(out, data);
+        }
+        check::<f64>(vec![]);
+        check(vec![(3usize, 1u8); 73]);
+        check(vec![None::<u64>; 32]);
+        check(vec![(None::<f64>, false), (Some(-0.0), true)]);
+        check(vec![Vec::<u64>::new(), vec![1], vec![2, 3]]);
+        check(vec![[1u64; 3]; 7]);
+        check(vec![f64::from_bits(0x7ff8000000000001), -0.0]);
+    }
 
     #[test]
     fn roundtrip_and_truncation() {
