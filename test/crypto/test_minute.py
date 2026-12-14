@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import zipfile
+from pathlib import Path
 
 import httpx
 import polars as pl
@@ -201,6 +202,15 @@ def test_cross_month_lazy_reads_and_integrity(tmp_path, monkeypatch):
     version = m.build(root=tmp_path)
     paths = []
     original = pl.read_parquet
+    reads = []
+    load = Path.read_bytes
+
+    def read_bytes(path):
+        if path.suffix == ".parquet":
+            reads.append(path)
+        return load(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
 
     def tracked(path, *args, **kwargs):
         paths.append(str(path))
@@ -210,6 +220,7 @@ def test_cross_month_lazy_reads_and_integrity(tmp_path, monkeypatch):
     df = m.bars("BTCUSDT", "spot", "klines", apr - 60000, apr + 60000, root=tmp_path)
     assert df["open_time"].to_list() == [apr - 60000, apr]
     assert len(paths) == 2 and not any("2025-05" in p for p in paths)
+    assert [p.parent.name for p in reads] == ["2025-03", "2025-04"]
     meta = m.metadata(root=tmp_path, version=version)
     part = meta["partitions"]["spot/BTCUSDT/klines/2025-03"]
     (tmp_path / part["file"]).write_bytes(b"broken")

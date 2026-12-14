@@ -20,6 +20,7 @@ import os
 import shutil
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -98,7 +99,7 @@ def feature_digest(value):
     if isinstance(value, Expr):
         return "expr:" + value.digest
     a = np.ascontiguousarray(value, dtype=np.float64)
-    return "array:" + _sha(a.shape, hashlib.sha256(a.tobytes()).hexdigest())
+    return "array:" + _sha(a.shape, hashlib.sha256(a).hexdigest())
 
 
 def default_root():
@@ -251,8 +252,14 @@ def _positions(universe):
     counts = universe.sum(axis=1)
     day_ptr = np.zeros(t + 1, dtype=np.int64)
     np.cumsum(counts, out=day_ptr[1:])
-    rows, cols = np.nonzero(universe)
-    return day_ptr, rows.astype(np.int32), cols.astype(np.int32)
+    # 小面板、极窄面板或样本少于一行/一列时，直接取坐标更省。
+    if universe.size < 8192 or n < 8 or day_ptr[-1] < max(t, n):
+        rows, cols = np.nonzero(universe)
+        return day_ptr, rows.astype(np.int32), cols.astype(np.int32)
+    # 按天展开行号，列号从广播视图按同一行主序提取，直接生成两份 int32。
+    rows = np.repeat(np.arange(t, dtype=np.int32), counts)
+    positions = np.broadcast_to(np.arange(n, dtype=np.int32), (t, n))
+    return day_ptr, rows, positions[universe]
 
 
 def _values(x, universe):
@@ -263,13 +270,24 @@ def _same(a, b):
     return a.shape == b.shape and bool(np.all((a == b) | (np.isnan(a) & np.isnan(b))))
 
 
-def _write_atomic(path, data: bytes):
+@contextmanager
+def _atomic_file(path):
+    """同目录临时文件写完并刷盘后才发布，任何一步失败都清理临时文件。"""
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
-    with os.fdopen(fd, "wb") as f:
+    try:
+        with os.fdopen(fd, "wb") as f:
+            yield f
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def _write_atomic(path, data):
+    with _atomic_file(path) as f:
         f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(name, path)
 
 
 def build(
@@ -313,7 +331,7 @@ def build(
         root = Path(root) if root is not None else default_root()
         version = "incremental" if incremental else data.version
         uid = universe_id or (
-            "mask:" + hashlib.sha256(np.packbits(universe).tobytes()).hexdigest()
+            "mask:" + hashlib.sha256(np.packbits(universe)).hexdigest()
         )
         key = _sha(
             FORMAT,
@@ -364,10 +382,12 @@ def _require_values(name, values, universe):
     """特征在股票池内一个有限值都没有时报错：预处理会把缺失补成 0，模型照样能训练，
     但只会给出常数预测，这几乎总是字段名写错或数据没下全。"""
     values = np.asarray(values)
-    # 从最近的日期往前按块找，正常的特征第一块就找到有限值，不必扫全表。
-    for stop in range(len(values), 0, -256):
+    # 正常特征在最近一个截面就能找到有效值。只有最近一行不命中时才分块回溯。
+    if len(values) and np.isfinite(values[-1][universe[-1]]).any():
+        return
+    for stop in range(len(values) - 1, 0, -256):
         block = slice(max(stop - 256, 0), stop)
-        if np.isfinite(values[block][universe[block]]).any():
+        if (np.isfinite(values[block]) & universe[block]).any():
             return
     if universe.any():
         raise ValueError(
@@ -408,13 +428,14 @@ def _build_disk(
         old_t = len(meta["dates"])
         ok = old_t <= t and meta["dates"] == dates[:old_t].tolist()
         if ok:
-            old = np.load(path / "index.npz")
-            s_old = int(old["day_ptr"][-1])
-            ok = (
-                np.array_equal(old["day_ptr"], day_ptr[: old_t + 1])
-                and np.array_equal(old["rows"], rows[:s_old])
-                and np.array_equal(old["cols"], cols[:s_old])
-            )
+            with np.load(path / "index.npz") as old:
+                old_ptr = old["day_ptr"]
+                s_old = int(old_ptr[-1])
+                ok = (
+                    np.array_equal(old_ptr, day_ptr[: old_t + 1])
+                    and np.array_equal(old["rows"], rows[:s_old])
+                    and np.array_equal(old["cols"], cols[:s_old])
+                )
         if not ok:
             log("特征库：已存日期或股票池与当前面板不一致，整库重建")
             for child in path.iterdir():
@@ -424,10 +445,8 @@ def _build_disk(
     if meta is None:
         meta = {"format": FORMAT, "dates": [], "columns": {}, "versions": []}
     if meta["dates"] != dates.tolist():
-        buffer = tempfile.SpooledTemporaryFile()
-        np.savez(buffer, day_ptr=day_ptr, rows=rows, cols=cols)
-        buffer.seek(0)
-        _write_atomic(path / "index.npz", buffer.read())
+        with _atomic_file(path / "index.npz") as f:
+            np.savez(f, day_ptr=day_ptr, rows=rows, cols=cols)
     meta["dates"] = dates.tolist()
     meta["symbols"] = list(map(str, data.symbols))
     meta["preprocess"] = preprocess.describe()
@@ -453,7 +472,7 @@ def _build_disk(
         _require_values(name, values, universe)
         x = _values(preprocess.apply(values, universe, ctx), universe)
         file = path / (digests[name].replace(":", "_") + ".f32")
-        _write_atomic(file, x.tobytes())
+        _write_atomic(file, x)
         meta["columns"][digests[name]] = {"name": name, "days": t, "samples": s}
         log(f"特征库：{name} 建好（{time.perf_counter() - started:.1f}s）")
     for name, (col, lookback) in todo_tail.items():
@@ -526,7 +545,11 @@ def _append(
     sub_ctx = {k: v[start:] for k, v in ctx.items()}
     pre = preprocess.apply(values, universe[start:], sub_ctx)
     file = path / (digest.replace(":", "_") + ".f32")
-    stored = np.memmap(file, dtype=np.float32, mode="r", shape=(col["samples"],))
+    stored = (
+        np.memmap(file, dtype=np.float32, mode="r", shape=(col["samples"],))
+        if col["samples"]
+        else np.empty(0, dtype=np.float32)
+    )
     a, b = int(day_ptr[old_days - check]), int(day_ptr[old_days])
     fresh = _values(
         pre[old_days - check - start : old_days - start],
@@ -537,14 +560,14 @@ def _append(
         log(f"特征库：{name} 尾部核对不一致，整列重算")
         ((_, full),) = list(_evaluate(sub, data, [name]))
         x = _values(preprocess.apply(full, universe, ctx), universe)
-        _write_atomic(file, x.tobytes())
+        _write_atomic(file, x)
     else:
         del stored
         tail = _values(pre[old_days - start :], universe[old_days:])
         with open(file, "r+b") as f:
             f.truncate(col["samples"] * 4)
             f.seek(col["samples"] * 4)
-            f.write(tail.tobytes())
+            f.write(tail)
             f.flush()
             os.fsync(f.fileno())
         log(f"特征库：{name} 追加 {t - old_days} 天")
