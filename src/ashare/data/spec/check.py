@@ -52,7 +52,11 @@ def check(root):
         with sqlite3.connect(str(Path(temp) / "keys.sqlite")) as db:
             db.execute("PRAGMA journal_mode=OFF")
             db.execute("PRAGMA synchronous=OFF")
-            db.execute("CREATE TABLE seen (k TEXT PRIMARY KEY, file TEXT, row INTEGER)")
+            # seen 只按主键查询，无需再为整张表和主键各存一份键。
+            db.execute(
+                "CREATE TABLE seen (k TEXT PRIMARY KEY, file TEXT, row INTEGER)"
+                " WITHOUT ROWID"
+            )
             db.execute("CREATE TEMP TABLE batch (k TEXT, file TEXT, row INTEGER)")
             for resource in resources:
                 db.execute("DELETE FROM seen")
@@ -156,19 +160,22 @@ def check(root):
 
 
 def _keys(frame, key, file, last, db, report):
-    values = list(frame.select(key).iter_rows())
-    if any(None in row for row in values):
+    values = frame.select(key)
+    if any(column.null_count() for column in values):
         return None
-    for index, value in enumerate(values):
-        if last is not None and value < last:
-            report.fail("sorted", file, int(frame["_row"][index]), value)
-        last = value
-    entries = [
-        (json.dumps(row, default=str, ensure_ascii=False), file, int(num))
-        for row, num in zip(values, frame["_row"], strict=True)
-    ]
+
+    def entries():
+        nonlocal last
+        encode = json.JSONEncoder(default=str, ensure_ascii=False).encode
+        for value, num in zip(values.iter_rows(), frame["_row"], strict=True):
+            if last is not None and value < last:
+                report.fail("sorted", file, int(num), value)
+            last = value
+            yield encode(value), file, int(num)
+
+    # 本批只写入临时表。整批成功后才更新跨批去重索引。
     db.execute("DELETE FROM batch")
-    db.executemany("INSERT INTO batch VALUES (?, ?, ?)", entries)
+    db.executemany("INSERT INTO batch VALUES (?, ?, ?)", entries())
     for k, filename, row, oldfile in db.execute(
         "SELECT b.k,b.file,b.row,s.file FROM batch b JOIN seen s ON b.k=s.k"
     ):
