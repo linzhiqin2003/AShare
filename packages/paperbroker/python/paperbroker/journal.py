@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import weakref
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -96,7 +97,9 @@ class Journal:
     ):
         import fcntl
 
-        self.directory, self.broker = directory, broker
+        self.directory = directory
+        # An open journal can be the last live reference to its account.
+        self._owner: Broker | None = broker
         self.read_only = read_only
         if not read_only:
             directory.mkdir(parents=True, exist_ok=True)
@@ -109,8 +112,17 @@ class Journal:
             broker.journal = self
             self._recover()
         except BaseException:
-            self.handle.close()
+            self.close()
             raise
+
+    @property
+    def broker(self) -> Broker:
+        if self._owner is not None:
+            return self._owner
+        broker = self._broker_ref()
+        if broker is None:
+            raise RuntimeError("closed journal no longer has an account")
+        return broker
 
     def _entries(self, offset: int = 0):
         self.handle.seek(offset)
@@ -242,22 +254,23 @@ class Journal:
             )
         # In read-only mode a writer may already have appended more records.
         # Replay exactly the suffix of the chain we verified.
+        broker = self.broker
         for entry in islice(self._entries(offset), count - skip):
             body = entry["body"]
             if body["kind"] == "quote":
-                self.broker._core.feed(
+                broker._core.feed(
                     self.store.get(body["reference"]), body["received_at"]
                 )
             else:
-                self.broker._core.apply(body["event"])
-                self.broker.request_id += 1
-            self.broker._capture(replaying=True)
+                broker._core.apply(body["event"])
+                broker.request_id += 1
+            broker._capture(replaying=True)
         # At-least-once delivery includes all of today's outputs, even when the
         # last snapshot is exactly at the head and there is nothing to replay.
-        self.broker._pending = list(self.broker.history)
+        broker._pending = list(broker.history)
         # A crash may have occurred after snapshot publication but before archive publication.
         if not self.read_only:
-            for summary in self.broker.daily_states.values():
+            for summary in broker.daily_states.values():
                 self.archive(summary)
         self.sequence, self.digest = count, digest
         self.handle.seek(0, os.SEEK_END)
@@ -430,4 +443,11 @@ class Journal:
         return {"quotes_deleted": deleted, "bytes_deleted": size}
 
     def close(self) -> None:
-        self.handle.close()
+        try:
+            self.handle.close()
+        finally:
+            # Break the cycle without detaching the closed log from the broker.
+            # It still guards writes and locates archived events.
+            if self.handle.closed and self._owner is not None:
+                self._broker_ref = weakref.ref(self._owner)
+                self._owner = None
