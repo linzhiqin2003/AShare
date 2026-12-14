@@ -99,8 +99,13 @@ class _Writer:
             threading.Thread(target=self._run, name="risk-cache-writer", daemon=True)
             for _ in range(4)
         ]
-        for thread in self.threads:
-            thread.start()
+        try:
+            for thread in self.threads:
+                thread.start()
+        except BaseException:
+            # 启动中断时，已经运行的线程还在等待队列。
+            self.close()
+            raise
 
     def submit(self, path, job):
         with self.condition:
@@ -164,7 +169,8 @@ class _Writer:
             for _ in self.threads:
                 self.jobs.put(None)
             for thread in self.threads:
-                thread.join()
+                if thread.is_alive():
+                    thread.join()
             self.threads.clear()
 
 
@@ -229,6 +235,7 @@ class ModelCache:
         self._symbols = None
         self._symbols_sha = None
         self._writer = None
+        self._writer_cleanup = None
         self._lock = threading.RLock()
         self._pid = os.getpid()
         self._failure = None
@@ -244,6 +251,9 @@ class ModelCache:
 
     def _after_fork(self):
         if self._pid != os.getpid():
+            if self._writer_cleanup is not None:
+                self._writer_cleanup.detach()
+                self._writer_cleanup = None
             self._writer = None
             self._lock = threading.RLock()
             self._pid = os.getpid()
@@ -262,9 +272,14 @@ class ModelCache:
         self._check()
         with self._lock:
             if self._writer is None:
-                self._writer = _Writer()
-                weakref.finalize(self, self._writer.close)
-                _LIVE.add(self)
+                writer = _Writer()
+                try:
+                    _LIVE.add(self)
+                    self._writer_cleanup = weakref.finalize(self, writer.close)
+                except BaseException:
+                    writer.close()
+                    raise
+                self._writer = writer
 
             directory = self.directory
 
@@ -290,6 +305,9 @@ class ModelCache:
             writer, self._writer = self._writer, None
             if writer is not None:
                 writer.close()
+                # 成功停机后撤销兜底回收，否则每次重开都留下一个旧写入器。
+                self._writer_cleanup.detach()
+                self._writer_cleanup = None
 
     def _wait_for(self, path):
         self._check()

@@ -989,6 +989,8 @@ REFERENCES = {"my_range": my_range}
 - **时点**：第 t 天的模型只用第 t 天收盘前已知的数据；暴露用第 t 天的值解释第 t+1 天的收益。
 - **检验**：在已知因子结构的合成数据上要能还原参数；用偏差统计量（预测波动与实现波动之比）检验预测是否准确，两种模型互相对照。
 
+风险模型缓存每次启用写线程时登记一次回收操作。显式关闭先等待已登记写入，再停线程并撤销对应登记，之后允许再次写入。启动或登记中断须先收回已启动的线程。子进程丢弃继承的登记，不等待父进程的写线程。
+
 **组合优化 `ashare.portfolio`**：不自己写求解器。实测后的默认路径（`backend="auto"`）是把问题换成标准锥形式、直接调 Clarabel 的 Python 接口，同结构的问题复用；Clarabel 报数值失败时退到 cvxpy + Clarabel 重解。`backend="rust"` 走 `portopt`（Rust 里调 Clarabel，可批量并行），`backend="osqp"` 和 `backend="cvxpy_*"` 留作对照和参考实现，不在默认路径上。
 
 - 接真实面板：`ashare.risk.from_panel(data, start=...)` 返回交给 `model_series` 的 `(source, config)`（见 6.1）。`PortfolioProblem` 的 `industry_factors`、`style_factors` 可以给因子列号，也可以给因子名（`"industry_银行"`、`"size"`，可混用），风格因子名的全集是 `ashare.risk.STYLE_NAMES`。
