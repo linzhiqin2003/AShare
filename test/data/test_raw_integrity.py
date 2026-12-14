@@ -244,6 +244,25 @@ def test_frozen_writer_cannot_refresh_a_different_live_revision(tmp_path):
     _check(frozen, 10.0)
 
 
+def test_computed_update_records_departing_revision(tmp_path):
+    from ashare.data.manifest import Manifest
+
+    manifest = Manifest(tmp_path)
+    first = {"file": "old.parquet", "file_hash": hashlib.sha256(b"old").hexdigest()}
+    second = {"file": "new.parquet", "file_hash": hashlib.sha256(b"new").hexdigest()}
+    manifest.put(KEY, first)
+
+    def change(current):
+        assert current == first
+        return second
+
+    assert manifest.put(KEY, change) == second
+    reopened = Manifest(tmp_path)
+    assert reopened.revision_hash(first["file"]) == first["file_hash"]
+    assert reopened.revision_hash(second["file"]) is None
+    assert reopened.get(KEY) == second
+
+
 def test_replacement_and_historical_checksum_commit_together(tmp_path):
     import sqlite3
 

@@ -298,33 +298,27 @@ class Manifest:
                     "SELECT rowid, body FROM partitions WHERE key=?", (key,)
                 ).fetchone()
                 rowid = row[0] if row else None
+                entry = json.loads(row[1]) if row else {}
+                del row  # 不再持有旧 JSON 正文。
+                old_file = entry.get("file")
+                old_hash = entry.get("file_hash") if old_file else None
                 if callable(changes):
                     # 事务中读出当前记录再替换，沿用先读后写的本地键序。
                     old_epoch = self.epoch
-                    entry = json.loads(row[1]) if row else {}
                     entry.update(changes(entry))
                 else:
-                    before = json.loads(row[1]) if row else {}
-                    entry = {**before, **changes}
-                    if (
-                        before.get("file")
-                        and before.get("file_hash")
-                        and before["file"] != entry.get("file")
-                    ):
-                        # 仅修订切换时记录，和当前清单在同一事务中提交。
-                        self.db.execute(
-                            "CREATE TABLE IF NOT EXISTS revision_hashes "
-                            "(path_hash BLOB PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
-                        )
-                        self.db.execute(
-                            "INSERT INTO revision_hashes VALUES (?, ?) ON CONFLICT(path_hash) "
-                            "DO UPDATE SET digest=excluded.digest WHERE digest!=excluded.digest",
-                            (
-                                hashlib.sha256(before["file"].encode()).digest(),
-                                before["file_hash"],
-                            ),
-                        )
-                del row  # 编码新记录前释放旧的 JSON 字符串。
+                    entry = {**entry, **changes}
+                if old_hash and old_file != entry.get("file"):
+                    # 两种更新都只在切换修订时记录，和当前清单在同一事务中提交。
+                    self.db.execute(
+                        "CREATE TABLE IF NOT EXISTS revision_hashes "
+                        "(path_hash BLOB PRIMARY KEY, digest TEXT NOT NULL) WITHOUT ROWID"
+                    )
+                    self.db.execute(
+                        "INSERT INTO revision_hashes VALUES (?, ?) ON CONFLICT(path_hash) "
+                        "DO UPDATE SET digest=excluded.digest WHERE digest!=excluded.digest",
+                        (hashlib.sha256(old_file.encode()).digest(), old_hash),
+                    )
                 self.db.execute(
                     "INSERT OR REPLACE INTO partitions VALUES (?, ?)",
                     (key, json.dumps(entry, ensure_ascii=False)),
