@@ -370,25 +370,15 @@ mod output;
 pub use output::AccountSnapshot;
 
 #[derive(Clone)]
-struct OutputQueue {
-    wide: bool,
-    day: i32,
-    pending: Vec<Value>,
-}
-impl OutputQueue {
-    fn push(&mut self, mut event: Value, sequence: u64) {
-        event["seq"] = json!(sequence);
-        event["day"] = json!(self.day);
-        self.pending.push(event);
-    }
-}
-#[derive(Clone)]
 pub struct Engine<C: CostModel = SimpleCosts, L: LotRule = SimpleLots> {
     pub state: State,
     costs: C,
     lots: L,
     active: Vec<Vec<usize>>,
-    events: OutputQueue,
+    pending: Vec<Value>,
+    wide_events: bool,
+    // Incoming quotes are validated, but old snapshots only checked vector lengths.
+    restored_negative_volume: bool,
 }
 impl Engine<SimpleCosts, SimpleLots> {
     pub fn new(config: Config) -> Result<Self, String> {
@@ -460,17 +450,15 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 active[o.symbol].push(i);
             }
         }
-        let day = state.day;
+        let restored_negative_volume = state.quotes.iter().flatten().any(|q| q[7] < 0);
         Self {
             state,
+            restored_negative_volume,
             costs,
             lots,
             active,
-            events: OutputQueue {
-                day,
-                pending: vec![],
-                wide: false,
-            },
+            pending: vec![],
+            wide_events: false,
         }
     }
     pub fn dump(&self) -> String {
@@ -479,8 +467,8 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     /// Return events as Value objects. See account() for the wide-integer convention.
     /// Use drain_json() to retain JSON integers over the full valuation range.
     pub fn drain(&mut self) -> Vec<Value> {
-        self.events.wide = false;
-        std::mem::take(&mut self.events.pending)
+        self.wide_events = false;
+        std::mem::take(&mut self.pending)
     }
     /// Marked value and total equity, in exact ledger units.
     pub fn valuation(&self) -> (i128, i128) {
@@ -499,9 +487,11 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     pub fn account(&self) -> Value {
         self.account_snapshot().into_value()
     }
-    fn emit(&mut self, event: Value) {
+    fn emit(&mut self, mut event: Value) {
         self.state.event_sequence += 1;
-        self.events.push(event, self.state.event_sequence);
+        event["seq"] = json!(self.state.event_sequence);
+        event["day"] = json!(self.state.day);
+        self.pending.push(event);
     }
     fn changed(&mut self, symbol: Option<usize>) {
         self.emit(json!({"type":"account","time":self.state.time,"cash":self.state.cash,"frozen":self.state.frozen,"symbol":symbol,"position":symbol.map(|s|self.state.positions[s].clone())}));
@@ -577,12 +567,12 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                         orders.clear();
                     }
                     self.state.quotes.fill(None);
+                    self.restored_negative_volume = false;
                     self.state.quote_received.fill(0);
                     self.state.auction_done.fill([false; 2]);
                     self.state.corporate_done.fill(false);
                     self.state.day_fees = Fees::default();
                     self.state.day = day;
-                    self.events.day = day;
                 }
                 if phase != self.state.phase
                     && matches!(self.state.phase, Phase::OpenAuction | Phase::CloseAuction)
@@ -683,7 +673,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 self.state.settled_day = day;
                 self.changed(None);
                 let account = self.account();
-                self.events.wide |=
+                self.wide_events |=
                     account["equity"].is_string() || account["market_value"].is_string();
                 let mut event = json!({"type":"settled", "time":self.state.time, "day":day});
                 event["account"] = account;
@@ -1300,7 +1290,7 @@ mod regression_tests {
             assert_eq!(b.dump(), before);
             assert_eq!(b.state.quotes.as_ptr(), unchanged);
             assert_eq!(b.active, reference.active);
-            assert_eq!(b.events.pending, reference.events.pending);
+            assert_eq!(b.pending, reference.pending);
             b.state.event_sequence = sequence;
         }
         // Resume without reloading a snapshot. Only the first two can fill.

@@ -46,7 +46,7 @@ impl CommandUndo {
             frozen: state.frozen,
             flows: state.flows,
             sequence: state.event_sequence,
-            pending: engine.events.pending.len(),
+            pending: engine.pending.len(),
             orders: state.orders.len(),
             cancelled,
             position: symbol.and_then(|s| state.positions.get(s).map(|p| (s, p.clone()))),
@@ -60,7 +60,7 @@ impl CommandUndo {
         state.frozen = self.frozen;
         state.flows = self.flows;
         state.event_sequence = self.sequence;
-        engine.events.pending.truncate(self.pending);
+        engine.pending.truncate(self.pending);
         state.orders.truncate(self.orders);
         if let Some((i, order)) = self.cancelled {
             state.orders[i] = order;

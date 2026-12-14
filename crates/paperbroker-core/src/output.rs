@@ -119,7 +119,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
 
     /// Return events with exact integer amounts and consume the same queue as drain().
     pub fn drain_json(&mut self) -> String {
-        let wide = self.events.wide;
+        let wide = self.wide_events;
         let events = self.drain();
         if wide {
             serde_json::to_string(&WideEvents(&events)).expect("integer events")
@@ -270,8 +270,8 @@ mod tests {
             expected.1.to_string()
         );
         assert_eq!(b.drain().last().unwrap()["account"], legacy);
-        assert!(!b.events.wide);
-        assert!(!other.events.wide);
+        assert!(!b.wide_events);
+        assert!(!other.wide_events);
         assert_eq!(other.drain_json(), "[]");
     }
 }

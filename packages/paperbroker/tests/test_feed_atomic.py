@@ -94,3 +94,38 @@ def test_suspended_auction_and_unrelated_updates_do_not_consume_orders():
     assert updated["positions"] == expected["positions"]
     assert updated["quote_received"] == [5, 5, 2, 5]
     assert updated["time"] == 5
+
+
+@pytest.mark.parametrize("open_order", [False, True])
+@pytest.mark.parametrize("kind", ["unrelated", "halted", "auction"])
+def test_corrupt_volume_rolls_back_even_without_matching(open_order, kind):
+    b = Broker(["A", "B", "C"])
+    b.session(0, 20261111, "continuous")
+    b.feed(np.array([quote(i) for i in range(3)], np.int64), received_at=1)
+    if open_order:
+        assert b.order(2, 0, "buy", 100, 11)["accepted"]
+    state = json.loads(b.dump())
+    symbol = 1 if kind == "unrelated" else 0
+    state["quotes"][symbol][7] = -(2**63)
+    actual, control = raw(state), raw(state)
+    rows = np.array(
+        [
+            quote(2, time=3, price=9),
+            quote(
+                symbol,
+                time=3,
+                halted=int(kind == "halted"),
+                auction_kind=int(kind == "auction"),
+            ),
+        ],
+        np.int64,
+    )
+    with pytest.raises(OverflowError, match="^accounting overflow; input not applied$"):
+        actual.feed(rows, 4)
+    assert actual.dump() == control.dump()
+    assert actual.events() == control.events()
+    # The first row must still be usable, including its original receipt time.
+    for engine in (actual, control):
+        engine.feed(rows[:1], 3)
+    assert actual.dump() == control.dump()
+    assert actual.events() == control.events()

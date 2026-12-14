@@ -38,13 +38,17 @@ impl FeedUndo {
     // Called only after validation. The same symbol may occur many times in one batch.
     fn capture(engine: &Engine, rows: &[i64]) -> Option<Self> {
         let state = &engine.state;
-        if state.phase != Phase::Continuous
-            || !state.orders.iter().any(|o| o.status == "open")
-            || !rows
-                .chunks_exact(WIDTH)
-                .any(|q| q[15] == 0 && q[17] == 0 && !engine.active[q[0] as usize].is_empty())
-        {
-            return None;
+        // A corrupt prior volume can overflow the delta before matching, even
+        // for halted or unrelated rows. Normal feeds never introduce negatives.
+        if !engine.restored_negative_volume {
+            let may_match = state.phase == Phase::Continuous
+                && state.orders.iter().any(|o| o.status == "open")
+                && rows
+                    .chunks_exact(WIDTH)
+                    .any(|q| q[15] == 0 && q[17] == 0 && !engine.active[q[0] as usize].is_empty());
+            if !may_match {
+                return None;
+            }
         }
         let n = state.config.symbols;
         let mut seen = vec![false; n];
@@ -81,7 +85,7 @@ impl FeedUndo {
             fees: state.fees.clone(),
             day_fees: state.day_fees.clone(),
             sequence: state.event_sequence,
-            pending: engine.events.pending.len(),
+            pending: engine.pending.len(),
             market,
             trades,
         })
@@ -95,7 +99,7 @@ impl FeedUndo {
         state.fees = self.fees;
         state.day_fees = self.day_fees;
         state.event_sequence = self.sequence;
-        engine.events.pending.truncate(self.pending);
+        engine.pending.truncate(self.pending);
         for row in self.market {
             state.quotes[row.symbol] = row.quote;
             state.quote_received[row.symbol] = row.received;
@@ -147,9 +151,8 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn snapshot_scales_with_distinct_symbols_and_open_orders() {
-        let mut engine = Engine::new(
+    fn engine() -> Engine {
+        Engine::new(
             serde_json::from_value(json!({
                 "symbols":5500, "initial_cash":10000000000_i64, "tick":100,
                 "participation_ppm":100000, "t_plus_one":true,"enforce_bands":true,
@@ -159,7 +162,33 @@ mod tests {
             }))
             .unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn rollover_clears_old_volume_risk_but_keeps_event_days() {
+        let mut state = engine().state;
+        let mut old = quote(42);
+        old[7] = i64::MIN;
+        state.quotes[42] = Some(old);
+        let mut restored = Engine::from_state(state).unwrap();
+        assert!(FeedUndo::capture(&restored, &quote(42)).is_some());
+        restored.apply(Input::Transfer { time: 0, amount: 1 });
+        restored.apply(Input::Session {
+            time: 1,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        assert!(restored.state.quotes[42].is_none());
+        assert!(FeedUndo::capture(&restored, &quote(42)).is_none());
+        let events = restored.drain();
+        assert_eq!(events.first().unwrap()["day"], 0);
+        assert_eq!(events.last().unwrap()["day"], 1);
+    }
+
+    #[test]
+    fn snapshot_scales_with_distinct_symbols_and_open_orders() {
+        let mut engine = engine();
         engine.apply(Input::Session {
             time: 0,
             day: 1,
@@ -194,6 +223,6 @@ mod tests {
             orders.open.iter().map(|(_, o)| o.id).collect::<Vec<_>>(),
             [1, 4]
         );
-        assert_eq!(before.pending, engine.events.pending.len());
+        assert_eq!(before.pending, engine.pending.len());
     }
 }
