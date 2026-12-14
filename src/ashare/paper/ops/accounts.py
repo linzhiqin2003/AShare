@@ -20,6 +20,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from ashare.platform.backtest import settings as contract
@@ -261,9 +262,15 @@ class BacktestRecords:
             return []
         uri = f"file:{self.path}?mode=ro"
         try:
-            with sqlite3.connect(uri, uri=True, timeout=5) as db:
-                db.row_factory = sqlite3.Row
-                return [dict(r) for r in db.execute(sql, params).fetchall()]
+            # 一条只读查询无需缓存语句，不再同时保留整份 Row 列表和字典。
+            db = sqlite3.connect(uri, uri=True, timeout=5, cached_statements=0)
+            with closing(db), db:
+                cursor = db.execute(sql, params)
+                if tuple(c[0] for c in cursor.description or ()) == self.COLUMNS:
+                    return [dict(zip(self.COLUMNS, row, strict=True)) for row in cursor]
+                # 兼容旧库的字段大小写与同名列，保留原始 Row 取值规则。
+                cursor.row_factory = sqlite3.Row
+                return [dict(row) for row in cursor]
         except sqlite3.Error:
             return []
 
