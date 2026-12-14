@@ -173,6 +173,8 @@ mod tests {
         state.quotes[42] = Some(old);
         let mut restored = Engine::from_state(state).unwrap();
         assert!(FeedUndo::capture(&restored, &quote(42)).is_some());
+        let trial = restored.preflight_copy().unwrap();
+        assert!(FeedUndo::capture(&trial, &quote(42)).is_some());
         restored.apply(Input::Transfer { time: 0, amount: 1 });
         restored.apply(Input::Session {
             time: 1,

@@ -366,6 +366,12 @@ pub struct State {
     pub settled_day: i32,
     pub quote_received: Vec<i64>,
 }
+impl State {
+    fn has_negative_volume(&self) -> bool {
+        self.quotes.iter().flatten().any(|q| q[7] < 0)
+    }
+}
+
 mod output;
 pub use output::AccountSnapshot;
 
@@ -411,7 +417,7 @@ impl Engine<SimpleCosts, SimpleLots> {
             day_fees: Fees::default(),
             settled_day: 0,
         };
-        Ok(Self::with_models(state, costs, lots))
+        Ok(Self::from_parts(state, costs, lots, false))
     }
     pub fn restore(s: &str) -> Result<Self, String> {
         let state: State = serde_json::from_str(s).map_err(|_| "invalid state".to_string())?;
@@ -420,6 +426,17 @@ impl Engine<SimpleCosts, SimpleLots> {
     /// Validate a detached state and rebuild active orders with an empty output queue.
     /// The same checks apply to a persisted snapshot and a live preflight copy.
     pub fn from_state(state: State) -> Result<Self, String> {
+        let restored_negative_volume = state.has_negative_volume();
+        Self::checked(state, restored_negative_volume)
+    }
+
+    /// Reuse the live volume guard without rescanning every quote on each trial.
+    /// As with the active order index, external state changes require reconstruction.
+    pub fn preflight_copy(&self) -> Result<Self, String> {
+        Self::checked(self.state.clone(), self.restored_negative_volume)
+    }
+
+    fn checked(state: State, restored_negative_volume: bool) -> Result<Self, String> {
         state.config.validate()?;
         if state.version != 3
             || state.positions.len() != state.config.symbols
@@ -439,18 +456,27 @@ impl Engine<SimpleCosts, SimpleLots> {
         }
         let costs = state.config.costs.clone();
         let lots = state.config.lots.clone();
-        Ok(Self::with_models(state, costs, lots))
+        Ok(Self::from_parts(
+            state,
+            costs,
+            lots,
+            restored_negative_volume,
+        ))
     }
 }
 impl<C: CostModel, L: LotRule> Engine<C, L> {
     pub fn with_models(state: State, costs: C, lots: L) -> Self {
+        let restored_negative_volume = state.has_negative_volume();
+        Self::from_parts(state, costs, lots, restored_negative_volume)
+    }
+
+    fn from_parts(state: State, costs: C, lots: L, restored_negative_volume: bool) -> Self {
         let mut active = vec![vec![]; state.config.symbols];
         for (i, o) in state.orders.iter().enumerate() {
             if o.remaining > 0 && o.status == "open" {
                 active[o.symbol].push(i);
             }
         }
-        let restored_negative_volume = state.quotes.iter().flatten().any(|q| q[7] < 0);
         Self {
             state,
             restored_negative_volume,
@@ -1159,6 +1185,9 @@ mod regression_tests {
         ] {
             let json = serde_json::to_string(&invalid).unwrap();
             let from_json = Engine::restore(&json).err().unwrap();
+            let mut live = broker();
+            live.state = invalid.clone();
+            assert_eq!(live.preflight_copy().err().unwrap(), from_json);
             assert_eq!(Engine::from_state(invalid).err().unwrap(), from_json);
         }
     }

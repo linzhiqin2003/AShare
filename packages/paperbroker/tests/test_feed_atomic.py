@@ -120,9 +120,14 @@ def test_corrupt_volume_rolls_back_even_without_matching(open_order, kind):
         ],
         np.int64,
     )
-    with pytest.raises(OverflowError, match="^accounting overflow; input not applied$"):
-        actual.feed(rows, 4)
-    assert actual.dump() == control.dump()
+    trial, _, _ = actual._trial()
+    for engine in (trial, actual):
+        with pytest.raises(
+            OverflowError, match="^accounting overflow; input not applied$"
+        ):
+            engine.feed(rows, 4)
+        assert engine.dump() == control.dump()
+    assert json.loads(trial.events()) == []
     assert actual.events() == control.events()
     # The first row must still be usable, including its original receipt time.
     for engine in (actual, control):
