@@ -13,10 +13,10 @@ import time
 from statistics import median
 
 
-def _repeated(call, minimum):
-    start = time.perf_counter()
+def _repeated(call, minimum, clock):
+    start = clock()
     call()
-    once = time.perf_counter() - start
+    once = clock() - start
     count = max(1, int(minimum / max(once, 1e-6)) + 1) if once < minimum else 1
 
     def run():
@@ -26,10 +26,14 @@ def _repeated(call, minimum):
     return run, count
 
 
-def paired_ratio(a, b, *, rounds=9, minimum=0.03):
-    """返回 (b/a 各轮比值的中位数, a 每次耗时中位数, b 每次耗时中位数)。"""
-    a, count_a = _repeated(a, minimum)
-    b, count_b = _repeated(b, minimum)
+def paired_ratio(a, b, *, rounds=9, minimum=0.03, clock=time.perf_counter):
+    """返回 (b/a 各轮比值的中位数, a 每次耗时中位数, b 每次耗时中位数)。
+
+    默认用墙钟 `perf_counter`；纯 CPU 计算且内部含多线程池的守卫可传入
+    `time.process_time`，避免 `pytest -n auto` 并行抢占造成的墙时抖动。
+    """
+    a, count_a = _repeated(a, minimum, clock)
+    b, count_b = _repeated(b, minimum, clock)
     a()
     b()
     ratios, times_a, times_b = [], [], []
@@ -37,9 +41,9 @@ def paired_ratio(a, b, *, rounds=9, minimum=0.03):
         order = (a, b) if index % 2 == 0 else (b, a)
         measured = {}
         for call in order:
-            start = time.perf_counter()
+            start = clock()
             call()
-            measured[call] = time.perf_counter() - start
+            measured[call] = clock() - start
         ta, tb = measured[a] / count_a, measured[b] / count_b
         times_a.append(ta)
         times_b.append(tb)

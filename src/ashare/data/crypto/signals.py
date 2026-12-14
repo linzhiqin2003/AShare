@@ -14,7 +14,7 @@ from ashare.paths import dataset_dir
 from ..store import atomic_json, lock
 from .archive import archive_prefix, read_series
 from .sources import FAPI, PublicClient
-from .storage import RawStore, digest, encoded
+from .storage import RawStore, digest, encoded, file_digest_size, read_verified_parquet
 from .timeutil import HOUR, millis
 
 SIGNAL_DEFINITION = "quarter-signals-v2-design4.18v5.1"
@@ -239,8 +239,8 @@ class SignalDataset:
         ):
             raise ValueError("季度信号元数据与内容版本冲突")
         for ref in value["references"].values():
-            data = (self.root / "signals/raw/objects" / ref["sha256"]).read_bytes()
-            if digest(data) != ref["sha256"]:
+            sha, _ = file_digest_size(self.root / "signals/raw/objects" / ref["sha256"])
+            if sha != ref["sha256"]:
                 raise ValueError("季度原始归档损坏")
         return value
 
@@ -251,9 +251,9 @@ class SignalDataset:
     def read(self, start=None, end=None):
         self.inputs()
         path = self.folder / "hours.parquet"
-        if digest(path.read_bytes()) != self.meta["frame_sha256"]:
-            raise ValueError("季度信号小时表损坏")
-        frame = pl.read_parquet(path)
+        frame = read_verified_parquet(
+            path, self.meta["frame_sha256"], "季度信号小时表损坏"
+        )
         if start is not None:
             frame = frame.filter(pl.col("time") >= millis(start))
         if end is not None:

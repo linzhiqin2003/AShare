@@ -4,6 +4,9 @@ endif
 export PYO3_PYTHON := $(CURDIR)/.venv/bin/python
 export npm_config_cache := $(CURDIR)/.cache/npm
 
+# mk/cli.mk 的安装目录可在命令行覆盖，便于隔离验收。
+CLI_BIN_DIR ?= $(HOME)/.local/bin
+
 # 测试体系各部分的目标分文件放在 mk/ 下。
 -include mk/*.mk
 
