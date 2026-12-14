@@ -471,7 +471,7 @@ class ModelCache:
                 # 证券表读不出或被改过：只判未命中；快照本身完好，不删（下次 prepare 会重写证券表）。
                 return None
             symbols = stored[0]
-            latest = self._latest(key)
+            latest = self._latest(key, keep=lambda name: name == "B")
             if latest is not None:
                 b = latest["B"]
             elif exposure_loader is not None:
@@ -528,7 +528,7 @@ class ModelCache:
             self._submit(target, lambda stream: _savez(stream, exposure))
         self.entries[day] = key
 
-    def _latest(self, key):
+    def _latest(self, key, *, keep=None):
         path = self.directory / ".checkpoint.cache"
         self._wait_for(path)
         if not path.exists():
@@ -537,7 +537,14 @@ class ModelCache:
             with np.load(path, allow_pickle=False) as data:
                 if str(data["key"]) != key:
                     return None
-                return {name: data[name] for name in data.files}
+                # 任一成员损坏仍使整份档案失效。逐个解码，及时释放未请求的数组。
+                values = {}
+                for name in data.files:
+                    value = data[name]
+                    if keep is None or keep(name):
+                        values[name] = value
+                    del value
+                return values
         except _UNREADABLE:
             path.unlink(missing_ok=True)
             return None
@@ -581,13 +588,11 @@ class ModelCache:
         )
 
     def checkpoint(self, key):
-        latest = self._latest(key)
+        latest = self._latest(key, keep=lambda name: name.startswith("rolling_"))
         if latest is None:
             return None
         values = {
-            name.removeprefix("rolling_"): value
-            for name, value in latest.items()
-            if name.startswith("rolling_")
+            name.removeprefix("rolling_"): value for name, value in latest.items()
         }
         return values or None
 

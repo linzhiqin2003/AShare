@@ -244,8 +244,12 @@ class RollingDescriptors:
 
     def checkpoint(self):
         """仅保留递推量和市场收益序列，不复制行情面板。"""
+        return {name: value.copy() for name, value in self._checkpoint_views().items()}
+
+    def _checkpoint_views(self):
+        """暂借递推数组，调用方必须在下次递推前完成复制。"""
         state = {
-            name: getattr(self, name).copy()
+            name: getattr(self, name)
             for name in (
                 "beta_sum",
                 "beta_count",
@@ -263,8 +267,8 @@ class RollingDescriptors:
         }
         state.update(
             day=np.array(self.day),
-            market=self.market[: self.day + 1].copy(),
-            market_valid=self.market_valid[: self.day + 1].copy(),
+            market=self.market[: self.day + 1],
+            market_valid=self.market_valid[: self.day + 1],
         )
         return state
 
