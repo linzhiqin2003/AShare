@@ -115,9 +115,9 @@ class Store:
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.root / "platform.sqlite3", timeout=30)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
         try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
             with db:
                 yield db
         finally:

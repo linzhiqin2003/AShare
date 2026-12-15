@@ -81,11 +81,14 @@ def forward_returns(
             & v[offset + horizon : offset + horizon + usable]
         )
 
-    ret = np.full(p_in.shape, np.nan, dtype=np.float64)
+    # 结果已初始化为 NaN，只在有效位置做除法，尾部和无效格保持原值。
+    ret = out[:usable]
     if ok.any():
-        ratio = np.empty(p_in.shape, dtype=np.float64)
-        ratio[ok] = p_out[ok] / p_in[ok]
-        ret[ok] = np.log(ratio[ok]) if log_return else (ratio[ok] - 1.0)
+        np.divide(p_out, p_in, out=ret, where=ok)
+        if log_return:
+            ret[ok] = np.log(ret[ok])
+        else:
+            np.subtract(ret, 1.0, out=ret, where=ok)
 
     if funding_rate is not None:
         fr = np.asarray(funding_rate, dtype=np.float64)
@@ -93,29 +96,26 @@ def forward_returns(
             raise ValueError(
                 f"funding_rate 形状 {fr.shape} 与价格形状 {arr.shape} 不一致"
             )
-        # 持仓跨越 bar k = t+1 .. t+horizon，用前缀和 O(T) 汇总区间资金费与有效性。
+        # 含当行的前缀和相减，区间仍为 t+1 .. t+horizon。第 0 行参与
+        # 累加以保留浮点顺序，不再另拼一行零前缀。
         fr_bad = ~np.isfinite(fr)
-        fr_clean = np.where(fr_bad, 0.0, fr)
-        zero_row = np.zeros((1,) + arr.shape[1:], dtype=np.float64)
-        csum = np.concatenate([zero_row, np.cumsum(fr_clean, axis=0)], axis=0)
-        bad_csum = np.concatenate(
-            [np.zeros((1,) + arr.shape[1:], dtype=np.int64), np.cumsum(fr_bad, axis=0)],
-            axis=0,
-        )
-        # 索引 t 对应区间 [t + 1, t + horizon] -> csum[t + 1 + horizon] - csum[t + 1]
-        fund_sum = csum[1 + horizon : 1 + horizon + usable] - csum[1 : 1 + usable]
-        fund_bad = (
-            bad_csum[1 + horizon : 1 + horizon + usable] - bad_csum[1 : 1 + usable]
-        ) > 0
+        csum = np.where(fr_bad, 0.0, fr)
+        np.cumsum(csum, axis=0, out=csum)
+        stop = slice(horizon, horizon + usable)
+        fund_sum = csum[stop] - csum[:usable]
+        del csum
+        if fr_bad.any():
+            missing = np.cumsum(fr_bad, axis=0, dtype=np.int64)
+            ok &= missing[stop] == missing[:usable]
+            del missing
         if log_return:
             # 扣除资金费后按 log(max(exp(r) - fund, ...)) 等价近似，若净值非正则置 NaN
             adj = np.exp(ret) - fund_sum
-            valid_adj = ok & (~fund_bad) & (adj > 0.0)
-            ret = np.where(valid_adj, np.log(np.where(valid_adj, adj, 1.0)), np.nan)
+            valid_adj = ok & (adj > 0.0)
+            ret[:] = np.where(valid_adj, np.log(np.where(valid_adj, adj, 1.0)), np.nan)
         else:
-            ret = np.where(ok & (~fund_bad), ret - fund_sum, np.nan)
+            ret[:] = np.where(ok, ret - fund_sum, np.nan)
 
-    out[:usable] = ret
     return out
 
 

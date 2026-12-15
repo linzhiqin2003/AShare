@@ -1,0 +1,14 @@
+{"pair":1,"version":"A","results":[{"name":"fund","calls":28790,"ms":44654.757875,"cpu_ms":38210.466,"rss_bytes":1027801088,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":1,"version":"B","results":[{"name":"fund","calls":14375,"ms":23600.609833,"cpu_ms":24686.581,"rss_bytes":1326186496,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":2,"version":"B","results":[{"name":"fund","calls":14375,"ms":23798.497167,"cpu_ms":25649.888,"rss_bytes":1282441216,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":2,"version":"A","results":[{"name":"fund","calls":28790,"ms":36071.072666,"cpu_ms":38721.049,"rss_bytes":1274068992,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":3,"version":"A","results":[{"name":"fund","calls":28790,"ms":70216.413709,"cpu_ms":37180.268,"rss_bytes":921747456,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":3,"version":"B","results":[{"name":"fund","calls":14375,"ms":61341.507041,"cpu_ms":23243.702,"rss_bytes":1203404800,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":4,"version":"B","results":[{"name":"fund","calls":14375,"ms":22920.286833,"cpu_ms":19147.785,"rss_bytes":1207959552,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":4,"version":"A","results":[{"name":"fund","calls":28790,"ms":45603.674625,"cpu_ms":32581.319,"rss_bytes":1119485952,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":5,"version":"A","results":[{"name":"fund","calls":28790,"ms":40899.783291,"cpu_ms":35528.36,"rss_bytes":921239552,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":5,"version":"B","results":[{"name":"fund","calls":14375,"ms":27360.916166,"cpu_ms":27142.125,"rss_bytes":1481392128,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":6,"version":"B","results":[{"name":"fund","calls":14375,"ms":87039.7015,"cpu_ms":25915.649,"rss_bytes":1168113664,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":6,"version":"A","results":[{"name":"fund","calls":28790,"ms":90774.494042,"cpu_ms":40020.275,"rss_bytes":939343872,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":7,"version":"A","results":[{"name":"fund","calls":28790,"ms":37631.961,"cpu_ms":30494.851,"rss_bytes":1312653312,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
+{"pair":7,"version":"B","results":[{"name":"fund","calls":14375,"ms":16528.279167,"cpu_ms":16058.734,"rss_bytes":1396817920,"sha256":"dad369a42dbb5f0658c79e5923eca5dc6b7f5e676f463168dcb0d03b5439a43a"}]}
