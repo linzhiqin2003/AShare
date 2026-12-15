@@ -61,13 +61,22 @@ def test_industry_values_and_ownership(raw, live):
 def test_selects_directly_from_unsigned_panel(monkeypatch, live):
     raw = np.arange(64 * 256, dtype=np.uint32).reshape(64, 256)
     original = np.where
+    subtract = np.subtract
     seen = []
 
     def capture(condition, source, missing):
         seen.append(np.shares_memory(source, raw))
         return original(condition, source, missing)
 
+    def capture_subtract(source, mask, **kwargs):
+        seen.append(np.shares_memory(source, raw))
+        assert mask.dtype == np.bool_
+        assert np.array_equal(mask, raw == 0)
+        assert kwargs["dtype"] == np.int64
+        return subtract(source, mask, **kwargs)
+
     monkeypatch.setattr(np, "where", capture)
+    monkeypatch.setattr(np, "subtract", capture_subtract)
     out = mapped(raw, live)
     assert out[0, 0] == -1
     assert out[0, 1] == 1
