@@ -69,6 +69,20 @@ def test_construction_failure_unwinds_monitors(tmp_path, resources, monkeypatch,
     assert_released(resources)
 
 
+def test_rollback_error_does_not_hide_initial_failure(tmp_path, resources, monkeypatch):
+    close = api.Backtests.close
+
+    def fail_after_close(self):
+        close(self)
+        raise OSError("close failed")
+
+    monkeypatch.setattr(api.Backtests, "close", fail_after_close)
+    monkeypatch.setattr(app.datastatus, "routes", reject)
+    with pytest.raises(RuntimeError, match="init interrupted"):
+        app.create_app(tmp_path)
+    assert_released(resources)
+
+
 @pytest.mark.parametrize("phase", ["normal", "lifespan", "closing"])
 def test_shutdown_still_closes_store(tmp_path, resources, monkeypatch, phase):
     if phase == "closing":

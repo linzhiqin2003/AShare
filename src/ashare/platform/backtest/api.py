@@ -24,6 +24,7 @@ from ashare.ledger import code_version
 
 from ..benchmarks import Benchmarks
 from ..language import MAX_VARIANTS, parse, suggested_name
+from ..workers import close_after_failure
 from . import settings as config
 from .jobs import Backtests
 
@@ -54,7 +55,7 @@ def router(root, data_root=None, *, idle_seconds=None, default_benchmark=None):
         return _build_router(jobs, data_root, default_benchmark)
     except BaseException:
         # 路由尚未交给应用，关闭回调不会被执行。
-        jobs.close()
+        close_after_failure(jobs)
         raise
 
 
