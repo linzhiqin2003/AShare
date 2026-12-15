@@ -128,9 +128,25 @@ class MarketArrays:
         self.close_cf = reference_prices(self.close, self.cash_div, self.split)
         split = np.where(np.isfinite(self.split), self.split, 1.0)
         # S_t = Π_{u≤t} split_u；第 s 日派现按送转前股数：q_last·S_{s-1}/S_last·div_s。
-        self.split_cum = np.cumprod(split, axis=0)
-        before = np.vstack([np.ones((1, n)), self.split_cum[:-1]])
-        self.div_cum = np.cumsum(before * np.nan_to_num(self.cash_div), axis=0)
+        if (
+            t * n > 131_072
+            and split.shape == (t, n)
+            and split.dtype == np.float64
+            and split.flags.c_contiguous
+            and type(self.cash_div) in (np.ndarray, np.memmap)
+            and self.cash_div.shape == (t, n)
+            and self.cash_div.dtype == np.float64
+            and self.cash_div.flags.c_contiguous
+        ):
+            # where 与 nan_to_num 各自分配私有结果。首日前的送转倍数为 1。
+            self.split_cum = np.cumprod(split, axis=0, out=split)
+            dividend = np.nan_to_num(np.asarray(self.cash_div))
+            np.multiply(split[:-1], dividend[1:], out=dividend[1:])
+            self.div_cum = np.cumsum(dividend, axis=0, out=dividend)
+        else:
+            self.split_cum = np.cumprod(split, axis=0)
+            before = np.vstack([np.ones((1, n)), self.split_cum[:-1]])
+            self.div_cum = np.cumsum(before * np.nan_to_num(self.cash_div), axis=0)
         d = np.asarray(self.delist, bool)
         first = np.where(d.any(axis=0), d.argmax(axis=0), t)
         self.first_delist = first
@@ -919,8 +935,14 @@ def _liquidation(days, rows, panel, aum, cap, window):
     此前 window 日没有成交额的持仓（长期停牌）卖不出去，单列为 `share_no_volume`，
     其余各列只在有成交额的持仓上算。"""
     amount = panel_field(panel, "amount")
-    x = np.where(np.isfinite(amount), amount, 0.0)
-    c = np.vstack([np.zeros((1, x.shape[1])), np.cumsum(x, axis=0)])
+    if amount.ndim == 2 and amount.size > 131_072 and amount.flags.c_contiguous:
+        # 保留原来的零首行，累计仍从第一条输入开始。
+        c = np.zeros((len(amount) + 1, amount.shape[1]))
+        np.copyto(c[1:], amount, where=np.isfinite(amount))
+        np.cumsum(c[1:], axis=0, out=c[1:])
+    else:
+        x = np.where(np.isfinite(amount), amount, 0.0)
+        c = np.vstack([np.zeros((1, x.shape[1])), np.cumsum(x, axis=0)])
     out = []
     for size in aum:
         weighted, worst, within1, within5, stuck = [], [], [], [], []
