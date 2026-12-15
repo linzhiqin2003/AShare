@@ -1013,6 +1013,8 @@ REFERENCES = {"my_range": my_range}
 
 **组合优化 `ashare.portfolio`**：不自己写求解器。实测后的默认路径（`backend="auto"`）是把问题换成标准锥形式、直接调 Clarabel 的 Python 接口，同结构的问题复用；Clarabel 报数值失败时退到 cvxpy + Clarabel 重解。`backend="rust"` 走 `portopt`（Rust 里调 Clarabel，可批量并行），`backend="osqp"` 和 `backend="cvxpy_*"` 留作对照和参考实现，不在默认路径上。
 
+平台回测、模拟盘和外部权重导入只需要信号日上的稀疏数组。它们和 `ashare.portfolio` 共用 `ashare._targets` 的选股、舍入修正与权重校验，直接交给成交日转换或读取列与权重，不初始化优化器。组合包仍返回原来的 `SparseTargets`，显式优化及后备求解在导入组合包时准备好依赖。
+
 - 接真实面板：`ashare.risk.from_panel(data, start=...)` 返回交给 `model_series` 的 `(source, config)`（见 6.1）。`PortfolioProblem` 的 `industry_factors`、`style_factors` 可以给因子列号，也可以给因子名（`"industry_银行"`、`"size"`，可混用），风格因子名的全集是 `ashare.risk.STYLE_NAMES`。
 
 - 目标：预期收益 − 风险厌恶 × 主动风险 − 交易成本。
