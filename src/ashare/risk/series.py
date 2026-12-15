@@ -454,18 +454,22 @@ def _iterate(
     batch_stop = 0
     industry_stop = len(c.industry_codes) + 2
     history_f, history_bias = [], []
-    # 残差历史放在预分配的双份环形缓冲里，窗口是连续视图（不再每天拼 48 MB 新数组）。
-    residual_window = ResidualWindow(len(source.symbols), c.history)
-    # 特质方差分块累加；从头算模式下为 None，与旧实现同一路径。
-    moments = (
-        SpecificMoments(len(source.symbols), c, residual_window)
-        if c.specific_incremental
-        else None
-    )
     previous = None
     previous_key = None
     keys = [hashlib.sha256(params.encode() + p).hexdigest() for p in prefixes]
     first, miss, preloaded = _plan(cache, keys, start, end, c.history)
+    # 全部命中时只需接收当前残差，保留原有形状检查。如果快照在读取时损坏，
+    # 下方会重新计划并重建完整窗口，不会沿用这段历史估计方差。
+    cached_only = miss == end
+    capacity = 1 if cached_only else c.history
+    residual_window = ResidualWindow(
+        len(source.symbols), capacity, max_rows=end - first
+    )
+    moments = (
+        SpecificMoments(len(source.symbols), c, residual_window)
+        if c.specific_incremental and not cached_only
+        else None
+    )
     for day in range(first, end):
         prefix = prefixes[day]
         key = keys[day]
@@ -650,7 +654,7 @@ def _iterate(
                 residual_window.push(day, state["residual"])
         history_f.append(state["f"])
         history_bias.append(state["bias"])
-        if len(history_f) > c.history:
+        if len(history_f) > capacity:
             history_f.pop(0)
             history_bias.pop(0)
         previous = model, state
