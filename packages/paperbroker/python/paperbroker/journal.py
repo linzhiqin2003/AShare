@@ -25,6 +25,13 @@ def canonical(value: Any) -> bytes:
     ).encode()
 
 
+def _snapshot_record(payload: dict[str, Any]) -> tuple[bytes, str]:
+    """Use the exact v3 payload bytes for both the checksum and the file."""
+    raw = canonical(payload)
+    expected = hashlib.sha256(raw).hexdigest()
+    return b'{"payload":%s,"sha256":"%s"}' % (raw, expected.encode()), expected
+
+
 def sync_file(fd: int) -> None:
     """Flush through the device cache on macOS; propagate unsupported-drive errors."""
     os.fsync(fd)
@@ -357,20 +364,21 @@ class Journal:
             "state": self.broker._core.dump(),
         }
         path = self.directory / f"state-{self.sequence:012d}.json"
-        durable_write(
-            path,
-            canonical(
-                {
-                    "payload": payload,
-                    "sha256": hashlib.sha256(canonical(payload)).hexdigest(),
-                }
-            ),
-        )
-        # Validate the published snapshot before retiring any previous recovery point.
+        data, expected = _snapshot_record(payload)
+        del payload
+        durable_write(path, data)
+        del data
+        # A stale checkpoint can be internally consistent. Check the requested
+        # digest as well as the round trip before retiring any recovery point.
         loaded = json.loads(path.read_bytes())
-        if hashlib.sha256(canonical(loaded["payload"])).hexdigest() != loaded["sha256"]:
+        if (
+            loaded["sha256"] != expected
+            or hashlib.sha256(canonical(loaded["payload"])).hexdigest() != expected
+        ):
             raise ValueError("published snapshot checksum mismatch")
-        BrokerCore.restore(loaded["payload"]["state"])
+        state = loaded["payload"]["state"]
+        del loaded
+        BrokerCore.restore(state)
         paths = sorted(self.directory.glob("state-*.json"), reverse=True)
         for old in paths[self.broker.snapshot_retention :]:
             old.unlink()
