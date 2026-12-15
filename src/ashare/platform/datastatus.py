@@ -191,34 +191,50 @@ def _read_json(path):
         return None
 
 
-def field_stats(array, name, dates, listed):
+def _coverage_axes(dates, listed):
+    universe = listed.sum(axis=1)
+    months = np.array([str(d)[:6] for d in dates])
+    starts = np.flatnonzero(np.r_[True, months[1:] != months[:-1]])
+    return universe, months, starts
+
+
+def field_stats(array, name, dates, listed, *, _axes=None):
     """一个面板字段的覆盖与最新分布。``listed`` 是同形状的上市掩码。
 
     覆盖率 = 当天在上市股票中有值的比例；浮点以有限值为有值，``ZERO_MISSING`` 的整数以非零为有值，
     其余布尔、整数字段没有缺失值。分布只取最新一天上市且有值的股票。
     """
     rows = array.shape[0]
-    counts = np.zeros(rows, dtype=np.int64)
     kind = array.dtype.kind
     latest = None
-    for start in range(0, rows, 256):
-        block = np.asarray(array[start : start + 256])
-        mask = listed[start : start + 256]
-        if kind == "f":
-            present = np.isfinite(block) & mask
-        elif name in ZERO_MISSING:
-            present = (block != 0) & mask
-        else:
-            present = mask
-        counts[start : start + len(block)] = present.sum(axis=1)
-        if start + len(block) == rows:
-            latest = (block[-1], present[-1])
-    universe = listed.sum(axis=1)
+    shared = _axes is not None and array.shape == listed.shape
+    if shared and kind != "f" and name not in ZERO_MISSING:
+        # 没有缺值的字段只在末日分布中需要取值。
+        counts = _axes[0]
+        if rows:
+            latest = (np.asarray(array[-1]), listed[-1])
+    else:
+        counts = np.zeros(rows, dtype=np.int64)
+        for start in range(0, rows, 256):
+            block = np.asarray(array[start : start + 256])
+            mask = listed[start : start + 256]
+            if kind == "f" or name in ZERO_MISSING:
+                present = np.isfinite(block) if kind == "f" else block != 0
+                if shared:
+                    # 仅修改当前块新建的布尔数组，不改动共享的上市掩码。
+                    present &= mask
+                else:
+                    present = present & mask
+            else:
+                present = mask
+            counts[start : start + len(block)] = present.sum(axis=1)
+            if start + len(block) == rows:
+                latest = (block[-1], present[-1])
+            del present
+    universe, months, starts = _axes if shared else _coverage_axes(dates, listed)
     with np.errstate(invalid="ignore", divide="ignore"):
         coverage = np.where(universe > 0, counts / np.maximum(universe, 1), np.nan)
     first = np.flatnonzero(counts > 0)
-    months = np.array([str(d)[:6] for d in dates])
-    starts = np.flatnonzero(np.r_[True, months[1:] != months[:-1]])
     monthly = []
     for begin, end in zip(starts, np.r_[starts[1:], rows], strict=True):
         part = coverage[begin:end]
@@ -651,9 +667,15 @@ class DataStatus:
                 shape = np.load(path / f"{names[0]}.npy", mmap_mode="r").shape
                 listed = np.ones(shape, dtype=bool)
 
+            axes = (
+                _coverage_axes(dates, listed)
+                if len(names) > 1 and listed.ndim == 2
+                else None
+            )
+
             def one(name):
                 array = np.load(path / f"{name}.npy", mmap_mode="r")
-                return field_stats(array, name, dates, listed)
+                return field_stats(array, name, dates, listed, _axes=axes)
 
             with ThreadPoolExecutor(
                 max_workers=4, thread_name_prefix="fieldstats"
