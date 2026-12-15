@@ -7,6 +7,7 @@ from enum import IntEnum
 import numpy as np
 from numpy.typing import ArrayLike
 
+from .. import _core
 from ..models import BoolArray, FloatArray, IntArray
 
 # Half-cent absolute tolerance, including the boundary.
@@ -20,6 +21,26 @@ class Board(IntEnum):
     BSE = 3
 
 
+def _native_permissions(p, up, down, stop, high=None, low=None):
+    arrays = (p, up, down, stop) if high is None else (p, up, down, stop, high, low)
+    if not all(a.flags.c_contiguous and a.flags.aligned for a in arrays):
+        return None
+    buy = np.zeros(p.shape, dtype=np.bool_)
+    sell = np.zeros(p.shape, dtype=np.bool_)
+    span = None if high is None else (high.ravel(), low.ravel())
+    if _core.fill_permissions(
+        p.ravel(),
+        up.ravel(),
+        down.ravel(),
+        stop.view(np.uint8).ravel(),
+        (buy.view(np.uint8).ravel(), sell.view(np.uint8).ravel()),
+        PRICE_TOL,
+        span,
+    ):
+        return buy, sell
+    return None
+
+
 def price_permissions(exec_price, up_limit, down_limit, suspended):
     """Directional price limits and suspensions, without intraday range rules."""
     p, up, down = [
@@ -28,6 +49,10 @@ def price_permissions(exec_price, up_limit, down_limit, suspended):
     stop = np.asarray(suspended, dtype=np.bool_)
     if any(x.shape != p.shape for x in (up, down, stop)):
         raise ValueError("price_permissions: all inputs must have the same shape")
+    if p.size > 131_072:
+        masks = _native_permissions(p, up, down, stop)
+        if masks is not None:
+            return masks
     valid = np.isfinite(p) & (p > 0) & ~stop
     at_up = np.isfinite(up) & (p >= up - PRICE_TOL)
     at_down = np.isfinite(down) & (p <= down + PRICE_TOL)
@@ -49,6 +74,10 @@ def tradability(
     stop = np.asarray(suspended, dtype=np.bool_)
     if any(x.shape != p.shape for x in (h, lo, up, down, stop)):
         raise ValueError("tradability: all inputs must have the same shape")
+    if p.size > 131_072:
+        masks = _native_permissions(p, up, down, stop, h, lo)
+        if masks is not None:
+            return masks
     buy, sell = price_permissions(p, up, down, stop)
     one_price = np.isfinite(h) & np.isfinite(lo) & (np.abs(h - lo) <= PRICE_TOL)
     locked_up = one_price & np.isfinite(up) & (h >= up - PRICE_TOL)
