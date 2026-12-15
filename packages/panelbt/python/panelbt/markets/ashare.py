@@ -21,7 +21,7 @@ class Board(IntEnum):
 
 
 # Bound temporary price differences, thresholds and masks independently of history.
-_PERMISSION_BLOCK = 65536
+_PERMISSION_BLOCK = 262_144
 
 
 def _permission_blocks(p, up, down, stop, high=None, low=None):
@@ -32,23 +32,29 @@ def _permission_blocks(p, up, down, stop, high=None, low=None):
     buy = np.empty(shape, dtype=np.bool_)
     sell = np.empty(shape, dtype=np.bool_)
     buy_view, sell_view = buy.ravel(), sell.ravel()
+    scratch = np.empty(_PERMISSION_BLOCK)
     for first in range(0, p.size, _PERMISSION_BLOCK):
         pos = slice(first, first + _PERMISSION_BLOCK)
         price = p[pos]
+        tmp = scratch[: len(price)]
         valid = np.isfinite(price) & (price > 0) & ~stop[pos]
-        upper = up[pos] - PRICE_TOL
-        lower = down[pos] + PRICE_TOL
-        at_up = price >= upper
-        at_down = price <= lower
         if high is not None:
             h, lo = high[pos], low[pos]
-            one_price = np.isfinite(h) & np.isfinite(lo) & (np.abs(h - lo) <= PRICE_TOL)
-            at_up |= one_price & (h >= upper)
-            at_down |= one_price & (lo <= lower)
-        # A missing limit disables both price tests in that direction only.
+            spread = np.subtract(h, lo, out=tmp)
+            np.abs(spread, out=spread)
+            one_price = np.isfinite(h) & np.isfinite(lo) & (spread <= PRICE_TOL)
+        # Once one_price is available the buffer can hold each price boundary in turn.
+        limit = np.subtract(up[pos], PRICE_TOL, out=tmp)
+        at_up = price >= limit
+        if high is not None:
+            at_up |= one_price & (h >= limit)
         at_up &= np.isfinite(up[pos])
-        at_down &= np.isfinite(down[pos])
         np.logical_and(valid, ~at_up, out=buy_view[pos])
+        limit = np.add(down[pos], PRICE_TOL, out=tmp)
+        at_down = price <= limit
+        if high is not None:
+            at_down |= one_price & (lo <= limit)
+        at_down &= np.isfinite(down[pos])
         np.logical_and(valid, ~at_down, out=sell_view[pos])
     return buy, sell
 

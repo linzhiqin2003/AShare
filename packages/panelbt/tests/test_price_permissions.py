@@ -16,7 +16,9 @@ def reference(p, h, lo, up, down, stop):
 
 
 @pytest.mark.parametrize("order", ["C", "F", "mixed"])
-@pytest.mark.parametrize("shape", [(32, 8), (32, 4096), (257, 521), (5, 17, 3527)])
+@pytest.mark.parametrize(
+    "shape", [(32, 8), (32, 4096), (257, 521), (5, 17, 3527), (133, 4097)]
+)
 def test_price_permissions_match_unblocked_formulas(shape, order):
     rng = np.random.default_rng(138)
     data = [
@@ -41,16 +43,17 @@ def test_price_permissions_match_unblocked_formulas(shape, order):
             assert a.tobytes() == b.tobytes()
 
 
-def test_half_cent_boundaries_and_unavailable_sides():
-    n = 2 * 65536 + 7
+@pytest.mark.parametrize("block", [65536, 262144])
+def test_half_cent_boundaries_and_unavailable_sides(block):
+    n = 2 * block + 7
     p = np.full(n, 10.0)
     up, down = np.full(n, 11.0), np.full(n, 9.0)
     h, lo = np.full(n, 10.5), np.full(n, 9.5)
     stop = np.zeros(n, bool)
-    p[65534] = np.nextafter(11.0 - PRICE_TOL, 0)
-    p[65535] = 11.0 - PRICE_TOL
-    p[65536] = 9.0 + PRICE_TOL
-    p[65537] = np.nextafter(9.0 + PRICE_TOL, 10)
+    p[block - 2] = np.nextafter(11.0 - PRICE_TOL, 0)
+    p[block - 1] = 11.0 - PRICE_TOL
+    p[block] = 9.0 + PRICE_TOL
+    p[block + 1] = np.nextafter(9.0 + PRICE_TOL, 10)
     h[-7] = lo[-7] = 11
     h[-6] = lo[-6] = 9
     h[-5] = lo[-5] = 11
@@ -60,8 +63,8 @@ def test_half_cent_boundaries_and_unavailable_sides():
     stop[-3] = True
     p[-2:] = [np.nan, -np.inf]
     buy, sell = tradability(p, h, lo, up, down, stop)
-    assert buy[65534:65538].tolist() == [True, False, True, True]
-    assert sell[65534:65538].tolist() == [True, True, False, True]
+    assert buy[block - 2 : block + 2].tolist() == [True, False, True, True]
+    assert sell[block - 2 : block + 2].tolist() == [True, True, False, True]
     assert buy[-7:].tolist() == [False, True, True, True, False, False, False]
     assert sell[-7:].tolist() == [True, False, True, True, False, False, False]
 
