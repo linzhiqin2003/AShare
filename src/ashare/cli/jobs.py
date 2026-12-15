@@ -148,32 +148,32 @@ def execute(args, handler):
     args.priority = (
         lower_priority() if not args.foreground else {"nice": False, "qos": False}
     )
-    stop = threading.Event()
-
-    def heartbeat():
-        while not stop.wait(0.2):
-            if _cancelled(key):
-                _thread.interrupt_main()
-                return
-            with connect(True) as db:
-                db.execute(
-                    "UPDATE cli_jobs SET updated=? WHERE id=?", (time.time(), key)
-                )
-
-    watcher = None
     with connect(True) as db:
         db.execute(
             "INSERT INTO cli_jobs (id,command,status,created,updated,pid) VALUES (?,?,?,?,?,?)",
             (key, args.command, "queued", stamp, stamp, os.getpid()),
         )
+    watcher = stop = None
     try:
-        stream = getattr(args, "progress_stream", sys.__stderr__)
-        event = {"schema": SCHEMA, "event": "job", "id": key, "status": "queued"}
         print(
-            dumps(event) if args.json else f"任务 {key}，等待计算槽位",
-            file=stream,
+            dumps({"schema": SCHEMA, "event": "job", "id": key, "status": "queued"})
+            if args.json
+            else f"任务 {key}，等待计算槽位",
+            file=getattr(args, "progress_stream", sys.__stderr__),
             flush=True,
         )
+        stop = threading.Event()
+
+        def heartbeat():
+            while not stop.wait(0.2):
+                if _cancelled(key):
+                    _thread.interrupt_main()
+                    return
+                with connect(True) as db:
+                    db.execute(
+                        "UPDATE cli_jobs SET updated=? WHERE id=?", (time.time(), key)
+                    )
+
         watcher = threading.Thread(target=heartbeat, daemon=True)
         watcher.start()
         with (result_root() / ".cli-compute.lock").open("a") as handle:
@@ -206,7 +206,8 @@ def execute(args, handler):
         )
         raise
     finally:
-        stop.set()
+        if stop is not None:
+            stop.set()
         # 构造或启动失败时没有线程可等待，也不能让 join 覆盖原来的异常。
         if watcher is not None and watcher.ident is not None:
             watcher.join(timeout=2)

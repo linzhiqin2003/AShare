@@ -16,7 +16,9 @@ def options():
     )
 
 
-@pytest.mark.parametrize("phase", ["progress", "construct", "start", "interrupt"])
+@pytest.mark.parametrize(
+    "phase", ["progress", "event", "construct", "start", "interrupt"]
+)
 def test_failed_start_releases_queue(tmp_path, monkeypatch, phase):
     monkeypatch.setattr(jobs, "result_root", lambda: tmp_path)
     args = options()
@@ -25,6 +27,7 @@ def test_failed_start_releases_queue(tmp_path, monkeypatch, phase):
     error = {
         "progress": BrokenPipeError("closed"),
         "construct": RuntimeError("constructor failed"),
+        "event": RuntimeError("stop event failed"),
         "start": RuntimeError("cannot launch"),
         "interrupt": KeyboardInterrupt(),
     }[phase]
@@ -45,8 +48,9 @@ def test_failed_start_releases_queue(tmp_path, monkeypatch, phase):
             if phase == "progress":
                 fault.setattr(args.progress_stream, "write", reject)
             factory = reject if phase == "construct" else FaultThread
+            event = reject if phase == "event" else lambda: stop
             fault.setattr(
-                jobs, "threading", SimpleNamespace(Thread=factory, Event=lambda: stop)
+                jobs, "threading", SimpleNamespace(Thread=factory, Event=event)
             )
             with pytest.raises(type(error)) as exc:
                 jobs.execute(args, invoked.append)
