@@ -75,3 +75,55 @@ def test_same_size_different_shape_still_raises():
         tradability(a, a, a.T, a, a, a)
     with pytest.raises(ValueError, match="price_permissions: all inputs"):
         price_permissions(a, a, a.T, a)
+
+
+def test_permission_floating_point_exceptions_are_preserved():
+    p = np.full(140_000, 10.0)
+    lo, hi = p.copy(), p.copy()
+    stop = np.zeros(len(p), dtype=bool)
+    hi[-1], lo[-1] = np.finfo(float).max, -np.finfo(float).max
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+        tradability(p, hi, lo, p, p, stop)
+    hi[-1] = lo[-1] = np.inf
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError):
+        tradability(p, hi, lo, p, p, stop)
+    upper = p.copy()
+    upper.view(np.uint64)[-1] = 0x7FF0000000000001
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError):
+        price_permissions(p, upper, p, stop)
+
+
+@pytest.mark.parametrize("aligned", [True, False])
+def test_noncanonical_stop_bytes_and_unaligned_inputs(aligned):
+    n = 140_000
+    raw = np.arange(n, dtype=np.uint8)
+    stop = raw.view(np.bool_)
+    buf = np.zeros(8 * n + 1, np.uint8)
+    p = np.ndarray((n,), dtype=float, buffer=buf, offset=0 if aligned else 1)
+    p.fill(10.0)
+    p.flags.writeable = raw.flags.writeable = False
+    stop.flags.writeable = False
+    for buy, sell in (
+        price_permissions(p, p + 1, p - 1, stop),
+        tradability(p, p, p, p + 1, p - 1, stop),
+    ):
+        assert buy.tobytes() == (raw == 0).tobytes()
+        assert sell.tobytes() == (raw == 0).tobytes()
+
+
+def test_permission_writer_rejects_wrong_lengths_before_writing():
+    from panelbt import _core
+
+    p = np.full(23, 10.0)
+    stop = np.zeros(23, dtype=np.uint8)
+    for length in (22, 24):
+        for field in range(8):
+            args = [p, p, p, stop, stop.copy(), stop.copy(), p, p]
+            args[field] = np.zeros(length, args[field].dtype)
+            args[4].fill(7)
+            args[5].fill(7)
+            with pytest.raises(ValueError, match="permission length mismatch"):
+                _core.fill_permissions(
+                    *args[:4], tuple(args[4:6]), PRICE_TOL, tuple(args[6:])
+                )
+            assert np.all(args[4] == 7) and np.all(args[5] == 7)
