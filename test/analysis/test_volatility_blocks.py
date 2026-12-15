@@ -65,3 +65,27 @@ def test_large_history_does_not_accumulate_whole_panels(monkeypatch):
     vol = volatility(None, 20, r)
     assert np.isnan(vol[:20]).all() and (vol[20:] == 0).all()
     assert calls and max(calls) <= 131_072
+
+
+@pytest.mark.parametrize("policy", ["raise", "warn", "ignore"])
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [(1e190, 1e308), (1e190, 1e190), (1e-180, 1e-180), (1e154, 1e154)],
+)
+def test_extremes_preserve_warning_counts_and_first_exception(policy, left, right):
+    wide = np.ones((270, 1091))
+    wide[:, :2] = left
+    wide[:, -1] = right
+
+    def observe(r):
+        with warnings.catch_warnings(record=True) as notes, np.errstate(all=policy):
+            warnings.simplefilter("always")
+            try:
+                v = volatility(None, 20, r)
+                result = v[:, [0, -1]].tobytes()
+            except FloatingPointError as exc:
+                result = (type(exc), str(exc))
+        return result, [(w.category, str(w.message)) for w in notes]
+
+    # 同一对极端列在窄面板中按原来的整表顺序计算。
+    assert observe(wide) == observe(wide[:, [0, -1]].copy())

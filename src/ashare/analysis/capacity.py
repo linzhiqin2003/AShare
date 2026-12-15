@@ -94,10 +94,17 @@ def volatility(panel, window=20, returns=None):
     ):
         out = np.full((t, n), np.nan)
         width = max(1, _VOLATILITY_CELLS // t)
-        for first in range(0, n, width):
-            cols = slice(first, first + width)
-            out[window:, cols] = _volatility_block(r[:, cols], window)
-        return out
+        try:
+            # 不逐块触发调用者的错误策略。极端值可能让某列平方溢出
+            # 先于另一列累加溢出，此时按整表顺序重新计算一次。
+            with np.errstate(all="raise"):
+                for first in range(0, n, width):
+                    cols = slice(first, first + width)
+                    out[window:, cols] = _volatility_block(r[:, cols], window)
+        except FloatingPointError:
+            del out
+        else:
+            return out
 
     x = np.where(np.isfinite(r), r, 0.0)
     m = np.isfinite(r).astype(float)
