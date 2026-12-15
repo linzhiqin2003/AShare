@@ -3,12 +3,12 @@ use super::{Panel, correlation};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
-fn order(
+fn sorted_columns(
     pan: Panel<'_>,
     t: usize,
     pairs: &mut Vec<(u64, usize)>,
     radix: &mut Vec<(u64, usize)>,
-) -> Vec<usize> {
+) {
     pairs.clear();
     pairs.extend(
         (0..pan.n)
@@ -16,29 +16,49 @@ fn order(
             .map(|j| (super::order_key(pan.x[t * pan.n + j]), j)),
     );
     super::radix_sort_pairs(pairs, radix);
-    pairs.iter().map(|&(_, j)| j).collect()
 }
-fn labels(
-    pan: Panel<'_>,
-    t: usize,
-    q: usize,
-    pairs: &mut Vec<(u64, usize)>,
-    radix: &mut Vec<(u64, usize)>,
-) -> Vec<usize> {
-    pairs.clear();
-    pairs.extend(
-        (0..pan.n)
-            .filter(|&j| pan.x(t * pan.n + j).is_finite())
-            .map(|j| (super::order_key(pan.x[t * pan.n + j]), j)),
-    );
-    super::radix_sort_pairs(pairs, radix);
-    let mut labels = vec![usize::MAX; pan.n];
-    let count = pairs.len();
-    for (i, &(_, j)) in pairs.iter().enumerate() {
-        labels[j] = i * q / count;
+
+// The common columns are already in the order used by the IC kernel.
+fn direct_autocorr(pan: Panel<'_>, start: usize, dest: &mut [f64], periods: usize, rank: bool) {
+    let mut x = Vec::with_capacity(pan.n);
+    let capacity = if rank { pan.n } else { 0 };
+    let (mut pairs, mut radix) = (Vec::with_capacity(capacity), Vec::with_capacity(capacity));
+    if periods == 0 {
+        for (offset, z) in dest.iter_mut().enumerate() {
+            let first = (start + offset) * pan.n;
+            x.clear();
+            x.extend(
+                (first..first + pan.n)
+                    .map(|j| pan.x(j))
+                    .filter(|v| v.is_finite()),
+            );
+            if rank {
+                super::rank_in_place(&mut x, &mut pairs, &mut radix, false);
+            }
+            *z = correlation(&x, &x);
+        }
+        return;
     }
-    labels
+    let mut y = Vec::with_capacity(pan.n);
+    for (offset, z) in dest.iter_mut().enumerate() {
+        let first = (start + offset) * pan.n;
+        let old = first - periods * pan.n;
+        x.clear();
+        y.clear();
+        for j in 0..pan.n {
+            if pan.x(first + j).is_finite() && pan.x(old + j).is_finite() {
+                x.push(pan.x[first + j]);
+                y.push(pan.x[old + j]);
+            }
+        }
+        if rank {
+            super::rank_in_place(&mut x, &mut pairs, &mut radix, false);
+            super::rank_in_place(&mut y, &mut pairs, &mut radix, false);
+        }
+        *z = correlation(&x, &y);
+    }
 }
+
 fn rank_subset(pan: Panel<'_>, t: usize, order: &[usize], common: &[bool], out: &mut [f64]) {
     let mut start = 0;
     let mut preceding = 0;
@@ -62,125 +82,130 @@ fn rank_subset(pan: Panel<'_>, t: usize, order: &[usize], common: &[bool], out: 
 
 pub fn autocorr(pan: Panel<'_>, periods: usize, rank: bool) -> Vec<f64> {
     let mut out = vec![f64::NAN; pan.t];
-    if pan.t == 0 || pan.n == 0 || periods >= pan.t {
+    if pan.n == 0 || periods >= pan.t {
         return out;
     }
-    let chunk = pan.t.div_ceil(rayon::current_num_threads());
-    out.par_chunks_mut(chunk)
+    let chunk = (pan.t - periods).div_ceil(rayon::current_num_threads());
+    out[periods..]
+        .par_chunks_mut(chunk)
         .enumerate()
         .for_each(|(block, dest)| {
-            let start = block * chunk;
-            let cached = rank && periods > 0 && periods <= 32.min(chunk);
+            let start = periods + block * chunk;
+            if !rank || periods == 0 || periods > 32 || periods >= dest.len() {
+                direct_autocorr(pan, start, dest, periods, rank);
+                return;
+            }
             let mut pairs = Vec::with_capacity(pan.n);
             let mut radix = Vec::with_capacity(pan.n);
-            let mut orders = VecDeque::new();
-            if cached {
-                for t in start.saturating_sub(periods)..start {
-                    orders.push_back(order(pan, t, &mut pairs, &mut radix));
-                }
-            }
+            let mut order = |day| {
+                sorted_columns(pan, day, &mut pairs, &mut radix);
+                pairs.iter().map(|&(_, j)| j).collect::<Vec<_>>()
+            };
+            let mut history: VecDeque<_> = (start - periods..start).map(&mut order).collect();
             let mut common = vec![false; pan.n];
-            let (mut rx, mut ry) = (vec![0.; pan.n], vec![0.; pan.n]);
-            let (mut x, mut y) = (Vec::with_capacity(pan.n), Vec::with_capacity(pan.n));
+            let (mut x, mut y) = (vec![0.; pan.n], vec![0.; pan.n]);
             for (offset, z) in dest.iter_mut().enumerate() {
                 let t = start + offset;
-                let now = if rank {
-                    order(pan, t, &mut pairs, &mut radix)
-                } else {
-                    Vec::new()
-                };
-                if t >= periods {
-                    let old = t - periods;
-                    for (j, c) in common.iter_mut().enumerate() {
-                        *c = pan.x(t * pan.n + j).is_finite() && pan.x(old * pan.n + j).is_finite();
-                    }
-                    if rank {
-                        let previous;
-                        let order_old = if periods == 0 {
-                            &now
-                        } else if cached {
-                            orders.front().unwrap()
-                        } else {
-                            previous = order(pan, old, &mut pairs, &mut radix);
-                            &previous
-                        };
-                        rank_subset(pan, t, &now, &common, &mut rx);
-                        rank_subset(pan, old, order_old, &common, &mut ry);
-                    }
-                    x.clear();
-                    y.clear();
-                    for (j, &c) in common.iter().enumerate() {
-                        if c {
-                            x.push(if rank { rx[j] } else { pan.x[t * pan.n + j] });
-                            y.push(if rank { ry[j] } else { pan.x[old * pan.n + j] });
-                        }
-                    }
-                    *z = correlation(&x, &y);
+                let old = t - periods;
+                let now = order(t);
+                for (j, c) in common.iter_mut().enumerate() {
+                    *c = pan.x(t * pan.n + j).is_finite() && pan.x(old * pan.n + j).is_finite();
                 }
-                if cached {
-                    if orders.len() == periods {
-                        orders.pop_front();
+                rank_subset(pan, t, &now, &common, &mut x);
+                rank_subset(pan, old, &history.pop_front().unwrap(), &common, &mut y);
+                // Compact in place. The destination cannot pass an unread column.
+                let mut count = 0;
+                for (j, &valid) in common.iter().enumerate() {
+                    if valid {
+                        x[count] = x[j];
+                        y[count] = y[j];
+                        count += 1;
                     }
-                    orders.push_back(now);
                 }
+                *z = correlation(&x[..count], &y[..count]);
+                history.push_back(now);
             }
         });
     out
 }
 
+// Sorted position i belongs to floor(i*q/n). Inverting the formula puts
+// the start of group g at ceil(g*n/q), with ties still in column order.
+fn visit_groups(pairs: &[(u64, usize)], q: usize, mut visit: impl FnMut(usize, &[(u64, usize)])) {
+    let n = pairs.len();
+    if n < q {
+        // Each occupied group has just one member.
+        for (i, pair) in pairs.iter().enumerate() {
+            visit(i * q / n, std::slice::from_ref(pair));
+        }
+        return;
+    }
+    let mut start = 0;
+    for g in 1..q {
+        // g*n <= (n-1)*q, so the numerator is bounded by the original one.
+        let end = (g * n).div_ceil(q);
+        visit(g - 1, &pairs[start..end]);
+        start = end;
+    }
+    visit(q - 1, &pairs[start..]);
+}
+
 pub fn turnover(pan: Panel<'_>, q: usize, periods: usize) -> Vec<f64> {
     let mut out = vec![f64::NAN; pan.t * q];
-    if pan.t == 0 || pan.n == 0 || periods >= pan.t {
+    if pan.n == 0 || periods >= pan.t {
         return out;
     }
-    let chunk = pan.t.div_ceil(rayon::current_num_threads());
-    out.par_chunks_mut(chunk * q)
-        .enumerate()
-        .for_each(|(block, rows)| {
-            let start = block * chunk;
-            let cached = periods > 0 && periods <= 32.min(chunk);
-            let mut pairs = Vec::with_capacity(pan.n);
-            let mut radix = Vec::with_capacity(pan.n);
-            let mut past = VecDeque::new();
-            if cached {
-                for t in start.saturating_sub(periods)..start {
-                    past.push_back(labels(pan, t, q, &mut pairs, &mut radix));
+    if periods == 0 {
+        out.par_chunks_mut(q).enumerate().for_each(|(t, row)| {
+            // Each occupied group is identical to itself. Empty groups stay NaN.
+            let count = (0..pan.n)
+                .filter(|&j| pan.x(t * pan.n + j).is_finite())
+                .count();
+            if count >= q {
+                row.fill(0.);
+            } else {
+                for i in 0..count {
+                    row[i * q / count] = 0.;
                 }
             }
-            let (mut count, mut retained) = (vec![0usize; q], vec![0usize; q]);
+        });
+        return out;
+    }
+    let chunk = (pan.t - periods).div_ceil(rayon::current_num_threads());
+    out[periods * q..]
+        .par_chunks_mut(chunk * q)
+        .enumerate()
+        .for_each(|(block, rows)| {
+            let start = periods + block * chunk;
+            let cached = periods <= 32 && periods < rows.len() / q;
+            let slots = if cached { periods } else { 1 };
+            // Keep each request to one row, even for wide panels and long lags.
+            let mut history: Vec<_> = (0..slots).map(|_| vec![usize::MAX; pan.n]).collect();
+            let mut pairs = Vec::with_capacity(pan.n);
+            let mut radix = Vec::with_capacity(pan.n);
             for (offset, row) in rows.chunks_mut(q).enumerate() {
                 let t = start + offset;
-                let now = labels(pan, t, q, &mut pairs, &mut radix);
-                if t >= periods {
-                    let previous;
-                    let old = if periods == 0 {
-                        &now
-                    } else if cached {
-                        past.front().unwrap()
-                    } else {
-                        previous = labels(pan, t - periods, q, &mut pairs, &mut radix);
-                        &previous
-                    };
-                    count.fill(0);
-                    retained.fill(0);
-                    for (j, &g) in now.iter().enumerate() {
-                        if g != usize::MAX {
-                            count[g] += 1;
-                            retained[g] += usize::from(old[j] == g);
+                let old = t - periods;
+                let labels = &mut history[offset % slots];
+                // The output already has pan.t*q entries, so a day/group index fits
+                // in usize. A missing name may keep a stale tag but never match it.
+                if !cached || offset < periods {
+                    sorted_columns(pan, old, &mut pairs, &mut radix);
+                    visit_groups(&pairs, q, |g, members| {
+                        for &(_, j) in members {
+                            labels[j] = old * q + g;
                         }
-                    }
-                    for (g, z) in row.iter_mut().enumerate() {
-                        if count[g] > 0 {
-                            *z = 1. - retained[g] as f64 / count[g] as f64;
-                        }
-                    }
+                    });
                 }
-                if cached {
-                    if past.len() == periods {
-                        past.pop_front();
+                sorted_columns(pan, t, &mut pairs, &mut radix);
+                visit_groups(&pairs, q, |g, members| {
+                    let mut retained = 0usize;
+                    for &(_, j) in members {
+                        retained += usize::from(labels[j] == old * q + g);
+                        labels[j] = t * q + g;
                     }
-                    past.push_back(now);
-                }
+                    row[g] = 1. - retained as f64 / members.len() as f64;
+                });
             }
         });
     out
