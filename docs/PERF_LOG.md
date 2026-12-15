@@ -113,6 +113,8 @@ AB、BA 两对独立进程。312 项完整回测中位 64.56 → 20.04 秒（3.2
 
 本轮围绕 `panelbt` 内核、PyO3 绑定与 `ashare.backtest` 适配层实施 7 项无损（100% 逐位一致）优化，所有变更均以冻结的 `c1fc005` 构建在同机（Apple M5 Pro 15 核 / 24 GB / macOS 25.6 arm64）上做交替 AB/BA 配对实测与 SHA-256 逐位核对，并全部通过 `make check`（`ruff`、`cargo fmt`、`cargo clippy -D warnings`、35 项 Rust 单测与 6,844 项 pytest，0 失败）。
 
+P-031 的后续测量见 [P-106](perf_log.d/P-106-stripes.md)（2026-12-13，基线 `5e0688c`）。17.53 MB 模拟器快照改用交错 CRC-32 后，保存 14.39 → 3.82 ms，恢复 16.87 → 6.10 ms，增加 4 KiB 只读查找表。
+
 | 编号 | 做了什么 | 代表场景配对计时（`c1fc005` → 优化后） | 一致性与回归守卫 | 提交 |
 |---|---|---|---|---|
 | [P-026](perf_log.d/P-026-panelbt-past-close-and-buffers.md) | `past_close` 惰性缓存与 `first_close`、`affordable` 严格递减、`merge_commands` 归并与纯退市快路径 | 合成 IPO `233.4 → 2.78 ms`（**83.9×**）；真实 A 股（4841×5927）月度 `493.4 → 12.1 ms`（**40.6×**）、周度 `3.67 s → 45.8 ms`（**80.1×**）、全市场 `18.2 s → 164.1 ms`（**110.9×**） | 全字段逐位一致；新增 ULP 收敛与 IPO 对拍回归 | `main`（本批） |
