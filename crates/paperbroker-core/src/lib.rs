@@ -4,11 +4,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tradecore::{FixedFeeTerms, fixed_dividend_net, fixed_lot_valid, rate_ceil};
 
+mod atomic;
+
 pub const WIDTH: usize = 18;
 pub const SCALE: i64 = 10_000;
 const MAX_PRICE: i64 = 1_000_000_000;
 const MAX_QTY: i64 = 1_000_000_000;
 const MAX_CASH: i64 = 1_000_000_000_000_000_000;
+
+mod feed_undo;
+pub use feed_undo::FeedError;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -361,29 +366,25 @@ pub struct State {
     pub settled_day: i32,
     pub quote_received: Vec<i64>,
 }
+impl State {
+    fn has_negative_volume(&self) -> bool {
+        self.quotes.iter().flatten().any(|q| q[7] < 0)
+    }
+}
+
 mod output;
 pub use output::AccountSnapshot;
 
-#[derive(Clone)]
-struct OutputQueue {
-    wide: bool,
-    day: i32,
-    pending: Vec<Value>,
-}
-impl OutputQueue {
-    fn push(&mut self, mut event: Value, sequence: u64) {
-        event["seq"] = json!(sequence);
-        event["day"] = json!(self.day);
-        self.pending.push(event);
-    }
-}
 #[derive(Clone)]
 pub struct Engine<C: CostModel = SimpleCosts, L: LotRule = SimpleLots> {
     pub state: State,
     costs: C,
     lots: L,
     active: Vec<Vec<usize>>,
-    events: OutputQueue,
+    pending: Vec<Value>,
+    wide_events: bool,
+    // Incoming quotes are validated, but old snapshots only checked vector lengths.
+    restored_negative_volume: bool,
 }
 impl Engine<SimpleCosts, SimpleLots> {
     pub fn new(config: Config) -> Result<Self, String> {
@@ -416,7 +417,7 @@ impl Engine<SimpleCosts, SimpleLots> {
             day_fees: Fees::default(),
             settled_day: 0,
         };
-        Ok(Self::with_models(state, costs, lots))
+        Ok(Self::from_parts(state, costs, lots, false))
     }
     pub fn restore(s: &str) -> Result<Self, String> {
         let state: State = serde_json::from_str(s).map_err(|_| "invalid state".to_string())?;
@@ -425,6 +426,17 @@ impl Engine<SimpleCosts, SimpleLots> {
     /// Validate a detached state and rebuild active orders with an empty output queue.
     /// The same checks apply to a persisted snapshot and a live preflight copy.
     pub fn from_state(state: State) -> Result<Self, String> {
+        let restored_negative_volume = state.has_negative_volume();
+        Self::checked(state, restored_negative_volume)
+    }
+
+    /// Reuse the live volume guard without rescanning every quote on each trial.
+    /// As with the active order index, external state changes require reconstruction.
+    pub fn preflight_copy(&self) -> Result<Self, String> {
+        Self::checked(self.state.clone(), self.restored_negative_volume)
+    }
+
+    fn checked(state: State, restored_negative_volume: bool) -> Result<Self, String> {
         state.config.validate()?;
         if state.version != 3
             || state.positions.len() != state.config.symbols
@@ -444,28 +456,35 @@ impl Engine<SimpleCosts, SimpleLots> {
         }
         let costs = state.config.costs.clone();
         let lots = state.config.lots.clone();
-        Ok(Self::with_models(state, costs, lots))
+        Ok(Self::from_parts(
+            state,
+            costs,
+            lots,
+            restored_negative_volume,
+        ))
     }
 }
 impl<C: CostModel, L: LotRule> Engine<C, L> {
     pub fn with_models(state: State, costs: C, lots: L) -> Self {
+        let restored_negative_volume = state.has_negative_volume();
+        Self::from_parts(state, costs, lots, restored_negative_volume)
+    }
+
+    fn from_parts(state: State, costs: C, lots: L, restored_negative_volume: bool) -> Self {
         let mut active = vec![vec![]; state.config.symbols];
         for (i, o) in state.orders.iter().enumerate() {
             if o.remaining > 0 && o.status == "open" {
                 active[o.symbol].push(i);
             }
         }
-        let day = state.day;
         Self {
             state,
+            restored_negative_volume,
             costs,
             lots,
             active,
-            events: OutputQueue {
-                day,
-                pending: vec![],
-                wide: false,
-            },
+            pending: vec![],
+            wide_events: false,
         }
     }
     pub fn dump(&self) -> String {
@@ -474,8 +493,8 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     /// Return events as Value objects. See account() for the wide-integer convention.
     /// Use drain_json() to retain JSON integers over the full valuation range.
     pub fn drain(&mut self) -> Vec<Value> {
-        self.events.wide = false;
-        std::mem::take(&mut self.events.pending)
+        self.wide_events = false;
+        std::mem::take(&mut self.pending)
     }
     /// Marked value and total equity, in exact ledger units.
     pub fn valuation(&self) -> (i128, i128) {
@@ -494,9 +513,11 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     pub fn account(&self) -> Value {
         self.account_snapshot().into_value()
     }
-    fn emit(&mut self, event: Value) {
+    fn emit(&mut self, mut event: Value) {
         self.state.event_sequence += 1;
-        self.events.push(event, self.state.event_sequence);
+        event["seq"] = json!(self.state.event_sequence);
+        event["day"] = json!(self.state.day);
+        self.pending.push(event);
     }
     fn changed(&mut self, symbol: Option<usize>) {
         self.emit(json!({"type":"account","time":self.state.time,"cash":self.state.cash,"frozen":self.state.frozen,"symbol":symbol,"position":symbol.map(|s|self.state.positions[s].clone())}));
@@ -572,12 +593,12 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                         orders.clear();
                     }
                     self.state.quotes.fill(None);
+                    self.restored_negative_volume = false;
                     self.state.quote_received.fill(0);
                     self.state.auction_done.fill([false; 2]);
                     self.state.corporate_done.fill(false);
                     self.state.day_fees = Fees::default();
                     self.state.day = day;
-                    self.events.day = day;
                 }
                 if phase != self.state.phase
                     && matches!(self.state.phase, Phase::OpenAuction | Phase::CloseAuction)
@@ -678,7 +699,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 self.state.settled_day = day;
                 self.changed(None);
                 let account = self.account();
-                self.events.wide |=
+                self.wide_events |=
                     account["equity"].is_string() || account["market_value"].is_string();
                 let mut event = json!({"type":"settled", "time":self.state.time, "day":day});
                 event["account"] = account;
@@ -868,10 +889,20 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     }
     /// Receipt time orders inputs; exchange timestamps only describe quote freshness.
     pub fn feed_at(&mut self, rows: &[i64], received_at: Option<i64>) -> Result<(), String> {
+        self.validate_feed(rows, received_at)?;
+        self.apply_quotes(rows, received_at);
+        Ok(())
+    }
+
+    fn validate_feed(&self, rows: &[i64], received_at: Option<i64>) -> Result<(), String> {
         Self::validate_quotes(rows, self.state.config.symbols)?;
         if received_at.is_some_and(|t| t < self.state.time) {
             return Err("receipt time precedes engine time".into());
         }
+        Ok(())
+    }
+
+    fn apply_quotes(&mut self, rows: &[i64], received_at: Option<i64>) {
         for row in rows.chunks_exact(WIDTH) {
             let q: [i64; WIDTH] = row.try_into().expect("validated width");
             let s = q[0] as usize;
@@ -909,7 +940,6 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         if let Some(t) = received_at {
             self.state.time = t;
         }
-        Ok(())
     }
     fn match_quote(&mut self, s: usize, q: &[i64; WIDTH], volume: i64, auction: bool) {
         if q[15] != 0 || self.active[s].is_empty() {
@@ -1155,6 +1185,9 @@ mod regression_tests {
         ] {
             let json = serde_json::to_string(&invalid).unwrap();
             let from_json = Engine::restore(&json).err().unwrap();
+            let mut live = broker();
+            live.state = invalid.clone();
+            assert_eq!(live.preflight_copy().err().unwrap(), from_json);
             assert_eq!(Engine::from_state(invalid).err().unwrap(), from_json);
         }
     }
@@ -1222,6 +1255,84 @@ mod regression_tests {
         });
         assert_eq!(b.state.positions[0].total, 0);
     }
+    #[test]
+    fn rollback_restores_sale_and_transfer_balances() {
+        let mut b = broker();
+        b.apply(Input::Session {
+            time: 0,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        b.feed_at(&quote(1, 0), Some(1)).unwrap();
+        b.state.positions[0].total = 100;
+        b.state.positions[0].sellable = 100;
+        b.state.event_sequence = u64::MAX;
+        for input in [
+            Input::Order {
+                time: 2,
+                symbol: 0,
+                side: Side::Sell,
+                kind: Kind::Limit,
+                qty: 100,
+                price: 100000,
+            },
+            Input::Transfer {
+                time: 2,
+                amount: 100,
+            },
+        ] {
+            let before = b.dump();
+            assert!(b.apply_atomic(input).is_err());
+            assert_eq!(b.dump(), before);
+            assert!(b.active[0].is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_commands_keep_queued_output_and_fifo_on_the_original_engine() {
+        let mut b = broker();
+        b.apply(Input::Session {
+            time: 0,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        b.feed_at(&quote(1, 0), Some(1)).unwrap();
+        let order = Input::Order {
+            time: 2,
+            symbol: 0,
+            side: Side::Buy,
+            kind: Kind::Limit,
+            qty: 100,
+            price: 110000,
+        };
+        for _ in 0..3 {
+            b.apply(order.clone());
+        }
+        let mut reference = b.clone();
+        let sequence = b.state.event_sequence;
+        for input in [order, Input::Cancel { time: 3, id: 2 }] {
+            // Trap at the second emit, after modifying the active index.
+            b.state.event_sequence = u64::MAX - 1;
+            let before = b.dump();
+            let unchanged = b.state.quotes.as_ptr();
+            assert!(b.apply_atomic(input).is_err());
+            assert_eq!(b.dump(), before);
+            assert_eq!(b.state.quotes.as_ptr(), unchanged);
+            assert_eq!(b.active, reference.active);
+            assert_eq!(b.pending, reference.pending);
+            b.state.event_sequence = sequence;
+        }
+        // Resume without reloading a snapshot. Only the first two can fill.
+        for engine in [&mut b, &mut reference] {
+            engine.feed_at(&quote(4, 0), Some(4)).unwrap();
+            engine.feed_at(&quote(5, 2000), Some(5)).unwrap();
+        }
+        assert_eq!(b.state.positions[0].total, 200);
+        assert_eq!(b.active[0], vec![2]);
+        assert_eq!(b.dump(), reference.dump());
+        assert_eq!(b.drain(), reference.drain());
+    }
+
     #[test]
     fn malformed_batch_is_atomic() {
         let mut b = broker();
