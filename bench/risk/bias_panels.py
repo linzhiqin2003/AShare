@@ -21,6 +21,8 @@ CASES = {
     "parallel": (768, 2048, 63, 4, 5),
     "edge": (128, 512, 2, 4, 13),
     "single_window": (512, 1024, 512, 4, 9),
+    "empty_columns": (1024, 1025, 63, 4, 7),
+    "valid": (1024, 1025, 63, 4, 7),
     "narrow": (3000, 13, 252, 4, 11),
     "tiny": (72, 8, 20, 1, 21),
 }
@@ -41,6 +43,10 @@ def panels(name, root):
     t, n, window, threads, repeat = CASES[name]
     rng = np.random.default_rng(143)
     r = rng.normal(0.0003, 0.025, (t, n))
+    if name == "empty_columns":
+        r.fill(np.nan)
+    elif name == "valid":
+        return r, np.full_like(r, 0.02), window, threads, repeat
     r[::101, ::7] = np.nan
     p = np.full_like(r, 0.02)
     p[::47, 1::17] = 0
