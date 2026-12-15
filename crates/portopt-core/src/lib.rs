@@ -75,6 +75,44 @@ pub fn pool(threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     Ok(pool)
 }
 
+const VARIANCE_WIDTH: usize = 64;
+
+// With no autocorrelation terms we never need an earlier standardized
+// observation again. Preserve both time-ordered sums independently per asset.
+fn variance_block(x: &[f64], n: usize, first: usize, weights: &[f64], out: &mut [f64]) {
+    let mut total = [0.; VARIANCE_WIDTH];
+    let mut mean = [0.; VARIANCE_WIDTH];
+    let width = out.len();
+    for (i, &weight) in weights.iter().enumerate() {
+        let row = &x[i * n + first..][..width];
+        for j in 0..width {
+            let v = row[j];
+            if v.is_finite() {
+                total[j] += weight;
+                mean[j] += weight * v;
+            }
+        }
+    }
+    for j in 0..width {
+        if total[j] != 0. {
+            mean[j] /= total[j];
+        }
+    }
+    for (i, &weight) in weights.iter().enumerate() {
+        let row = &x[i * n + first..][..width];
+        for j in 0..width {
+            let v = row[j];
+            if v.is_finite() && total[j] != 0. {
+                let z = (v - mean[j]) * (weight / total[j]).sqrt();
+                out[j] += z * z;
+            }
+        }
+    }
+    for value in out {
+        *value = value.max(0.);
+    }
+}
+
 pub fn ew_variance(
     x: &[f64],
     t: usize,
@@ -87,6 +125,18 @@ pub fn ew_variance(
         .map(|i| (-((t - 1 - i) as f64) / half_life).exp2())
         .collect();
     Ok(pool(threads)?.install(|| {
+        if lags == 0 && n >= 512 && t >= 128 {
+            let width = n
+                .div_ceil(3 * rayon::current_num_threads())
+                .clamp(8, VARIANCE_WIDTH);
+            let mut out = vec![0.; n];
+            out.par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(i, block)| {
+                    variance_block(x, n, i * width, &weights, block);
+                });
+            return out;
+        }
         (0..n)
             .into_par_iter()
             .map(|j| column_variance(x, n, j, &weights, lags))
