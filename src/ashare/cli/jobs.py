@@ -24,11 +24,11 @@ def connect(write=False):
     db = sqlite3.connect(
         path if write else readonly_uri(path), uri=not write, timeout=30
     )
-    db.row_factory = sqlite3.Row
-    if write:
-        # CL1 回归：先切 WAL 再启心跳，避免 Store 初始化被心跳读锁阻塞。
-        db.execute("PRAGMA journal_mode=WAL")
     try:
+        db.row_factory = sqlite3.Row
+        if write:
+            # CL1 回归：先切 WAL 再启心跳，避免 Store 初始化被心跳读锁阻塞。
+            db.execute("PRAGMA journal_mode=WAL")
         with db:
             if write:
                 db.execute(

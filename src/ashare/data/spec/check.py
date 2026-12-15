@@ -3,7 +3,7 @@
 import hashlib
 import json
 import sqlite3
-import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import polars as pl
@@ -48,8 +48,9 @@ def check(root):
                 )
             except Exception as exc:
                 report.fail("columns", value=f"{kind}: {type(exc).__name__}")
-    with tempfile.TemporaryDirectory(prefix="ashare-check-") as temp:
-        with sqlite3.connect(str(Path(temp) / "keys.sqlite")) as db:
+    # 空文件名让 SQLite 管理临时库，大索引仍可按需落盘。
+    with closing(sqlite3.connect("")) as db:
+        with db:
             db.execute("PRAGMA journal_mode=OFF")
             db.execute("PRAGMA synchronous=OFF")
             db.execute("CREATE TABLE seen (k TEXT PRIMARY KEY, file TEXT, row INTEGER)")
