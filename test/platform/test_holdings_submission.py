@@ -89,3 +89,43 @@ def test_unconfirmed_job_cannot_publish_before_a_retry(tmp_path, monkeypatch):
         store.close()
     assert writes == ["retry.tmp"]
     assert store._pending_bytes == 0
+
+
+def test_failed_second_start_leaves_active_writer_budget_intact(tmp_path, monkeypatch):
+    store = storage.Store(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    writes = []
+    original = storage.write_archive
+    start = threading.Thread.start
+
+    def hold_first(path, arrays):
+        writes.append(path.name)
+        if path.stem == "running":
+            entered.set()
+            assert release.wait(10)
+        original(path, arrays)
+
+    def fail_worker(thread):
+        if thread.name.startswith("holdings"):
+            raise RuntimeError("second writer rejected")
+        return start(thread)
+
+    monkeypatch.setattr(storage, "write_archive", hold_first)
+    try:
+        data = np.arange(81.0)
+        store._write_holdings_later("running", {"data": data})
+        assert entered.wait(10)
+        with monkeypatch.context() as fault:
+            fault.setattr(threading.Thread, "start", fail_worker)
+            with pytest.raises(RuntimeError, match="second writer rejected"):
+                store._write_holdings_later("denied", {"data": np.ones(15)})
+        assert not store.wait_holdings("running", timeout=0)
+        assert store.wait_holdings("denied", timeout=0)
+        assert store._pending_bytes == data.nbytes
+    finally:
+        release.set()
+        store.close()
+    assert writes == ["running.tmp"]
+    assert not store._pending_bytes
+    assert not store._pending
