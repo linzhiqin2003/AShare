@@ -7,7 +7,7 @@ import asyncio
 import hashlib
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -182,23 +182,34 @@ class TabRequest(BaseModel):
 
 
 def create_app(root=None, *, data_root=None, manager_factory=Manager, access=None):
+    # 应用构造中断时还没有进入 lifespan，需要在这里回收已启动的监控。
+    with ExitStack() as rollback:
+        app = _build_app(root, data_root, manager_factory, access, rollback)
+        rollback.pop_all()
+        return app
+
+
+def _build_app(root, data_root, manager_factory, access, rollback):
     from ashare.paths import DataLocationError
 
     store = Store(root or platform_dir())
+    rollback.callback(store.close)
     configure_logging(store.root)
     manager = manager_factory(store, data_root=data_root)
+    rollback.callback(manager.close)
     benchmarks = Benchmarks(data_root)
     holdings = Holdings(store, data_root)
     preferences = Preferences(store.root)
     backtests = backtest_router(
         store.root, data_root, default_benchmark=preferences.benchmark
     )
+    rollback.callback(backtests.jobs.close)
 
     @asynccontextmanager
     async def lifespan(app):
-        yield
-        manager.close()
-        store.close()
+        # 回测路由自行关闭其监控。先停研究任务，再等待持仓写完。
+        with closing(store), closing(manager):
+            yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store, app.state.manager = store, manager

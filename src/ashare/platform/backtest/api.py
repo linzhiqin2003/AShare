@@ -50,6 +50,15 @@ def _iso(day):
 def router(root, data_root=None, *, idle_seconds=None, default_benchmark=None):
     """default_benchmark：返回设置页默认基准代码的函数（没有时用数据目录的默认指数）。"""
     jobs = Backtests(root, data_root, idle_seconds=idle_seconds)
+    try:
+        return _build_router(jobs, data_root, default_benchmark)
+    except BaseException:
+        # 路由尚未交给应用，关闭回调不会被执行。
+        jobs.close()
+        raise
+
+
+def _build_router(jobs, data_root, default_benchmark):
     benchmarks = Benchmarks(data_root)
     api = APIRouter(prefix="/api/backtests", on_shutdown=[jobs.close])
     api.jobs = jobs  # 测试和关闭时使用
