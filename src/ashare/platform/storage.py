@@ -342,28 +342,40 @@ class Store:
 
         size = sum(v.nbytes for v in holdings.values())
 
+        # 提交可能在排队后因启动线程失败而抛错。只把已登记的任务
+        # 交给写入线程，拒绝的闭包不保留持仓数组或 Store。
+        lock = self._pending_lock
+        accepted = None
+
         def write():
+            with lock:
+                if accepted is None:
+                    return
+                owner, arrays = accepted
             temporary = path.with_name(f"{run}.tmp")
             try:
-                write_archive(temporary, holdings)
+                write_archive(temporary, arrays)
                 temporary.replace(path)
             except Exception:
                 LOG.exception("持仓档案写入失败 run=%s", run)
                 temporary.unlink(missing_ok=True)
             finally:
-                with self._pending_lock:
-                    self._pending.pop(run, None)
-                    self._pending_bytes -= size
-                    self._pending_lock.notify_all()
+                with lock:
+                    owner._pending.pop(run, None)
+                    owner._pending_bytes -= size
+                    lock.notify_all()
 
-        with self._pending_lock:
-            self._pending_lock.wait_for(
+        with lock:
+            lock.wait_for(
                 lambda: (
                     not self._pending or self._pending_bytes + size <= _HOLDINGS_BYTES
                 )
             )
+            job = (self, holdings)
+            total = self._pending_bytes + size
             self._pending[run] = self._writer.submit(write)
-            self._pending_bytes += size
+            self._pending_bytes = total
+            accepted = job
 
     def wait_holdings(self, run=None, timeout=60):
         """等某个（或全部）后台持仓档案写完；读持仓和关闭服务前调用。"""
