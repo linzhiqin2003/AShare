@@ -7,6 +7,7 @@ import logging
 import os
 import uuid
 from collections.abc import Collection
+from contextlib import contextmanager
 
 import polars as pl
 
@@ -54,6 +55,76 @@ def atomic_json(path, value):
         temp.unlink(missing_ok=True)
 
 
+@contextmanager
+def _partition_write(folder):
+    # 锁目录本身，避免每个历史分区常驻一个锁文件。不同分区仍可并行。
+    import fcntl
+
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except FileNotFoundError:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _stream_hash(stream):
+    # 常见日分区一次读完，大分区不再复制整个 Parquet 文件。
+    if os.fstat(stream.fileno()).st_size <= 256 * 1024:
+        return hashlib.sha256(stream.read()).hexdigest()
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _file_hash(path):
+    with path.open("rb", buffering=0) as stream:
+        return _stream_hash(stream)
+
+
+def _matches(path, expected):
+    try:
+        return bool(expected) and _file_hash(path) == expected
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return False
+
+
+def _historical_match(data, table, keys):
+    # 未登记摘要的旧档，必须对将要登记的同一份字节做内容检查。
+    # Parquet 往返可能改变 Arrow 的物理分块和空值填充，不能重算 IPC 作为依据。
+    try:
+        stored = pl.read_parquet(data)
+    except pl.exceptions.PolarsError:
+        return False
+    if stored.columns != [*table.columns, "_fetched_at"] or len(stored) != len(table):
+        return False
+    timestamp = stored["_fetched_at"]
+    if (
+        timestamp.dtype != pl.String
+        or timestamp.null_count()
+        or timestamp.n_unique() > 1
+    ):
+        return False
+    left, right = stored.drop("_fetched_at"), table
+    if left.schema != right.schema:
+        return False
+    if not left.equals(right):
+        left = left.sort(keys, nulls_last=True)
+        right = right.sort(keys, nulls_last=True)
+        if not left.equals(right):
+            return False
+    # equals 把正负零和不同载荷的 NaN 视为相等。空值位置已核对过。
+    for name, dtype in right.schema.items():
+        if dtype in (pl.Float32, pl.Float64):
+            a = left[name].fill_null(0).to_numpy().view("u1")
+            b = right[name].fill_null(0).to_numpy().view("u1")
+            if not (a == b).all():
+                return False
+    return True
+
+
 class Store:
     def __init__(self, root=None, market="cn", *, readonly=False):
         if market not in MARKETS:
@@ -96,7 +167,7 @@ class Store:
 
     def complete(self, key, *, verify_hash=True):
         entry = self.get(key)
-        if not entry or entry["status"] != "complete":
+        if not entry or entry.get("status") != "complete" or not entry.get("file"):
             return False
         if (
             entry.get("dataset") == "etf_share_size"
@@ -105,12 +176,13 @@ class Store:
         ):
             return False
         path = self.root / entry["file"]
-        return path.exists() and (
-            not verify_hash
-            or hashlib.sha256(path.read_bytes()).hexdigest() == entry["file_hash"]
-        )
+        if not verify_hash:
+            return path.is_file()
+        return _matches(path, entry.get("file_hash"))
 
     def mark(self, key, entry):
+        if self._snapshot is not None:
+            raise PermissionError("冻结快照不能修改清单")
         assert_no_secret(json.dumps(entry, ensure_ascii=False))
         return self._manifest.put(key, entry)
 
@@ -119,11 +191,15 @@ class Store:
         atomic_json(path, self.manifest())
 
     def write(self, name, partition, params, result):
+        if self._manifest.readonly or self._snapshot is not None:
+            raise PermissionError("只读数据句柄不能写入原始分区")
         # 多个写者可以并发，GC 只有拿到独占锁才清理遗留临时文件。
-        with lock(self.root / ".raw.lock", shared=True):
-            return self._write(name, partition, params, result)
+        spec = ALL_DATASETS[name]
+        folder = self.root / "raw" / (spec.raw_dir or spec.api) / partition
+        with lock(self.root / ".raw.lock", shared=True), _partition_write(folder) as fd:
+            return self._write(name, partition, params, result, folder, fd)
 
-    def _write(self, name, partition, params, result):
+    def _write(self, name, partition, params, result, folder, fd):
         spec = ALL_DATASETS[name]
         table = result.table
         key = f"{name}/{partition}"
@@ -169,7 +245,12 @@ class Store:
             table = pl.DataFrame(
                 schema={c: pl.String for c in spec.columns.split(",") if c}
             )
-        assert_no_secret(table.write_json())
+        if secret := os.environ.get("TUSHARE_TOKEN"):
+            assert_no_secret(result.fetched_at)
+            from .sources import _table_json
+
+            if _table_json.contains(table, secret):
+                raise ValueError("拒绝写入含鉴权信息的内容")
         # 对原始值排序后求哈希，抓取时间不参与内容版本。
         identity = hashlib.sha256()
         update_ipc_hash(
@@ -177,12 +258,11 @@ class Store:
             table.sort([c for c in spec.keys if c in table.columns], nulls_last=True),
         )
         digest = identity.hexdigest()
-        previous = self.get(key) or {}
-        if (
-            previous.get("content_hash") == digest
-            and self.complete(key)
-            and not etf_empty
-        ):
+        same = previous.get("content_hash") == digest and bool(previous.get("file"))
+        file_hash = previous.get("file_hash") if same else None
+        if file_hash and not _matches(self.root / previous["file"], file_hash):
+            file_hash = None
+        if file_hash and previous.get("status") == "complete" and not etf_empty:
             return self.mark(
                 key,
                 dict(
@@ -193,27 +273,33 @@ class Store:
                     retries=result.retries,
                 ),
             )
-        path = (
-            self.root
-            / "raw"
-            / (spec.raw_dir or spec.api)
-            / partition
-            / f"{digest}.parquet"
-        )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        table = table.with_columns(pl.lit(result.fetched_at).alias("_fetched_at"))
-        if not path.exists():
+        path = folder / f"{digest}.parquet"
+        relative = str(path.relative_to(self.root))
+        if not same or previous["file"] != relative:
+            file_hash = None
+            if path.is_file():
+                expected = self._manifest.revision_hash(relative)
+                if expected:
+                    if _matches(path, expected):
+                        file_hash = expected
+                else:
+                    data = path.read_bytes()
+                    if _historical_match(
+                        data, table, [c for c in spec.keys if c in table.columns]
+                    ):
+                        file_hash = hashlib.sha256(data).hexdigest()
+                    del data
+        if not file_hash:
             temp = path.with_name(f".{uuid.uuid4().hex}.tmp")
             try:
-                table.write_parquet(temp)
-                with temp.open("rb") as stream:
+                table.with_columns(
+                    pl.lit(result.fetched_at).alias("_fetched_at")
+                ).write_parquet(temp)
+                with temp.open("rb", buffering=0) as stream:
                     os.fsync(stream.fileno())
+                    file_hash = _stream_hash(stream)
                 os.replace(temp, path)
-                fd = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                os.fsync(fd)
             finally:
                 temp.unlink(missing_ok=True)
         entry = dict(
@@ -231,8 +317,8 @@ class Store:
             if suspicious
             else "unchecked",
             content_hash=digest,
-            file=str(path.relative_to(self.root)),
-            file_hash=hashlib.sha256(path.read_bytes()).hexdigest(),
+            file=relative,
+            file_hash=file_hash,
             calls=result.calls,
             retries=result.retries,
             refresh_error=None,
@@ -271,7 +357,7 @@ class Store:
         if (
             not reason.strip()
             or not path.is_file()
-            or hashlib.sha256(path.read_bytes()).hexdigest() != entry.get("file_hash")
+            or _file_hash(path) != entry.get("file_hash")
         ):
             raise ValueError("确认必须有说明且分区文件完整")
         return self.mark(

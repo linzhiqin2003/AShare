@@ -7,6 +7,7 @@ import io
 import json
 import os
 import sys
+import weakref
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -23,6 +24,13 @@ def canonical(value: Any) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
+
+
+def _snapshot_record(payload: dict[str, Any]) -> tuple[bytes, str]:
+    """Use the exact v3 payload bytes for both the checksum and the file."""
+    raw = canonical(payload)
+    expected = hashlib.sha256(raw).hexdigest()
+    return b'{"payload":%s,"sha256":"%s"}' % (raw, expected.encode()), expected
 
 
 def sync_file(fd: int) -> None:
@@ -96,7 +104,9 @@ class Journal:
     ):
         import fcntl
 
-        self.directory, self.broker = directory, broker
+        self.directory = directory
+        # An open journal can be the last live reference to its account.
+        self._owner: Broker | None = broker
         self.read_only = read_only
         if not read_only:
             directory.mkdir(parents=True, exist_ok=True)
@@ -109,8 +119,17 @@ class Journal:
             broker.journal = self
             self._recover()
         except BaseException:
-            self.handle.close()
+            self.close()
             raise
+
+    @property
+    def broker(self) -> Broker:
+        if self._owner is not None:
+            return self._owner
+        broker = self._broker_ref()
+        if broker is None:
+            raise RuntimeError("closed journal no longer has an account")
+        return broker
 
     def _entries(self, offset: int = 0):
         self.handle.seek(offset)
@@ -200,7 +219,7 @@ class Journal:
         identity = {
             "version": 3,
             "symbols": self.broker.symbols,
-            "config": json.loads(self.broker.dump())["config"],
+            "config": json.loads(self.broker._core._config_json()),
         }
         if manifest.exists():
             if json.loads(manifest.read_bytes()) != identity:
@@ -242,22 +261,23 @@ class Journal:
             )
         # In read-only mode a writer may already have appended more records.
         # Replay exactly the suffix of the chain we verified.
+        broker = self.broker
         for entry in islice(self._entries(offset), count - skip):
             body = entry["body"]
             if body["kind"] == "quote":
-                self.broker._core.feed(
+                broker._core.feed(
                     self.store.get(body["reference"]), body["received_at"]
                 )
             else:
-                self.broker._core.apply(body["event"])
-                self.broker.request_id += 1
-            self.broker._capture(replaying=True)
+                broker._core.apply(body["event"])
+                broker.request_id += 1
+            broker._capture(replaying=True)
         # At-least-once delivery includes all of today's outputs, even when the
         # last snapshot is exactly at the head and there is nothing to replay.
-        self.broker._pending = list(self.broker.history)
+        broker._pending = list(broker.history)
         # A crash may have occurred after snapshot publication but before archive publication.
         if not self.read_only:
-            for summary in self.broker.daily_states.values():
+            for summary in broker.daily_states.values():
                 self.archive(summary)
         self.sequence, self.digest = count, digest
         self.handle.seek(0, os.SEEK_END)
@@ -357,20 +377,21 @@ class Journal:
             "state": self.broker._core.dump(),
         }
         path = self.directory / f"state-{self.sequence:012d}.json"
-        durable_write(
-            path,
-            canonical(
-                {
-                    "payload": payload,
-                    "sha256": hashlib.sha256(canonical(payload)).hexdigest(),
-                }
-            ),
-        )
-        # Validate the published snapshot before retiring any previous recovery point.
+        data, expected = _snapshot_record(payload)
+        del payload
+        durable_write(path, data)
+        del data
+        # A stale checkpoint can be internally consistent. Check the requested
+        # digest as well as the round trip before retiring any recovery point.
         loaded = json.loads(path.read_bytes())
-        if hashlib.sha256(canonical(loaded["payload"])).hexdigest() != loaded["sha256"]:
+        if (
+            loaded["sha256"] != expected
+            or hashlib.sha256(canonical(loaded["payload"])).hexdigest() != expected
+        ):
             raise ValueError("published snapshot checksum mismatch")
-        BrokerCore.restore(loaded["payload"]["state"])
+        state = loaded["payload"]["state"]
+        del loaded
+        BrokerCore.restore(state)
         paths = sorted(self.directory.glob("state-*.json"), reverse=True)
         for old in paths[self.broker.snapshot_retention :]:
             old.unlink()
@@ -430,4 +451,11 @@ class Journal:
         return {"quotes_deleted": deleted, "bytes_deleted": size}
 
     def close(self) -> None:
-        self.handle.close()
+        try:
+            self.handle.close()
+        finally:
+            # Break the cycle without detaching the closed log from the broker.
+            # It still guards writes and locates archived events.
+            if self.handle.closed and self._owner is not None:
+                self._broker_ref = weakref.ref(self._owner)
+                self._owner = None

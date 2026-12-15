@@ -109,6 +109,11 @@ the exchange calendar and session table. A fixed UTC offset (default +08:00) map
 
 Public operations: `feed`, `order`, `cancel`, `session`, `target_weights`,
 `transfer`, `settle`, `account`, `events`, `dump`, `checkpoint`, `close`.
+For polling, `session_state()` returns a detached dictionary of `day`, `time`,
+`phase` and `settled_day`. `quote_snapshot()` returns a list indexed by symbol ID,
+with an independent 18-integer row or `None` per symbol. Each query reflects its
+own call time. Use `dump()` when a single snapshot of the entire state is needed.
+
 `apply()` additionally accepts raw fixed-point event dictionaries. `target_weights`
 retains compatible resting orders, submits sells before buys, and distributes available buying power proportionally across shortfalls. Protection defaults to the visible touch plus/minus two ticks and is configurable.
 Unlisted symbols target zero; buys use currently available cash and never assume
@@ -118,6 +123,11 @@ Output types: `appended`, `accepted`, `rejected`, `fill`, `ended`, `account`, `s
 `corporate`, `settled`. Rejection reasons: `session`, `unknown_symbol`, `no_quote`,
 `suspended`, `quantity`, `tick`, `price_band`, `cash`, `sellable`, `unknown_order`,
 `time`, `already_settled`, `invalid_action`.
+
+`report_inputs()` returns a detached tuple of account, instrument names, marks
+and all current-day orders from one ledger read. Names and marks use symbol ID
+order. Reading these values leaves pending events intact. Use `summary()` for the
+version 3 daily report, which includes only nonempty positions and their IDs.
 
 Settlement requires `closed` and the current day, expires DAY orders, applies any
 explicit corporate actions, unlocks positions and emits an account snapshot. Call

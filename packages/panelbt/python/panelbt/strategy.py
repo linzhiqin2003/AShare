@@ -18,6 +18,8 @@ from .step import DayRecord, Simulator, _market_digest
 Asset = int | str
 _FIELDS = frozenset(("close", "open", "high", "low", "volume", "exec_price"))
 _MAGIC = b"PBTSTRAT1"
+_ARRAY_TYPES = (np.ndarray, np.generic)
+_VIEW_BYTES = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,13 +425,25 @@ def _pack(value):
             "tuple" if isinstance(value, tuple) else "list",
             [_pack(v) for v in value],
         ]
-    if isinstance(value, (np.ndarray, np.generic)) and value.dtype.kind in "biufmMUS":
+    if isinstance(value, _ARRAY_TYPES) and value.dtype.kind in "biufmMUS":
+        # Subclasses may customize tobytes(), e.g. to fill a masked array.
+        # A byte view also works for datetimes without a PEP 3118 format.
+        plain = type(value) is np.ndarray
+        if (
+            plain
+            and value.nbytes >= _VIEW_BYTES
+            and value.ndim
+            and value.flags.c_contiguous
+        ):
+            data = memoryview(value.view("u1")).hex()
+        else:
+            data = value.tobytes().hex()
         return [
             "array",
             value.dtype.str,
             list(value.shape),
-            value.tobytes().hex(),
-            isinstance(value, np.generic),
+            data,
+            not plain and isinstance(value, np.generic),
         ]
     if value is None or type(value) in (str, int, float, bool):
         return value
@@ -443,11 +457,12 @@ def _unpack(item):
         return item
     if item[0] == "array":
         _, dtype, shape, data, scalar = item
-        arr = (
-            np.frombuffer(bytes.fromhex(data), dtype=np.dtype(dtype))
-            .copy()
-            .reshape(shape)
-        )
+        # Keep the extra buffer owner out of states with many small arrays.
+        if len(data) < 2 * _VIEW_BYTES:
+            arr = np.frombuffer(bytes.fromhex(data), dtype=dtype).copy()
+        else:
+            arr = np.frombuffer(bytearray.fromhex(data), dtype=dtype)
+        arr = arr.reshape(shape)
         return arr[()] if scalar else arr
     if item[0] == "map":
         return {_unpack(k): _unpack(v) for k, v in item[1]}
@@ -543,10 +558,10 @@ class StrategyRunner:
             ],
             separators=(",", ":"),
         ).encode()
-        body = (
-            _MAGIC + len(data).to_bytes(8, "little") + data + self.simulator.snapshot()
-        )
-        return body + zlib.crc32(body).to_bytes(4, "little")
+        header = _MAGIC + len(data).to_bytes(8, "little")
+        payload = self.simulator.snapshot()
+        checksum = zlib.crc32(payload, zlib.crc32(data, zlib.crc32(header)))
+        return b"".join((header, data, payload, checksum.to_bytes(4, "little")))
 
     @classmethod
     def restore(
@@ -562,16 +577,21 @@ class StrategyRunner:
         kind="weight",
     ) -> StrategyRunner:
         """Restore into a supplied strategy of the same type, without replaying hooks."""
-        body = snapshot[:-4]
+        # Freeze mutable inputs before verifying the exact bytes we will parse.
+        if type(snapshot) is not bytes:
+            snapshot = bytes(memoryview(snapshot))
         if (
-            not body.startswith(_MAGIC)
-            or zlib.crc32(body).to_bytes(4, "little") != snapshot[-4:]
+            not snapshot.startswith(_MAGIC)
+            or zlib.crc32(memoryview(snapshot)[:-4]).to_bytes(4, "little")
+            != snapshot[-4:]
         ):
             raise ValueError("invalid strategy snapshot or checksum")
         start = len(_MAGIC) + 8
-        end = start + int.from_bytes(body[len(_MAGIC) : start], "little")
-        meta, unit, peak, state, ended = json.loads(body[start:end])
-        sim = Simulator.restore(body[end:], market, costs, config, kind=kind)
+        end = start + int.from_bytes(snapshot[len(_MAGIC) : start], "little")
+        if end > len(snapshot) - 4:
+            raise ValueError("invalid strategy snapshot length")
+        meta, unit, peak, state, ended = json.loads(snapshot[start:end])
+        sim = Simulator.restore(snapshot[end:-4], market, costs, config, kind=kind)
         runner = cls.__new__(cls)
         runner._bind(sim, strategy, dates, symbols)
         if meta != runner._metadata():

@@ -10,29 +10,43 @@ import numpy as np
 
 NOISE = 0.001
 EPSILON = 1e-10
+_AUDIT_CELLS = 131072
 
 
 def _previous_close(close, seed):
-    """逐行推进的前收：当天之前最近一个有限收盘价。"""
+    """逐行推进前收，返回每日之前的最近有限收盘价及下一块的初始值。"""
     output = np.empty(close.shape)
     last = np.array(seed, dtype=float)
     for i in range(close.shape[0]):
         output[i] = last
         row = close[i]
         last = np.where(np.isfinite(row), row, last)
-    return output
+    return output, last
 
 
 def _seed(close, start, listed_first):
     seed = np.full(close.shape[1], np.nan)
-    needed = np.array(listed_first)
-    i = start - 1
-    while i >= 0 and needed.any():
-        values = np.asarray(close[i])
-        fill = needed & np.isfinite(values)
-        seed[fill] = values[fill]
-        needed[fill] = False
-        i -= 1
+    listed_first = np.asarray(listed_first)
+    if start <= 0 or not listed_first.any():
+        return seed
+
+    # 通常前一交易日就能找到绝大多数价格。仍缺前收的少数列才需要继续向前。
+    last = np.asarray(close[start - 1])
+    fill = listed_first & np.isfinite(last)
+    seed[fill] = last[fill]
+    pending = np.flatnonzero(listed_first & ~fill)
+    end = start - 1
+    depth = 8
+    while end and pending.size:
+        first = max(0, end - min(depth, max(1, _AUDIT_CELLS // pending.size)))
+        history = np.asarray(close[first:end])[::-1, pending]
+        finite = np.isfinite(history)
+        recent = finite.argmax(axis=0)
+        found = finite[recent, np.arange(len(pending))]
+        seed[pending[found]] = history[recent[found], found]
+        pending = pending[~found]
+        end = first
+        depth = min(depth * 4, 512)
     return seed
 
 
@@ -60,12 +74,29 @@ def audit_actions(previous, ratio, split, cash, source, listed, *, tolerance, k_
     event = listed & ((split != 1) | (cash != 0))
     mismatch = moved & ~(error <= tolerance)
     unbacked = event & ~moved
-    wrong_source = listed & (
-        (event & ~np.isin(source, (1, 2, 3, 5)))
-        | (~event & np.isin(source, (1, 2, 3, 5)))
-    )
+    # 事件来源只有四个代码，不构造整块整数查找索引。
+    codes = np.asarray(source)
+    backed = (codes == 1) | (codes == 2) | (codes == 3) | (codes == 5)
+    wrong_source = listed & ((event & ~backed) | (~event & backed))
     k_bad = listed & is_diluted & ~((k >= k_min) & (k < 1))
     return mismatch | unbacked | wrong_source | k_bad, effective, k, k_bad
+
+
+def _row_blocks(days, width, *arrays):
+    """不拆开同一交易日。形状异常时保留整段检查，避免切片意外截短。"""
+    if not all(a.shape == (days, width) for a in arrays):
+        yield slice(0, None)
+        return
+    step = max(1, _AUDIT_CELLS // max(width, 1))
+    for start in range(0, days, step):
+        yield slice(start, min(start + step, days))
+
+
+def _examples(mask, examples):
+    remaining = 20 - len(examples)
+    if remaining > 0:
+        i, j = np.nonzero(mask)
+        yield from zip(i[:remaining], j[:remaining], strict=True)
 
 
 def audit_panel(store, dates):
@@ -85,62 +116,77 @@ def audit_panel(store, dates):
     split = np.asarray(np.load(path / "split.npy", mmap_mode="r")[start:end])
     cash = np.asarray(np.load(path / "cash_dividend.npy", mmap_mode="r")[start:end])
     source = np.asarray(np.load(path / "action_source.npy", mmap_mode="r")[start:end])
-    previous = _previous_close(
-        np.asarray(close[start:end]), _seed(close, start, listed[0])
+    seed = _seed(close, start, listed[0])
+    closes = np.asarray(close[start:end])
+    factors = np.asarray(factor[start:end])
+    prior = (
+        np.asarray(factor[start - 1 : start])
+        if start
+        else np.full((1, factors.shape[1]), np.nan)
     )
-    block = np.asarray(factor[start:end])
-    before = np.vstack(
-        (
-            np.asarray(factor[start - 1 : start])
-            if start
-            else np.full((1, block.shape[1]), np.nan),
-            block[:-1],
-        )
-    )
-    with np.errstate(all="ignore"):
-        ratio = block / before
-    bad, effective, k, k_bad = audit_actions(
-        previous,
-        ratio,
-        split,
-        cash,
-        source,
-        listed,
-        tolerance=meta.get("action_tolerance", 0.005),
-        k_min=meta.get("action_k_min", 0.85),
-    )
-    usable = listed & np.isfinite(ratio) & (ratio > 0)
-    event = listed & ((split != 1) | (cash != 0))
-    ii, jj = np.nonzero(bad)
     reconciliation = dict(
-        checked=int(((usable & (np.abs(ratio - 1) > EPSILON)) | event).sum()),
-        failed=int(bad.sum()),
-        diluted_checked=int((listed & (source == 5)).sum()),
-        diluted_failed=int(k_bad.sum()),
-        examples=[
-            dict(
-                symbol=str(symbols[j]),
-                date=str(ds[start + i]),
-                ratio=float(ratio[i, j]),
-                theta=float(effective[i, j]),
-                source=int(source[i, j]),
-            )
-            for i, j in zip(ii[:20], jj[:20], strict=True)
-        ],
+        checked=0, failed=0, diluted_checked=0, diluted_failed=0, examples=[]
     )
-    changed = usable & (np.abs(ratio - 1) > NOISE)
-    missing = changed & ~event
-    ii, jj = np.nonzero(missing)
-    return dict(
+    result = dict(
         status="complete",
-        checked=int(changed.sum()),
-        failed=int(missing.sum()),
-        examples=[
-            dict(symbol=str(symbols[j]), date=str(ds[start + i]))
-            for i, j in zip(ii[:20], jj[:20], strict=True)
-        ],
+        checked=0,
+        failed=0,
+        examples=[],
         reconciliation=reconciliation,
     )
+    for rows in _row_blocks(
+        end - start, len(symbols), closes, factors, listed, split, cash, source
+    ):
+        previous, seed = _previous_close(closes[rows], seed)
+        block = factors[rows]
+        # 整个区间从首日开始时，首行 NaN 会将分母提升到双精度。后续块保持同一类型。
+        before = np.vstack((prior, block[:-1]))
+        prior = np.asarray(block[-1:], dtype=before.dtype)
+        with np.errstate(all="ignore"):
+            ratio = block / before
+        del before
+        live = listed[rows]
+        codes = source[rows]
+        bad, effective, _, k_bad = audit_actions(
+            previous,
+            ratio,
+            split[rows],
+            cash[rows],
+            codes,
+            live,
+            tolerance=meta.get("action_tolerance", 0.005),
+            k_min=meta.get("action_k_min", 0.85),
+        )
+        usable = live & np.isfinite(ratio) & (ratio > 0)
+        event = live & ((split[rows] != 1) | (cash[rows] != 0))
+        distance = np.abs(ratio - 1)
+        reconciliation["checked"] += int(
+            ((usable & (distance > EPSILON)) | event).sum()
+        )
+        reconciliation["failed"] += int(bad.sum())
+        reconciliation["diluted_checked"] += int((live & (codes == 5)).sum())
+        reconciliation["diluted_failed"] += int(k_bad.sum())
+        offset = start + rows.start
+        problems = reconciliation["examples"]
+        for i, j in _examples(bad, problems):
+            problems.append(
+                dict(
+                    symbol=str(symbols[j]),
+                    date=str(ds[offset + i]),
+                    ratio=float(ratio[i, j]),
+                    theta=float(effective[i, j]),
+                    source=int(codes[i, j]),
+                )
+            )
+        changed = usable & (distance > NOISE)
+        missing = changed & ~event
+        result["checked"] += int(changed.sum())
+        result["failed"] += int(missing.sum())
+        for i, j in _examples(missing, result["examples"]):
+            result["examples"].append(
+                dict(symbol=str(symbols[j]), date=str(ds[offset + i]))
+            )
+    return result
 
 
 def audit_open_masks(store, dates):
