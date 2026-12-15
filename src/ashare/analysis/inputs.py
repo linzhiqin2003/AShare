@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ashare._carry import carry_in_buffer
+
 from .adapters import INDEX_FIELDS
 
 
@@ -59,13 +61,7 @@ def field(panel, name, dtype=float):
 def carry_forward(values):
     """沿时间轴用最近一个有效值填 NaN（panelbt 估值价的口径）。"""
     v = np.array(values, dtype=float, copy=True)
-    valid = np.isfinite(v)
-    index = np.where(valid, np.arange(len(v))[:, None], 0)
-    np.maximum.accumulate(index, axis=0, out=index)
-    out = v[index, np.arange(v.shape[1])[None, :]]
-    seen = np.maximum.accumulate(valid, axis=0)
-    out[~seen] = np.nan
-    return out
+    return carry_in_buffer(v, np.isfinite(v))
 
 
 def total_returns(panel):
@@ -80,10 +76,13 @@ def total_returns(panel):
     主干 `ashare.risk.data.adjusted_returns` 用同一个后复权价，但停牌缺价记 NaN（风险模型
     不能把停牌日当作收益 0 去估计因子收益）；这里要的是持仓的估值收益，所以沿用。
     """
-    price = carry_forward(field(panel, "close") * field(panel, "adj_factor"))
-    r = np.full_like(price, np.nan)
+    price = field(panel, "close") * field(panel, "adj_factor")
+    price = carry_in_buffer(price, np.isfinite(price))
+    r = np.empty_like(price)
+    r[:1] = np.nan
     with np.errstate(invalid="ignore", divide="ignore"):
-        r[1:] = price[1:] / price[:-1] - 1
+        np.divide(price[1:], price[:-1], out=r[1:])
+        r[1:] -= 1
     r[1:][~(price[:-1] > 0)] = np.nan
     return r
 

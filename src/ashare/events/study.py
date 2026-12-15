@@ -45,6 +45,8 @@ import numpy as np
 import polars as pl
 from scipy import stats as _stats
 
+from ashare._carry import carry_in_buffer
+
 from .table import AlignedEvents, align
 
 
@@ -58,11 +60,12 @@ def daily_returns(close, adj_factor, has_quote, is_listed=None):
     price = close * np.asarray(adj_factor, dtype=np.float64)
     valid = np.asarray(has_quote, dtype=bool) & np.isfinite(price) & (price > 0)
     t, n = price.shape
-    idx = np.where(valid, np.arange(t)[:, None], -1)
-    np.maximum.accumulate(idx, axis=0, out=idx)
-    filled = np.where(idx >= 0, price[np.maximum(idx, 0), np.arange(n)], np.nan)
-    ret = np.full((t, n), np.nan)
-    ret[1:] = filled[1:] / filled[:-1] - 1.0
+    filled = carry_in_buffer(price, valid)
+    del price, valid
+    ret = np.empty((t, n))
+    ret[:1] = np.nan
+    np.divide(filled[1:], filled[:-1], out=ret[1:])
+    ret[1:] -= 1.0
     if is_listed is not None:
         ret[~np.asarray(is_listed, dtype=bool)] = np.nan
     return ret
@@ -80,18 +83,17 @@ def size_industry_groups(industry, market_cap, buckets=5, listed=None):
     industry = np.asarray(industry)
     cap = np.asarray(market_cap, dtype=np.float64)
     t, n = cap.shape
-    valid = np.isfinite(cap) & (cap > 0)
-    idx = np.where(valid, np.arange(t)[:, None], -1)
-    np.maximum.accumulate(idx, axis=0, out=idx)
-    filled = np.where(idx >= 0, cap[np.maximum(idx, 0), np.arange(n)], np.nan)
-    lag = np.full_like(cap, np.nan)
-    lag[1:] = filled[:-1]
+    # 先滞后一天，直接在滞后缓冲里填充。上市状态只筛选当日分位组。
+    lag = np.empty_like(cap)
+    lag[:1] = np.nan
+    lag[1:] = cap[:-1]
+    lag = carry_in_buffer(lag, np.isfinite(lag) & (lag > 0))
     if listed is not None:
         lag[~np.asarray(listed, dtype=bool)] = np.nan
     with np.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         edges = np.nanquantile(lag, np.linspace(0, 1, buckets + 1)[1:-1], axis=1).T
-    bucket = np.zeros(cap.shape, dtype=np.int64)
+    bucket = np.zeros((t, n), dtype=np.int64)
     for k in range(buckets - 1):
         bucket += lag > edges[:, k : k + 1]
     _, dense = np.unique(industry, return_inverse=True)
