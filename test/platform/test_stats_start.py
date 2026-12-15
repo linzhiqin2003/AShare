@@ -73,3 +73,26 @@ def test_concurrent_queries_share_the_active_statistics_worker(panel, monkeypatc
     assert len(workers) == 1
     assert not service._computing
     assert service.stats()[1]["fields"][0]["latest_count"] == 1
+
+
+def test_stats_does_not_start_work_without_recording_the_version(panel, monkeypatch):
+    service = datastatus.DataStatus(panel)
+    started = []
+
+    class Full(set):
+        def add(self, key):
+            raise MemoryError("cannot register")
+
+    monkeypatch.setattr(service, "_computing", Full())
+    monkeypatch.setattr(
+        datastatus,
+        "threading",
+        SimpleNamespace(
+            Thread=lambda **kw: SimpleNamespace(
+                start=lambda: started.append(kw["name"])
+            )
+        ),
+    )
+    with pytest.raises(MemoryError, match="cannot register"):
+        service.stats()
+    assert not started
