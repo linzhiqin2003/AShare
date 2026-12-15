@@ -20,6 +20,39 @@ class Board(IntEnum):
     BSE = 3
 
 
+# Bound temporary price differences, thresholds and masks independently of history.
+_PERMISSION_BLOCK = 65536
+
+
+def _permission_blocks(p, up, down, stop, high=None, low=None):
+    shape = p.shape
+    p, up, down, stop = p.ravel(), up.ravel(), down.ravel(), stop.ravel()
+    if high is not None:
+        high, low = high.ravel(), low.ravel()
+    buy = np.empty(shape, dtype=np.bool_)
+    sell = np.empty(shape, dtype=np.bool_)
+    buy_view, sell_view = buy.ravel(), sell.ravel()
+    for first in range(0, p.size, _PERMISSION_BLOCK):
+        pos = slice(first, first + _PERMISSION_BLOCK)
+        price = p[pos]
+        valid = np.isfinite(price) & (price > 0) & ~stop[pos]
+        upper = up[pos] - PRICE_TOL
+        lower = down[pos] + PRICE_TOL
+        at_up = price >= upper
+        at_down = price <= lower
+        if high is not None:
+            h, lo = high[pos], low[pos]
+            one_price = np.isfinite(h) & np.isfinite(lo) & (np.abs(h - lo) <= PRICE_TOL)
+            at_up |= one_price & (h >= upper)
+            at_down |= one_price & (lo <= lower)
+        # A missing limit disables both price tests in that direction only.
+        at_up &= np.isfinite(up[pos])
+        at_down &= np.isfinite(down[pos])
+        np.logical_and(valid, ~at_up, out=buy_view[pos])
+        np.logical_and(valid, ~at_down, out=sell_view[pos])
+    return buy, sell
+
+
 def price_permissions(exec_price, up_limit, down_limit, suspended):
     """Directional price limits and suspensions, without intraday range rules."""
     p, up, down = [
@@ -28,6 +61,10 @@ def price_permissions(exec_price, up_limit, down_limit, suspended):
     stop = np.asarray(suspended, dtype=np.bool_)
     if any(x.shape != p.shape for x in (up, down, stop)):
         raise ValueError("price_permissions: all inputs must have the same shape")
+    if p.size > 2 * _PERMISSION_BLOCK and all(
+        a.flags.c_contiguous for a in (p, up, down, stop)
+    ):
+        return _permission_blocks(p, up, down, stop)
     valid = np.isfinite(p) & (p > 0) & ~stop
     at_up = np.isfinite(up) & (p >= up - PRICE_TOL)
     at_down = np.isfinite(down) & (p <= down + PRICE_TOL)
@@ -49,6 +86,10 @@ def tradability(
     stop = np.asarray(suspended, dtype=np.bool_)
     if any(x.shape != p.shape for x in (h, lo, up, down, stop)):
         raise ValueError("tradability: all inputs must have the same shape")
+    if p.size > 2 * _PERMISSION_BLOCK and all(
+        a.flags.c_contiguous for a in (p, up, down, stop, h, lo)
+    ):
+        return _permission_blocks(p, up, down, stop, h, lo)
     buy, sell = price_permissions(p, up, down, stop)
     one_price = np.isfinite(h) & np.isfinite(lo) & (np.abs(h - lo) <= PRICE_TOL)
     locked_up = one_price & np.isfinite(up) & (h >= up - PRICE_TOL)
