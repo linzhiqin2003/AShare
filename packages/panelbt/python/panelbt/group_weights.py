@@ -6,7 +6,7 @@ from copy import copy
 import numpy as np
 
 from . import _core
-from ._readonly import contiguous, readonly
+from ._readonly import borrow_view, contiguous, readonly
 
 
 class GroupExposureCache:
@@ -30,15 +30,17 @@ class GroupExposureCache:
         Pass the returned object as exposure_cache within the context only.
         Allow eight bytes per active cell for returns, plus 24 for risks in
         full mode. All bound views stay read-only until the context exits.
-        Do not mutate their backing storage through other aliases.
+        If a writeable flag cannot be restored, a separate read-only view
+        is bound. Never mutate the storage through the original or any alias.
         """
         bound = copy(self)
-        bound._price = price
+        bound._arrays = [borrow_view(a) for a in self._arrays]
+        bound._price = borrow_view(price)
         bound._price_key = (self._identity([price], execution_start), weights_only)
         bound._native = _core.ExposureCache(
             len(self._arrays[0]), len(self._arrays) - 3, True
         )
-        with readonly([*self._arrays, price]):
+        with readonly([*bound._arrays, bound._price]):
             try:
                 yield bound
             finally:
