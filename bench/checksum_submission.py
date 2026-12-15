@@ -102,12 +102,46 @@ def measure(name):
         )
 
 
+def hits():
+    """使每个表达式的缓存都跨越 8 MiB，核对首次求值与每次命中。"""
+    import numpy as np
+
+    from ashare.factor import Evaluator, field
+    from bench.panelops.factor_cache import Source
+    from bench.panelops.factor_cache import measure as timed
+
+    source = Source(1152, 1024)
+    source.x = np.random.default_rng(145).normal(size=(1152, 1024))
+    source.x[::83, 1::19] = np.nan
+    mask = source.x > -1
+    expressions = [field("x") + i for i in range(6)]
+    with tempfile.TemporaryDirectory() as folder:
+        ev = Evaluator(Path(folder))
+
+        def consume():
+            h = hashlib.sha256()
+            for i, values in ev.evaluate_many(expressions, source, mask=mask):
+                h.update(str(i).encode())
+                h.update(memoryview(values).cast("B"))
+            return h.hexdigest()
+
+        cold = consume()
+        assert not ev.cache_hit
+        assert consume() == cold and ev.cache_hit
+        row = timed("hits", consume)
+        assert ev.cache_hit and ev.last_batch["cache_hits"] == len(expressions)
+        assert cold == row["sha256"]
+        return row
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         result = [
             json.loads(subprocess.check_output([sys.executable, "-P", __file__, name]))
             for name in CASES
         ]
+    elif sys.argv[1] == "--hits":
+        result = [hits()]
     else:
         result = measure(sys.argv[1])
     print(json.dumps(result))
