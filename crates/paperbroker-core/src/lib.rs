@@ -525,21 +525,22 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
     fn reject(&mut self, reason: Reject, id: Option<u64>) {
         self.emit(json!({"type":"rejected","time":self.state.time,"reason":reason,"id":id}));
     }
-    fn reserve(&self, o: &Order) -> i64 {
-        if o.side == Side::Sell || o.remaining == 0 {
+    fn reserve_for(&self, o: &Order, remaining: i64, notional: i64, fees: &Fees) -> i64 {
+        if o.side == Side::Sell || remaining == 0 {
             return 0;
         }
-        o.remaining * o.price
+        let limit = remaining * o.price;
+        limit
             + self
                 .costs
                 .cumulative(
                     o.symbol,
                     self.state.config.instruments.get(o.symbol),
                     o.side,
-                    o.notional + o.remaining * o.price,
+                    notional + limit,
                 )
                 .total()
-            - o.fees.total()
+            - fees.total()
     }
     pub fn apply(&mut self, input: Input) {
         if input.time() < self.state.time {
@@ -638,7 +639,10 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                     self.reject(Reject::UnknownOrder, Some(id));
                     return;
                 }
-                self.finish((id - self.state.order_offset - 1) as usize, "cancelled");
+                let i = (id - self.state.order_offset - 1) as usize;
+                let s = self.state.orders[i].symbol;
+                self.finish(i, "cancelled");
+                self.active[s].retain(|&j| j != i);
             }
             Input::Transfer { amount, .. } => {
                 let cash = self.state.cash as i128 + amount as i128;
@@ -688,6 +692,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 for i in 0..self.state.orders.len() {
                     if self.state.orders[i].status == "open" {
                         self.finish(i, "expired");
+                        self.active[self.state.orders[i].symbol].clear();
                     }
                 }
                 self.actions(&actions, day);
@@ -815,7 +820,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             fees: Fees::default(),
             status: "open".into(),
         };
-        o.reserve = self.reserve(&o);
+        o.reserve = self.reserve_for(&o, o.remaining, o.notional, &o.fees);
         if o.reserve > self.state.cash {
             self.reject(Reject::Cash, None);
             return;
@@ -831,6 +836,7 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         self.emit(json!({"type":"accepted","time":self.state.time,"id":id}));
         self.changed(Some(symbol));
     }
+    // The caller updates the active index, once per batch when matching or expiring.
     fn finish(&mut self, i: usize, status: &str) {
         let o = &mut self.state.orders[i];
         self.state.cash += o.reserve;
@@ -844,7 +850,6 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
         }
         let (id, remaining) = (o.id, o.remaining);
         self.emit(json!({"type":"ended","time":self.state.time,"id":id,"status":status,"remaining":remaining}));
-        self.active[s].retain(|&j| j != i);
         self.changed(Some(s));
     }
     pub fn validate_quotes(rows: &[i64], symbols: usize) -> Result<(), String> {
@@ -949,8 +954,14 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             ((volume as i128 * self.state.config.participation_ppm as i128) / 1_000_000) as i64;
         let mut ask = q[10].max(0);
         let mut bid = q[12].max(0);
-        for i in self.active[s].clone() {
-            let o = self.state.orders[i].clone();
+        let mut ended = false;
+        let mut prices = [None, None];
+        for cursor in 0..self.active[s].len() {
+            if capacity <= 0 {
+                break;
+            }
+            let i = self.active[s][cursor];
+            let o = &self.state.orders[i];
             let buy = o.side == Side::Buy;
             if q[1] <= o.time || (!auction && self.state.quote_received[s] < o.time) {
                 continue;
@@ -965,22 +976,24 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             if !auction && book == 0 {
                 continue;
             }
-            let base = if auction {
-                if q[17] == 1 { q[3] } else { q[2] }
-            } else if book > 0 {
-                book
-            } else {
-                q[2]
-            };
-            let slip = self.state.config.slippage_ticks * self.tick(s)
-                + rate_ceil(base, self.state.config.slippage_ppm);
-            let raw = if buy { base + slip } else { base - slip };
-            let tick = self.tick(s);
-            let price = if buy {
-                (raw + tick - 1) / tick * tick
-            } else {
-                raw / tick * tick
-            };
+            // The quote and per-symbol execution rules stay fixed for this batch.
+            let price = *prices[buy as usize].get_or_insert_with(|| {
+                let base = if auction {
+                    auction_price
+                } else if book > 0 {
+                    book
+                } else {
+                    q[2]
+                };
+                let tick = self.tick(s);
+                let slip = self.state.config.slippage_ticks * tick
+                    + rate_ceil(base, self.state.config.slippage_ppm);
+                if buy {
+                    (base + slip + tick - 1) / tick * tick
+                } else {
+                    (base - slip) / tick * tick
+                }
+            });
             if price <= 0
                 || (buy && price > o.price)
                 || (!buy && price < o.price)
@@ -1001,26 +1014,23 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                 continue;
             }
             let value = price * qty;
-            let cumulative = self.costs.cumulative(
-                s,
-                self.state.config.instruments.get(s),
-                o.side,
-                o.notional + value,
-            );
+            let notional = o.notional + value;
+            let cumulative =
+                self.costs
+                    .cumulative(s, self.state.config.instruments.get(s), o.side, notional);
             let fees = cumulative.difference(&o.fees);
             if !buy && self.state.cash as i128 + value as i128 - (fees.total() as i128) < 0 {
                 self.reject(Reject::Cash, Some(o.id));
                 self.finish(i, "unaffordable_fees");
+                ended = true;
                 continue;
             }
-            let mut next = o.clone();
-            next.remaining -= qty;
-            next.notional += value;
-            next.fees = cumulative;
-            next.reserve = self.reserve(&next);
+            let (id, side) = (o.id, o.side);
+            let remaining = o.remaining - qty;
+            let reserve = self.reserve_for(o, remaining, notional, &cumulative);
             if buy {
-                self.state.frozen += next.reserve - o.reserve;
-                self.state.cash += o.reserve - next.reserve - value - fees.total();
+                self.state.frozen += reserve - o.reserve;
+                self.state.cash += o.reserve - reserve - value - fees.total();
                 let p = &mut self.state.positions[s];
                 p.total += qty;
                 p.cost += value + fees.total();
@@ -1046,7 +1056,11 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
             }
             self.state.fees.add(&fees);
             self.state.day_fees.add(&fees);
-            self.state.orders[i] = next;
+            let next = &mut self.state.orders[i];
+            next.remaining = remaining;
+            next.notional = notional;
+            next.fees = cumulative;
+            next.reserve = reserve;
             capacity -= qty;
             if !auction && book > 0 {
                 if buy {
@@ -1055,11 +1069,16 @@ impl<C: CostModel, L: LotRule> Engine<C, L> {
                     bid -= qty;
                 }
             }
-            self.emit(json!({"type":"fill","time":self.state.time,"quote_time":q[1],"id":o.id,"symbol":s,"side":o.side,"qty":qty,"price":price,"fees":fees,"auction":auction,"fallback":!auction && book<0}));
+            self.emit(json!({"type":"fill","time":self.state.time,"quote_time":q[1],"id":id,"symbol":s,"side":side,"qty":qty,"price":price,"fees":fees,"auction":auction,"fallback":!auction && book<0}));
             self.changed(Some(s));
-            if self.state.orders[i].remaining == 0 {
+            if remaining == 0 {
                 self.finish(i, "filled");
+                ended = true;
             }
+        }
+        if ended {
+            // Keep FIFO order, including skipped orders ahead of the first fill.
+            self.active[s].retain(|&i| self.state.orders[i].status == "open");
         }
     }
 }
@@ -1224,6 +1243,105 @@ mod regression_tests {
         assert_eq!(b.state.frozen, 0);
         assert_eq!(b.state.cash, 10000000000 - 10000000 - 50000);
     }
+    #[test]
+    fn compaction_preserves_blocked_and_partially_filled_orders() {
+        let mut b = broker();
+        b.apply(Input::Session {
+            time: 0,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        b.feed(&quote(1, 0)).unwrap();
+        for price in [90000, 100000, 100000, 90000, 100000, 100000] {
+            b.apply(Input::Order {
+                time: 2,
+                symbol: 0,
+                side: Side::Buy,
+                kind: Kind::Limit,
+                qty: 100,
+                price,
+            });
+        }
+        b.feed(&quote(3, 0)).unwrap();
+        assert_eq!(b.active[0], [0, 1, 2, 3, 4, 5]);
+        b.feed(&quote(4, 2500)).unwrap();
+        assert_eq!(b.active[0], [0, 3, 4, 5]);
+        assert_eq!(b.state.orders[4].remaining, 50);
+        b.apply(Input::Cancel { time: 5, id: 4 });
+        assert_eq!(b.active[0], [0, 4, 5]);
+        let mut q = quote(6, 4250);
+        q[9] = 90000;
+        b.feed(&q).unwrap();
+        let fills: Vec<_> = b
+            .drain()
+            .into_iter()
+            .filter(|e| e["type"] == "fill")
+            .map(|e| (e["id"].as_u64().unwrap(), e["qty"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(
+            fills,
+            [(2, 100), (3, 100), (5, 50), (1, 100), (5, 50), (6, 25)]
+        );
+        assert_eq!(b.active[0], [5]);
+        assert_eq!(b.state.orders[5].remaining, 75);
+        b.apply(Input::Session {
+            time: 7,
+            day: 1,
+            phase: Phase::Closed,
+        });
+        b.apply(Input::Settle {
+            time: 8,
+            day: 1,
+            actions: Vec::new(),
+            interest: 0,
+        });
+        assert!(b.active[0].is_empty());
+        assert_eq!(b.state.orders[5].status, "expired");
+        assert_eq!(b.state.frozen, 0);
+    }
+
+    #[test]
+    fn fee_rejections_release_shares_without_using_capacity() {
+        let mut b = broker();
+        b.apply(Input::Session {
+            time: 0,
+            day: 1,
+            phase: Phase::Continuous,
+        });
+        b.state.cash = 0;
+        b.state.positions[0].total = 300;
+        b.state.positions[0].sellable = 300;
+        let mut q = quote(1, 0);
+        q[14] = 100;
+        b.feed(&q).unwrap();
+        for price in [100, 200, 100] {
+            b.apply(Input::Order {
+                time: 2,
+                symbol: 0,
+                side: Side::Sell,
+                kind: Kind::Limit,
+                qty: 100,
+                price,
+            });
+        }
+        q[1] = 3;
+        b.feed(&q).unwrap();
+        q[1] = 4;
+        q[7] = 1000;
+        q[11] = 100;
+        b.feed(&q).unwrap();
+        assert_eq!(b.state.orders[0].status, "unaffordable_fees");
+        assert_eq!(b.state.orders[2].status, "unaffordable_fees");
+        assert_eq!(b.active[0], [1]);
+        assert_eq!(b.state.positions[0].sellable, 200);
+        assert_eq!(b.state.positions[0].frozen, 100);
+        b.feed(&quote(5, 2000)).unwrap();
+        assert!(b.active[0].is_empty());
+        assert_eq!(b.state.orders[1].status, "filled");
+        assert_eq!(b.state.positions[0].total, 200);
+        assert_eq!(b.state.positions[0].frozen, 0);
+    }
+
     #[test]
     fn locked_open_auction_never_fills() {
         let mut b = broker();
