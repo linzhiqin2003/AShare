@@ -922,6 +922,7 @@ source, config = from_panel(ds, start="2023-06-01")   # 交给 model_series
 - `dsl`：WorldQuant 式、国君式公式的翻译用语言（口径集中在这一个文件）；`qlib`：Qlib 表达式字符串到 `Expr` 的确定性转换；`ops`：用现有算子精确组合出的算子。
 - `registry_from_module(模块, 前缀, 条数, notes=..., excluded=...)`：从「一个函数一条因子」的模块构造注册表，按名字挂元数据标记 `notes`（`(标记, 编号)`），`registry.with_note(标记)` 筛选。
 - `inputs`：取数（`load_inputs`）与参考实现的输入（`reference_frames`）；`verify`：候选对独立参考实现逐格核对，支持「已知例外」（`KnownException`：只对条件成立、按正常规则不过关、候选恰为声明值的格子生效，单独计数）。
+  公式因子与模拟盘的 `industry_l1` 由原始行业码生成：保留正数，缺失为 −1，类型为 int64。对面板中的 uint32 行业码直接构造有符号结果，避免同时保留两张全宽的 int64 表。两端原有的可写性、缓存和取数时点不变。
 - `plugins`：`discover()` 列出全部因子集，`load_registry(名字, **选项)` 取注册表。内置的有示例集 `example`（两条自编因子和它们的参考实现）和 `alpha158`、`alpha101`、`gtja191`。
 
 外部包的最小写法：
