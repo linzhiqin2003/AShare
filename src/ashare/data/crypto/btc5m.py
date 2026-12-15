@@ -180,6 +180,22 @@ def _aggregate_subminute(df: pl.DataFrame, bar_ms: int) -> pl.DataFrame:
     )
 
 
+def _strict_spot_order(df: pl.DataFrame, bar_ms: int) -> bool:
+    """核对实际毫秒列和包间边界。长周期求和对内存布局敏感，沿用完整排序。"""
+    if bar_ms not in (SECOND, MINUTE, 5 * SECOND, 5 * MINUTE):
+        return False
+    times = df["open_time"]
+    return (
+        times.dtype == pl.Int64
+        # 先筛掉乱序的重叠归档，再分配相邻比较的掩码，排除相等的时间戳。
+        and times.is_sorted()
+        # 有空值时即使可见数值相同，重组后的 IPC 字节也可能不同。
+        and not any(df.null_count().row(0))
+        and (times[1:] > times[:-1]).all()
+        and (bar_ms != 5 * SECOND or (times % SECOND == 0).all())
+    )
+
+
 def load_spot_bars(
     start=None,
     end=None,
@@ -249,7 +265,10 @@ def load_spot_bars(
         df = df.filter(pl.col("open_time") >= start_ms)
     if end_ms is not None:
         df = df.filter(pl.col("open_time") < end_ms)
-    df = df.unique(subset=["open_time"], keep="last").sort("open_time")
+    if df.height >= 4096 and _strict_spot_order(df, bar_ms):
+        df = df.rechunk().set_sorted("open_time")
+    else:
+        df = df.unique(subset=["open_time"], keep="last").sort("open_time")
 
     if base_interval == "1m" and bar_ms > MINUTE:
         return minute.aggregate(df, interval=bar_ms)
