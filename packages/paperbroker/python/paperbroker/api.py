@@ -271,17 +271,21 @@ class Broker:
                 self.journal.archive(summary)
         return events
 
+    def report_inputs(self) -> tuple[Event, list[str], list[int], list[Event]]:
+        """Return detached account, names, marks and orders from the same ledger state."""
+        account, names, marks, orders = json.loads(self._core.report_inputs())
+        return account, names, marks, orders
+
     def summary(self) -> Event:
         """Compact report data, with positions identified explicitly by symbol ID."""
-        state = json.loads(self.dump())
-        account = self.account()
+        account, _, marks, orders = self.report_inputs()
         account["positions"] = [
             p
             | dict(
                 symbol=self.symbols[i],
                 symbol_id=i,
-                mark=state["marks"][i],
-                market_value=p["total"] * state["marks"][i],
+                mark=marks[i],
+                market_value=p["total"] * marks[i],
                 cost_price=p["cost"] / p["total"] if p["total"] else 0,
             )
             for i, p in enumerate(account["positions"])
@@ -289,11 +293,11 @@ class Broker:
         ]
         return dict(
             version=3,
-            day=state["day"],
+            day=account["day"],
             money_scale=SCALE,
             account=account,
             fills=[e for e in self.history if e["type"] == "fill"],
-            orders=state["orders"],
+            orders=orders,
             events=list(self.history),
         )
 
@@ -543,6 +547,14 @@ class Broker:
             if e["seq"] > after:
                 events[e["seq"]] = e
         return [events[key] for key in sorted(events)]
+
+    def session_state(self) -> Event:
+        """Return day, time, phase and settled_day as of this call."""
+        return json.loads(self._core.session_state())
+
+    def quote_snapshot(self) -> list[list[int] | None]:
+        """Copy the latest rows in symbol ID order, with None for missing quotes."""
+        return self._core.quote_snapshot()
 
     def dump(self) -> bytes:
         """Return canonical deterministic state bytes (excluding the output queue)."""

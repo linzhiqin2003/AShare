@@ -188,6 +188,27 @@ impl BrokerCore {
     fn account(&self) -> String {
         serde_json::to_string(&self.engine.account_snapshot()).expect("integer account")
     }
+    fn session_state(&self) -> String {
+        let s = &self.engine.state;
+        serde_json::json!({
+            "day":s.day,
+            "time":s.time,
+            "phase":s.phase,
+            "settled_day":s.settled_day,
+        })
+        .to_string()
+    }
+    fn quote_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        // Copy the rows directly to Python lists while the engine is borrowed.
+        pyo3::types::PyList::new(
+            py,
+            self.engine
+                .state
+                .quotes
+                .iter()
+                .map(|row| row.as_ref().map(|q| q.as_slice())),
+        )
+    }
     fn events(&mut self) -> String {
         self.engine.drain_json()
     }
@@ -196,6 +217,23 @@ impl BrokerCore {
         Ok(Self {
             engine: Engine::restore(state).map_err(PyValueError::new_err)?,
         })
+    }
+    /// Read account, names, marks and orders under one shared engine borrow.
+    fn report_inputs(&self) -> String {
+        let state = &self.engine.state;
+        let names: Vec<_> = state
+            .config
+            .instruments
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        serde_json::to_string(&(
+            self.engine.account_snapshot(),
+            names,
+            &state.marks,
+            &state.orders,
+        ))
+        .expect("integer report")
     }
 }
 #[pymodule]
