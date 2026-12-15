@@ -44,6 +44,9 @@ fn tiled_and_narrow_outputs_keep_eviction_order_and_missing_values() {
         (131, 513, 131),
         (377, 919, 252),
         (384, 1301, 19),
+        (129, 2048, 129),
+        (129, 2049, 3),
+        (133, 4097, 128),
     ] {
         let mut r = Vec::new();
         let mut p = Vec::new();

@@ -127,7 +127,7 @@ fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) 
     variance.max(0.)
 }
 
-const BIAS_WIDTH: usize = 128;
+const BIAS_WIDTH: usize = 512;
 
 #[derive(Clone, Copy, Default)]
 struct BiasWindow {
@@ -198,18 +198,17 @@ impl BiasPanel<'_> {
             return;
         }
 
-        let mut states = [BiasWindow::default(); BIAS_WIDTH];
-        let states = &mut states[..width];
+        let mut states = vec![BiasWindow::default(); width];
         for i in 0..self.window - 1 {
-            self.update::<true>(i * self.n + first, states);
+            self.update::<true>(i * self.n + first, &mut states);
         }
         for (i, mut day) in dest.column_iter_mut().enumerate() {
             // Recompute the same ratio on eviction instead of keeping a ring
             // of window * width observations per task.
             if i > 0 {
-                self.update::<false>((i - 1) * self.n + first, states);
+                self.update::<false>((i - 1) * self.n + first, &mut states);
             }
-            self.update::<true>((i + self.window - 1) * self.n + first, states);
+            self.update::<true>((i + self.window - 1) * self.n + first, &mut states);
             for (value, state) in day.iter_mut().zip(states.iter()) {
                 *value = state.deviation(self.window);
             }
@@ -234,9 +233,7 @@ pub fn rolling_bias(
             p,
             n,
             window,
-            width: n
-                .div_ceil(pool.current_num_threads() * 2)
-                .clamp(16, BIAS_WIDTH),
+            width: n.div_ceil(pool.current_num_threads()).clamp(16, BIAS_WIDTH),
         };
         pool.install(|| {
             panel.fill(0, nalgebra::DMatrixViewMut::from_slice(&mut out, n, rows));
