@@ -104,6 +104,19 @@ def _diluted_check(previous, ratio, split, cash, dilution_min):
     return theta, ~((k >= dilution_min) & (k < 1))
 
 
+def _factor_ratios(factors, prior_factor=None):
+    old = np.concatenate(
+        (
+            np.full((1, factors.shape[1]), np.nan)
+            if prior_factor is None
+            else prior_factor[None, :],
+            factors[:-1],
+        )
+    )
+    with np.errstate(all="ignore"):
+        return factors / old
+
+
 def reconciliation_check(
     previous,
     factors,
@@ -116,17 +129,16 @@ def reconciliation_check(
     source=None,
     dilution_min=DILUTION_MIN,
 ):
-    old = np.concatenate(
-        (
-            np.full((1, factors.shape[1]), np.nan)
-            if prior_factor is None
-            else prior_factor[None, :],
-            factors[:-1],
-        )
+    ratio = _factor_ratios(factors, prior_factor)
+    return _check_events(
+        previous, ratio, split, cash, listed, tolerance, source, dilution_min
     )
+
+
+def _check_events(
+    previous, ratio, split, cash, listed, tolerance, source, dilution_min
+):
     with np.errstate(all="ignore"):
-        ratio = factors / old
-        del old
         theta = implied_ratio(previous, split, cash)
         diluted = (
             np.zeros(split.shape, bool) if source is None else listed & (source == 5)
@@ -195,9 +207,11 @@ def reconcile(
     valid, diagnostics = dividend_rows(table, dates, symbols)
     lookup = {s: j for j, s in enumerate(symbols)}
     groups = defaultdict(list)
-    for row in valid.sort("ts_code", "ex_date", "_stock_key", "_cash_key").iter_rows(
-        named=True
-    ):
+    keys = ("ts_code", "ex_date", "_stock_key", "_cash_key")
+    if len(valid) >= 1024:
+        # 先完成统计和去重，再缩小排序和常驻候选记录，保留裁决所需的原始值。
+        valid = valid.select(*keys, "_known", "_records", "stk_div", "cash_div_tax")
+    for row in valid.sort(*keys).iter_rows(named=True):
         if row["ts_code"] in lookup and (row.get("stk_div") or row.get("cash_div_tax")):
             groups[lookup[row["ts_code"]]].append(row)
     counts, years = Counter(), Counter()
@@ -215,10 +229,7 @@ def reconcile(
         factor = np.array(arrays["adj_factor"][:, left:right])
         listed = np.array(arrays["is_listed"][:, left:right])
         previous = prior_prices(close)
-        with np.errstate(all="ignore"):
-            ratio = factor / np.concatenate(
-                (np.full((1, right - left), np.nan), factor[:-1])
-            )
+        ratio = _factor_ratios(factor)
         valid_ratio = listed & np.isfinite(ratio) & (ratio > 0)
         significant = valid_ratio & (np.abs(ratio - 1) > FACTOR_NOISE)
         split = np.where(significant, ratio, 1.0)
@@ -227,7 +238,7 @@ def reconcile(
         for local, j in enumerate(range(left, right)):
             assigned = defaultdict(list)
             moved_targets = set()
-            for row in groups.get(j, []):
+            for row in groups.pop(j, ()):
                 origin = int(np.searchsorted(dates, row["ex_date"]))
                 if origin >= len(dates):
                     continue
@@ -264,18 +275,13 @@ def reconcile(
                 )
         split[~listed], cash[~listed] = np.nan, np.nan
         source[~listed] = 0
-        check, bad, ratios, theta = reconciliation_check(
-            previous,
-            factor,
-            split,
-            cash,
-            listed,
-            tolerance=tolerance,
-            source=source,
-            dilution_min=dilution_min,
+        # 事件已经落位，因子比仍是同一份只读的推导结果。
+        del close, factor, significant, valid_ratio
+        check, bad, ratio, theta = _check_events(
+            previous, ratio, split, cash, listed, tolerance, source, dilution_min
         )
         for i, j in np.argwhere(source == 5):
-            k = dilution_ratio(previous[i, j], ratios[i, j], split[i, j], cash[i, j])
+            k = dilution_ratio(previous[i, j], ratio[i, j], split[i, j], cash[i, j])
             dilution_values.append(k)
             if len(diluted_examples) < 20:
                 diluted_examples.append(
@@ -283,7 +289,7 @@ def reconcile(
                         symbol=str(symbols[left + j]),
                         date=str(dates[i]),
                         previous=float(previous[i, j]),
-                        ratio=float(ratios[i, j]),
+                        ratio=float(ratio[i, j]),
                         split=float(split[i, j]),
                         cash=float(cash[i, j]),
                         k=float(k),
@@ -301,7 +307,7 @@ def reconcile(
                 dict(
                     symbol=str(symbols[left + j]),
                     date=str(dates[i]),
-                    ratio=float(ratios[i, j]),
+                    ratio=float(ratio[i, j]),
                     theta=float(theta[i, j]),
                 )
             )
@@ -310,7 +316,7 @@ def reconcile(
                 dict(
                     symbol=str(symbols[left + j]),
                     date=str(dates[i]),
-                    ratio=float(ratios[i, j]),
+                    ratio=float(ratio[i, j]),
                     previous=float(previous[i, j])
                     if np.isfinite(previous[i, j])
                     else None,
@@ -329,6 +335,7 @@ def reconcile(
             equal = (existing == values) | (np.isnan(existing) & np.isnan(values))
             changed_rows = np.flatnonzero(~equal.all(axis=1))
             arrays[name][changed_rows, left:right] = values[changed_rows]
+        del bad, theta, previous, ratio
     dilution = np.array(dilution_values)
     result = dict(
         **checks,

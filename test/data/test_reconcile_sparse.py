@@ -90,3 +90,44 @@ def test_synthetic_counts_across_columns_year_and_repeat_run():
     assert first["synthetic_by_year"] == {"2023": 2, "2024": 1, "2025": 0}
     assert first["source_counts"] == {"0": 1296, "1": 1, "2": 0, "3": 3, "4": 0, "5": 0}
     assert json.dumps(first, allow_nan=False) == json.dumps(second, allow_nan=False)
+
+
+def test_wide_event_table_keeps_terms_counts_and_announcement_guard(monkeypatch):
+    n = 1025
+    dates = np.array(["20250102", "20250103"])
+    symbols = np.array([f"S{i:04}" for i in range(n)])
+    factor = np.ones((2, n))
+    factor[1] = 2.0
+    arrays = dict(
+        close=np.full_like(factor, 10.0),
+        adj_factor=factor,
+        is_listed=np.ones_like(factor, bool),
+        split=np.ones_like(factor),
+        cash_dividend=np.zeros_like(factor),
+        action_source=np.zeros_like(factor, dtype=np.uint8),
+    )
+    table = pl.DataFrame(
+        dict(
+            ts_code=symbols[::-1],
+            div_proc=["实施"] * n,
+            ex_date=["20250103"] * n,
+            imp_ann_date=["20250106"] + ["20250102"] * (n - 1),
+            stk_div=[1.0] * n,
+            cash_div_tax=[0.0] * n,
+            extra=["unused"] * n,
+        )
+    )
+    table = pl.concat([table, table.tail(1)])
+    observed = []
+    original = pl.DataFrame.iter_rows
+
+    def capture(frame, *args, **kwargs):
+        if "_records" in frame.columns:
+            observed.append(frame.columns)
+        return original(frame, *args, **kwargs)
+
+    monkeypatch.setattr(pl.DataFrame, "iter_rows", capture)
+    result = actions.reconcile(arrays, dates, symbols, table)
+    assert result["failed"] == 0 and result["checked"] == n
+    assert arrays["action_source"][1].tolist() == [2] + [1] * (n - 2) + [3]
+    assert observed and all("extra" not in fields for fields in observed)
