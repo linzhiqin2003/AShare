@@ -1,8 +1,8 @@
-"""港股合成库的故障注入测试。每次调用启动一轮独立的串行 pytest。"""
+"""港股合成面板的篡改测试。每次调用启动一轮独立的串行 pytest。"""
 
+import argparse
 import hashlib
 import json
-import re
 import resource
 import sys
 import tempfile
@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 TESTS = (
-    "test_verify_fails_on_each_fault",
     "test_verify_panel_catches_each_field",
     "test_verify_panel_catches_gap_cash_and_dropped_events",
 )
@@ -27,9 +26,8 @@ class Reports:
         root = item.funcargs["tmp_path"] / "root" / "hk"
         self.roots[item.nodeid] = root
 
-    def digest(self):
-        # 报告里的时间和本轮随机快照号每次不同。仅替换标识本次同步的编号，
-        # 故障写入的 other 及所有检查明细都参与摘要。
+    def digest(self, expected):
+        # 忽略本次执行的生成时间和耗时，核对完整的其余内容及顺序。
         records = {}
         for node, root in sorted(self.roots.items()):
             path = root / "reports" / "overseas_verify.json"
@@ -37,29 +35,22 @@ class Reports:
             assert report["verdict"] == "fail"
             report.pop("generated_at")
             report.pop("elapsed_seconds")
-            if node.endswith("[factor_snapshot]"):
-                examples = report["checks"]["factor_snapshot"]["examples"]
-                assert examples
-                for example in examples:
-                    values = example["snapshots"]
-                    assert len(values) == 2 and "other" in values
-                    for i, value in enumerate(values):
-                        if value != "other":
-                            assert re.fullmatch(r"\d{8}T\d{6}-[a-f0-9]{6}", value)
-                            values[i] = "run"
             records[node] = report
-        assert len(records) == 24
+        assert len(records) == expected
         return hashlib.sha256(
             json.dumps(records, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()
 
 
-def measure():
+def measure(single=False):
     Path("tmp").mkdir(exist_ok=True)
     reports = Reports()
     with tempfile.TemporaryDirectory(dir="tmp") as d:
         args = ["-q", "-p", "randomly", "--randomly-seed=174", f"--basetemp={d}/runs"]
-        args.extend(f"test/data/test_hk_data.py::{t}" for t in TESTS)
+        if single:
+            args.append(f"test/data/test_hk_data.py::{TESTS[0]}[split]")
+        else:
+            args.extend(f"test/data/test_hk_data.py::{t}" for t in TESTS)
         with redirect_stdout(sys.stderr):
             start, cpu = time.perf_counter_ns(), time.process_time_ns()
             rc = pytest.main(args, plugins=[reports])
@@ -69,14 +60,16 @@ def measure():
             raise SystemExit(rc)
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         return dict(
-            name="hk_faults",
+            name="hk_split" if single else "hk_faults",
             ms=ms,
             cpu_ms=cpu_ms,
             rss_bytes=rss if sys.platform == "darwin" else rss * 1024,
             reports=len(reports.roots),
-            sha256=reports.digest(),
+            sha256=reports.digest(1 if single else 16),
         )
 
 
 if __name__ == "__main__":
-    print(json.dumps([measure()], allow_nan=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--single", action="store_true", help="只复现一次拆股字段篡改")
+    print(json.dumps([measure(parser.parse_args().single)], allow_nan=False))

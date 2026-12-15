@@ -920,51 +920,10 @@ FAULTS = {
 }
 
 
-@pytest.fixture(scope="module")
-def hk_fault_template(tmp_path_factory):
-    """同一进程内只构建一次未注入故障的合成库，不共享活动的 SQLite 连接。"""
-    with TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as directory:
-        store, _, _ = make(Path(directory))
-        build_overseas(store, "all")
-        root, manifest = store.data_root, store.manifest_path
-        del store
-        assert not manifest.with_suffix(".sqlite3-wal").exists()
-        yield root
-
-
-@pytest.fixture
-def hk_fault_store(hk_fault_template, tmp_path):
-    # 用例会原地写面板和清单，不能使用硬链接。
-    root = shutil.copytree(
-        hk_fault_template, tmp_path / "root", copy_function=shutil.copyfile
-    )
-    return Store(root, "hk")
-
-
-def test_hk_fault_copies_are_independent(hk_fault_template, hk_fault_store):
-    store = hk_fault_store
-    template = hk_fault_template / "hk"
-    current = store.root / "panel_all" / "current.json"
-    panel = current.parent / json.loads(current.read_text())["version"] / "close.npy"
-    key = f"hk_daily/{DAYS[6]}"
-    raw = store.root / store.get(key)["file"]
-    for target in (store.manifest_path, raw, panel):
-        original = template / target.relative_to(store.root)
-        assert not target.samefile(original)
-    before = (template / panel.relative_to(store.root)).read_bytes()
-    assert panel.read_bytes() == before
-    panel.write_bytes(b"corrupt")
-    assert (template / panel.relative_to(store.root)).read_bytes() == before
-    store.mark(key, {"status": "failed"})
-    assert store.get(key)["status"] == "failed"
-    assert (
-        Store(hk_fault_template, "hk", readonly=True).get(key)["status"] == "complete"
-    )
-
-
 @pytest.mark.parametrize("check", sorted(FAULTS))
-def test_verify_fails_on_each_fault(tmp_path, hk_fault_store, check):
-    store = hk_fault_store
+def test_verify_fails_on_each_fault(tmp_path, check):
+    store, _, _ = make(tmp_path)
+    build_overseas(store, "all")
     FAULTS[check](store)
     report = verify_overseas(store, exceptions_path=exceptions_file(tmp_path))
     assert report["verdict"] == "fail"
@@ -1267,6 +1226,61 @@ PANEL_FAULTS = {
         "action_suspect", lambda a, m: a.__setitem__(_cell(m, "00001.HK", 4), True)
     ),
 }
+
+
+def _build_hk_fault_store(directory):
+    store, _, _ = make(directory)
+    build_overseas(store, "all")
+    return store
+
+
+@pytest.fixture(scope="module")
+def hk_fault_template(tmp_path_factory):
+    """同一进程内只构建一次未注入故障的合成库，不共享活动的 SQLite 连接。"""
+    with TemporaryDirectory(dir=tmp_path_factory.getbasetemp()) as directory:
+        store = _build_hk_fault_store(Path(directory))
+        root, manifest = store.data_root, store.manifest_path
+        del store
+        assert not manifest.with_suffix(".sqlite3-wal").exists()
+        yield root
+
+
+def _copy_hk_fault_store(hk_fault_template, tmp_path):
+    # 用例会原地写面板和清单，不能使用硬链接。
+    root = shutil.copytree(
+        hk_fault_template, tmp_path / "root", copy_function=shutil.copyfile
+    )
+    return Store(root, "hk")
+
+
+@pytest.fixture
+def hk_fault_store(request, tmp_path):
+    # 单独复现一个故障时无需模板，也不再多复制一份目录。
+    if request.session.testscollected == 1:
+        return _build_hk_fault_store(tmp_path)
+    template = request.getfixturevalue("hk_fault_template")
+    return _copy_hk_fault_store(template, tmp_path)
+
+
+def test_hk_fault_copies_are_independent(hk_fault_template, tmp_path):
+    store = _copy_hk_fault_store(hk_fault_template, tmp_path)
+    template = hk_fault_template / "hk"
+    current = store.root / "panel_all" / "current.json"
+    panel = current.parent / json.loads(current.read_text())["version"] / "close.npy"
+    key = f"hk_daily/{DAYS[6]}"
+    raw = store.root / store.get(key)["file"]
+    for target in (store.manifest_path, raw, panel):
+        original = template / target.relative_to(store.root)
+        assert not target.samefile(original)
+    before = (template / panel.relative_to(store.root)).read_bytes()
+    assert panel.read_bytes() == before
+    panel.write_bytes(b"corrupt")
+    assert (template / panel.relative_to(store.root)).read_bytes() == before
+    store.mark(key, {"status": "failed"})
+    assert store.get(key)["status"] == "failed"
+    assert (
+        Store(hk_fault_template, "hk", readonly=True).get(key)["status"] == "complete"
+    )
 
 
 @pytest.mark.parametrize("field", sorted(PANEL_FAULTS))
