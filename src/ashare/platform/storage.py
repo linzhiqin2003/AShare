@@ -49,6 +49,39 @@ def _correlation(dates, x, other, y):
     return float(np.corrcoef(x, y)[0, 1])
 
 
+class _HoldingsWrite:
+    """入队不等于提交成功。登记完成前不持有 Store 或持仓数组。"""
+
+    __slots__ = ("condition", "job")
+
+    def __init__(self, condition):
+        self.condition = condition
+        self.job = None
+
+    def __call__(self):
+        # 只有提前取到任务的线程需要等提交结果。提交端只发布一次
+        # 完整的任务元组，失败时留空，拒绝的任务不会更改预算。
+        job = self.job
+        if job is None:
+            with self.condition:
+                job = self.job
+            if job is None:
+                return
+        owner, run, path, holdings, size = job
+        temporary = path.with_name(f"{run}.tmp")
+        try:
+            write_archive(temporary, holdings)
+            temporary.replace(path)
+        except Exception:
+            LOG.exception("持仓档案写入失败 run=%s", run)
+            temporary.unlink(missing_ok=True)
+        finally:
+            with self.condition:
+                owner._pending.pop(run, None)
+                owner._pending_bytes -= size
+                self.condition.notify_all()
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root)
@@ -339,43 +372,16 @@ class Store:
 
     def _write_holdings_later(self, run, holdings):
         path = self.root / "holdings" / f"{run}.npz"
-
         size = sum(v.nbytes for v in holdings.values())
-
-        # 提交可能在排队后因启动线程失败而抛错。只把已登记的任务
-        # 交给写入线程，拒绝的闭包不保留持仓数组或 Store。
-        lock = self._pending_lock
-        accepted = None
-
-        def write():
-            with lock:
-                if accepted is None:
-                    return
-                owner, arrays = accepted
-            temporary = path.with_name(f"{run}.tmp")
-            try:
-                write_archive(temporary, arrays)
-                temporary.replace(path)
-            except Exception:
-                LOG.exception("持仓档案写入失败 run=%s", run)
-                temporary.unlink(missing_ok=True)
-            finally:
-                with lock:
-                    owner._pending.pop(run, None)
-                    owner._pending_bytes -= size
-                    lock.notify_all()
-
-        with lock:
-            lock.wait_for(
-                lambda: (
-                    not self._pending or self._pending_bytes + size <= _HOLDINGS_BYTES
-                )
-            )
-            job = (self, holdings)
+        task = _HoldingsWrite(self._pending_lock)
+        job = (self, run, path, holdings, size)
+        with self._pending_lock:
+            while self._pending and self._pending_bytes + size > _HOLDINGS_BYTES:
+                self._pending_lock.wait()
             total = self._pending_bytes + size
-            self._pending[run] = self._writer.submit(write)
+            self._pending[run] = self._writer.submit(task)
             self._pending_bytes = total
-            accepted = job
+            task.job = job
 
     def wait_holdings(self, run=None, timeout=60):
         """等某个（或全部）后台持仓档案写完；读持仓和关闭服务前调用。"""
