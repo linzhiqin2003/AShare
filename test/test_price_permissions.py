@@ -1,4 +1,4 @@
-"""Directional masks for wide, narrow, mixed-layout and read-only market data."""
+"""交易方向掩码的宽窄面板、混合布局与只读行情对照。"""
 
 import numpy as np
 import pytest
