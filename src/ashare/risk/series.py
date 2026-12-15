@@ -29,6 +29,7 @@ from .statistical import statistical_model
 from .window import ResidualWindow
 
 _DEFAULT_EXPOSURES_AT = exposures_at
+_DEFAULT_CACHE_SAVE = ModelCache.save
 CACHE_SCHEMA = 3
 
 
@@ -422,6 +423,16 @@ def _regress_days(first, returns, designs, cap, estimation, industry_stop):
     return regressed
 
 
+def _checkpoint_for_save(rolling, cache):
+    # 内置缓存入队前同步复制数组；外部实现仍取得独立快照。
+    if (
+        type(cache) is ModelCache
+        and getattr(cache.save, "__func__", None) is _DEFAULT_CACHE_SAVE
+    ):
+        return rolling._checkpoint_views()
+    return rolling.checkpoint()
+
+
 def _iterate(
     prefixes,
     source,
@@ -502,6 +513,8 @@ def _iterate(
                     checkpoint = cache.checkpoint(previous_key)
                     if checkpoint is not None and int(checkpoint["day"]) == day - 1:
                         rolling.restore(checkpoint)
+                    # restore 已复制递推量，生成器挂起时不要再持有原检查点。
+                    del checkpoint
                 batch_first = day
                 batch_stop = min(end, day + batch_size)
                 prepared = exposure_batch(range(day, batch_stop))
@@ -624,7 +637,9 @@ def _iterate(
                     state,
                     day=day,
                     latest=day == end - 1,
-                    checkpoint=rolling.checkpoint() if day == end - 1 else None,
+                    checkpoint=_checkpoint_for_save(rolling, cache)
+                    if day == end - 1
+                    else None,
                 )
         if day + 1 == batch_stop:
             prepared = None
