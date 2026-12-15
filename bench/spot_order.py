@@ -26,6 +26,8 @@ CASES = {
     "overlap": ("1m", 262144),
     "disorder": ("5m", 262144),
     "short": ("1m", 3780),
+    "day": ("1m", 1440),
+    "tiny": ("1m", 200),
 }
 MARKET = {
     "bars": ("1m", "2024-01-01", "2026-12-01"),
@@ -118,7 +120,7 @@ def bench(case):
             return measure(
                 case,
                 lambda: btc5m.load_spot_bars(root=root, interval=CASES[case][0]),
-                7 if case != "short" else 21,
+                21 if case in ("tiny", "short", "day") else 7,
             )
 
 

@@ -182,7 +182,10 @@ def _aggregate_subminute(df: pl.DataFrame, bar_ms: int) -> pl.DataFrame:
 
 def _strict_spot_order(df: pl.DataFrame, bar_ms: int) -> bool:
     """核对实际毫秒列和包间边界。长周期求和对内存布局敏感，沿用完整排序。"""
-    if bar_ms not in (SECOND, MINUTE, 5 * SECOND, 5 * MINUTE):
+    # 小批聚合重复运行的浮点和也可能不同，不改变这类输入的排序路径。
+    if bar_ms not in (SECOND, MINUTE) and (
+        bar_ms not in (5 * SECOND, 5 * MINUTE) or df.height < 4096
+    ):
         return False
     times = df["open_time"]
     return (
@@ -265,7 +268,8 @@ def load_spot_bars(
         df = df.filter(pl.col("open_time") >= start_ms)
     if end_ms is not None:
         df = df.filter(pl.col("open_time") < end_ms)
-    if df.height >= 4096 and _strict_spot_order(df, bar_ms):
+    # 短切片仍保留普通排序的列标记。
+    if df.height >= 1024 and _strict_spot_order(df, bar_ms):
         df = df.rechunk().set_sorted("open_time")
     else:
         df = df.unique(subset=["open_time"], keep="last").sort("open_time")

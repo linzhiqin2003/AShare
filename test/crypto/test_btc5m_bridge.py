@@ -277,10 +277,19 @@ def test_location_json_pointer_resolution(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "base,interval,step",
-    [("1m", "1m", 60000), ("1m", "5m", 60000), ("1s", "1s", 1000), ("1s", "5s", 1000)],
+    "base,interval,step,case",
+    [
+        (base, interval, step, case)
+        for case in ("sorted", "duplicate", "reverse")
+        for base, interval, step in [
+            ("1m", "1m", 60000),
+            ("1m", "5m", 60000),
+            ("1s", "1s", 1000),
+            ("1s", "5s", 1000),
+        ]
+    ]
+    + [("1m", "1m", 60000, "day"), ("1s", "1s", 1000, "day")],
 )
-@pytest.mark.parametrize("case", ["sorted", "duplicate", "reverse"])
 def test_spot_bars_match_keep_last_across_archives(
     tmp_path, base, interval, step, case
 ):
@@ -288,7 +297,9 @@ def test_spot_bars_match_keep_last_across_archives(
     edge = millis("2025-01-01T00:00:00")
     earlier = [edge + k * step for k in range(-2409, 0)]
     later = [edge + k * step for k in range(2477)]
-    if case == "duplicate":
+    if case == "day":
+        earlier, later = earlier[-721:], later[:720]
+    elif case == "duplicate":
         earlier.append(later[0])
         later[-2] = later[-1]
     elif case == "reverse":
