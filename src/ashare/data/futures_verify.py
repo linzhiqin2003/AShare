@@ -28,6 +28,7 @@ import hashlib
 import json
 import re
 import time
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -440,11 +441,15 @@ def parse_contracts(raw):
 def check_contract_coverage(contracts, daily, days_by_exchange, last_day, register):
     """每个合约从上市到最后交易日（截到样本末尾）每个开市日都应有日线；缺口按合约和缺日数登记。
     上市窗口之外的行、合约表里没有的代码同样逐个登记。"""
-    rows = daily.filter(pl.col("ts_code").str.contains(CONTRACT.pattern))
-    have = {
-        k: set(v)
-        for k, v in rows.group_by("ts_code").agg(pl.col("trade_date")).iter_rows()
-    }
+    # 保留按代码聚合的列，只为当前合约构造 Python 日期集合。
+    grouped = (
+        daily[["ts_code", "trade_date"]]
+        .filter(pl.col("ts_code").str.contains(CONTRACT.pattern))
+        .group_by("ts_code")
+        .agg(pl.col("trade_date"))
+    )
+    have = {code: i for i, code in enumerate(grouped["ts_code"])}
+    calendar = {ex: sorted(set(days)) for ex, days in days_by_exchange.items()}
     gaps, outside, checked = [], [], 0
     categories = Counter()
     for code, ex, first, last in contracts.select(
@@ -454,19 +459,28 @@ def check_contract_coverage(contracts, daily, days_by_exchange, last_day, regist
             continue
         checked += 1
         stop = min(last or last_day, last_day)
-        expected = [d for d in days_by_exchange[ex] if first <= d <= stop]
-        got = have.get(code, set())
+        days = calendar[ex]
+        start = bisect_left(days, first)
+        end = bisect_right(days, stop, lo=start)
+        expected = days[start:end]
+        observed = grouped.row(have[code])[1] if code in have else []
+        # 分区到达顺序不影响覆盖。日期逐个相等才可跳过集合检查，不能用行数代替。
+        if len(observed) == len(expected):
+            observed.sort()
+            if observed == expected:
+                continue
+        got = set(observed)
         extra = sorted(d for d in got if d < first or (last and d > last))
         if extra:
             outside.append(dict(symbol=code, count=len(extra), first=extra[0]))
-        missing = sorted(set(expected) - got)
+        missing = [d for d in expected if d not in got]
         if not missing:
             continue
         if not got:
             reason = "整段没有日线"
-        elif all(d < min(got) for d in missing):
+        elif missing[-1] < min(got):
             reason = "上市后最初几天没有日线"
-        elif all(d > max(got) for d in missing):
+        elif missing[0] > max(got):
             reason = "最后交易日前若干天没有日线"
         else:
             reason = "中间缺日"

@@ -3544,6 +3544,7 @@ impl Stepper {
         w
     }
     /// Restore a snapshot into `self` and `v`; the header must match exactly.
+    /// On any error both the stepper and the caller's vectors remain unchanged.
     pub fn decode(&mut self, blob: &[u8], header: &[u64], v: Vectors<'_>) -> Result<(), String> {
         if blob.starts_with(b"PBTSTEP1") {
             return Err(
@@ -3748,6 +3749,8 @@ impl Stepper {
         {
             return Err("snapshot: inconsistent sizes".into());
         }
+        // Commit only after every fallible read and size check. Callers rely
+        // on being able to retry with another snapshot without a backup copy.
         self.core.out = Output {
             sparse_positions,
             summary: None,

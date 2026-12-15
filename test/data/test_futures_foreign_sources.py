@@ -25,6 +25,7 @@ from futures_foreign_fixtures import (
     FakeStore,
     FakeSymbology,
     FakeTimeseries,
+    _frame,
     build,
     minute_bars,
 )
@@ -238,6 +239,20 @@ def test_fake_signatures_match_official_library():
         ), fake.__qualname__
 
 
+# 真 DBN 编码和相同夹具的 DataFrame 必须选择同一数据集。
+_DBN_DATASET = "GLBX.MDP3"
+
+
+@pytest.mark.parametrize("schema", ["ohlcv-1h", "ohlcv-1m"])
+def test_ohlcv_fixture_publisher_without_sdk(schema):
+    """可选依赖未安装时也核对两种周期的默认发布方和逐行覆盖。"""
+    row = minute_bars()[0]
+    rows = [row, dict(row, publisher_id=84)]
+    for dataset, expected in [(_DBN_DATASET, 1), ("IFEU.IMPACT", 57)]:
+        frame = dbs.frame_of(_frame(rows, schema, dataset))
+        assert frame["publisher_id"].to_list() == [expected, 84]
+
+
 def _encode(schema, rows):
     """夹具记录 → 真正的 DBN 字节 → 官方 DBNStore。"""
     import databento as db
@@ -311,7 +326,7 @@ def _encode(schema, rows):
                 )
             )
     meta = d.Metadata(
-        dataset="GLBX.MDP3",
+        dataset=_DBN_DATASET,
         schema=d.Schema(schema),
         start=0,
         stype_in=d.SType.PARENT,
@@ -332,8 +347,6 @@ def _encode(schema, rows):
 @pytest.mark.parametrize("schema", ["definition", "statistics", "ohlcv-1h", "ohlcv-1m"])
 def test_fake_frames_match_official_dbnstore(schema):
     pytest.importorskip("databento")
-    from futures_foreign_fixtures import _frame
-
     data = build()
     rows = {
         "definition": data.defs,
@@ -341,7 +354,7 @@ def test_fake_frames_match_official_dbnstore(schema):
         "ohlcv-1h": data.bars[:400],
         "ohlcv-1m": minute_bars()[:200],
     }[schema]
-    fake = dbs.frame_of(_frame(rows, schema))
+    fake = dbs.frame_of(_frame(rows, schema, _DBN_DATASET))
     real = dbs.frame_of(_encode(schema, rows))
     used = [c for c in fake.columns if c != "symbol"]
     assert set(used) <= set(real.columns)

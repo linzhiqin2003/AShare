@@ -69,13 +69,14 @@ class StubClient:
 def make_runner(tmp_path, now="2026-11-11T09:00:00+08:00"):
     clock = FakeClock(now)
     client = StubClient(clock)
+    schedule = Schedule(rows(fixture("trade_cal_2026q4")))
     store = ParquetStore(tmp_path / "quotes")
     broker = Broker(["A"], journal=tmp_path, quote_store=store)
     source = LiveSource(client, ["A"])
     runner = LiveRunner(
         broker,
         source,
-        Schedule(rows(fixture("trade_cal_2026q4"))),
+        schedule,
         clock,
         store,
         dict(at="09:30:00", weights={"A": 0.1}),
@@ -272,3 +273,13 @@ def test_postclose_verifier_offline(tmp_path, monkeypatch, capsys):
     )
     assert result["official_rows"]["stk_auction_c"] == 5714
     assert (tmp_path / "official-20261111.json").exists()
+
+
+def test_missing_calendar_does_not_open_a_journal(tmp_path, monkeypatch):
+    def missing(name):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(f"{__name__}.fixture", missing)
+    with pytest.raises(FileNotFoundError, match="trade_cal_2026q4"):
+        make_runner(tmp_path)
+    assert not (tmp_path / "events.jsonl").exists()

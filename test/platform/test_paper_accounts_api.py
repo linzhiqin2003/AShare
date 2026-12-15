@@ -5,6 +5,7 @@
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 from fastapi import FastAPI
@@ -162,7 +163,7 @@ def test_create_app_requires_same_origin_and_reads_platform_backtests(
     monkeypatch.setenv("ASHARE_PAPER_DIR", str(tmp_path / "paper"))
     platform = tmp_path / "platform"
     (platform / "backtests").mkdir(parents=True)
-    with sqlite3.connect(platform / "backtests" / "index.sqlite3") as db:
+    with closing(sqlite3.connect(platform / "backtests" / "index.sqlite3")) as db, db:
         db.execute(SCHEMA)
         db.execute(
             "INSERT INTO backtests (id, name, source, settings, status, created, finished)"

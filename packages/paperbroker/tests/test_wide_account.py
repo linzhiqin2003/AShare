@@ -64,6 +64,9 @@ def test_wide_account_settlement_and_read_only_replay(tmp_path, orders):
         )
         assert account["market_value"] == value
         assert account["equity"] == equity
+        assert type(b.summary()["account"]["equity"]) is int
+        assert b.summary()["account"]["equity"] == equity
+        assert b.report_inputs()[0] == account
         assert b.summary()["account"]["positions"][0]["market_value"] == value
         assert before == b.dump()
         b.session(6, 1, "closed")
