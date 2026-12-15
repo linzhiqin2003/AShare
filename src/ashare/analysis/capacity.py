@@ -54,10 +54,51 @@ def _cell(value, t, n):
     return a[t]
 
 
+_VOLATILITY_CELLS = 131_072
+
+
+def _volatility_block(block, window):
+    """一只证券的历史连续存放，同一缓冲区依次计算三个前缀和。"""
+    t, n = block.shape
+    x = np.array(block.T, order="C", copy=True)
+    valid = np.isfinite(x)
+    x[~valid] = 0.0
+    prefix = np.empty((n, t + 1))
+    prefix[:, 0] = 0.0
+
+    def trailing(values):
+        np.cumsum(values, axis=1, dtype=float, out=prefix[:, 1:])
+        return prefix[:, window:t] - prefix[:, : t - window]
+
+    s1 = trailing(x)
+    np.multiply(x, x, out=x)
+    s2 = trailing(x)
+    cnt = trailing(valid)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        var = (s2 - s1 * s1 / cnt) / (cnt - 1)
+    var[cnt < max(5, window // 2)] = np.nan
+    np.maximum(var, 0, out=var)
+    return np.sqrt(var, out=var).T
+
+
 def volatility(panel, window=20, returns=None):
     """每只证券此前 window 日（不含当日）的日收益标准差，T×N；样本不足为 NaN。"""
     r = total_returns(panel) if returns is None else returns
     t, n = r.shape
+    if (
+        t * n > _VOLATILITY_CELLS
+        and type(r) in (np.ndarray, np.memmap)
+        and r.dtype == np.float64
+        and isinstance(window, (int, np.integer))
+        and 0 < window < t
+    ):
+        out = np.full((t, n), np.nan)
+        width = max(1, _VOLATILITY_CELLS // t)
+        for first in range(0, n, width):
+            cols = slice(first, first + width)
+            out[window:, cols] = _volatility_block(r[:, cols], window)
+        return out
+
     x = np.where(np.isfinite(r), r, 0.0)
     m = np.isfinite(r).astype(float)
     c1 = np.vstack([np.zeros((1, n)), np.cumsum(x, axis=0)])
@@ -86,6 +127,10 @@ def impact_coefficients(panel, coefficient=1.0, window=20, returns=None):
             warnings.simplefilter("ignore", RuntimeWarning)
             median = np.nanmedian(vol, axis=1)
     median = np.where(np.isfinite(median), median, 0.02)
+    if vol.size > _VOLATILITY_CELLS and type(coefficient) is float:
+        # vol 是本次调用的私有结果，中位数仍取完整截面。
+        np.copyto(vol, median[:, None], where=~np.isfinite(vol))
+        return np.multiply(coefficient, vol, out=vol)
     vol = np.where(np.isfinite(vol), vol, median[:, None])
     return coefficient * vol
 
