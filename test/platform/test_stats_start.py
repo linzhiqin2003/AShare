@@ -34,7 +34,7 @@ def test_stats_retries_same_version_after_launch_failure(panel, monkeypatch, pha
         assert options["name"] == "datastatus"
         if phase == "construct":
             reject()
-        return SimpleNamespace(start=reject)
+        return SimpleNamespace(start=reject, ident=None)
 
     with monkeypatch.context() as fault:
         fault.setattr(datastatus, "threading", SimpleNamespace(Thread=thread))
@@ -96,3 +96,36 @@ def test_stats_does_not_start_work_without_recording_the_version(panel, monkeypa
     with pytest.raises(MemoryError, match="cannot register"):
         service.stats()
     assert not started
+
+
+def test_interrupt_after_launch_keeps_worker_registered(panel, monkeypatch):
+    service = datastatus.DataStatus(panel)
+    compute = service._compute
+    finish = threading.Event()
+    workers = []
+
+    def delayed(*args):
+        assert finish.wait(10)
+        compute(*args)
+
+    class Interrupted(threading.Thread):
+        def start(self):
+            super().start()
+            workers.append(self)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(service, "_compute", delayed)
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(datastatus, "threading", SimpleNamespace(Thread=Interrupted))
+            with pytest.raises(KeyboardInterrupt):
+                service.stats()
+        assert service._computing == {"one"}
+        assert service.stats() == ("one", None)
+    finally:
+        finish.set()
+        for worker in workers:
+            worker.join(timeout=10)
+            assert not worker.is_alive()
+    assert not service._computing
+    assert service.stats()[1]["version"] == "one"

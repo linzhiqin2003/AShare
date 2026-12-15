@@ -623,18 +623,19 @@ class DataStatus:
                     self._stats = {version: value}
                     return version, value
             if version not in self._computing:
+                thread = threading.Thread(
+                    target=self._compute,
+                    args=(version, path),
+                    name="datastatus",
+                    daemon=True,
+                )
                 self._computing.add(version)
                 try:
-                    thread = threading.Thread(
-                        target=self._compute,
-                        args=(version, path),
-                        name="datastatus",
-                        daemon=True,
-                    )
                     thread.start()
                 except BaseException:
-                    # 未启动的线程不会执行 _compute 的清理，允许同一版本重试。
-                    self._computing.discard(version)
+                    # 已启动的工作线程会自行清理，只有启动前失败才需撤销登记。
+                    if thread.ident is None:
+                        self._computing.discard(version)
                     raise
             else:
                 thread = None
