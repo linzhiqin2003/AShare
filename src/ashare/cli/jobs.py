@@ -39,13 +39,18 @@ def connect(write=False):
         db.close()
 
 
+def _has_jobs(db):
+    return (
+        db.execute("SELECT 1 FROM sqlite_master WHERE name='cli_jobs'").fetchone()
+        is not None
+    )
+
+
 def read_jobs(limit=50):
     if not (result_root() / "platform.sqlite3").exists():
         return []
     with connect() as db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='cli_jobs'"
-        ).fetchone():
+        if not _has_jobs(db):
             return []
         return [
             dict(r)
@@ -63,12 +68,29 @@ def list_jobs(args):
 
 
 def show(args):
-    if not any(r["id"] == args.job for r in read_jobs(100000)):
+    if not (result_root() / "platform.sqlite3").exists():
         raise CLIError("没有这个 CLI 任务")
     with connect() as db:
-        row = dict(
-            db.execute("SELECT * FROM cli_jobs WHERE id=?", (args.job,)).fetchone()
-        )
+        if not _has_jobs(db):
+            raise CLIError("没有这个 CLI 任务")
+        # 按主键读详情。历史超过原查询上限时才检查最近十万条，保留时间并列时的顺序。
+        limit = 100_000
+        record = db.execute(
+            """
+            SELECT * FROM cli_jobs WHERE id=?1 AND (
+                (SELECT count(*) FROM cli_jobs) <= ?2 OR
+                EXISTS (
+                    SELECT 1 FROM (
+                        SELECT id FROM cli_jobs ORDER BY created DESC LIMIT ?2
+                    ) WHERE id=?1
+                )
+            )
+            """,
+            (args.job, limit),
+        ).fetchone()
+        if record is None or record["id"] != args.job:
+            raise CLIError("没有这个 CLI 任务")
+        row = dict(record)
     row.pop("pid")
     row["result"] = json.loads(row["result"]) if row["result"] else None
     return row
