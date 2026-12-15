@@ -21,6 +21,8 @@ CASES = {
     "parallel": (1008, 2048, 0, 4, 7),
     "edge": (128, 512, 0, 4, 21),
     "lagged": (1008, 2048, 5, 4, 5),
+    "empty_columns": (1024, 1025, 0, 4, 7),
+    "valid": (1024, 1025, 0, 4, 7),
     "narrow": (1008, 13, 0, 4, 17),
     "tiny": (72, 8, 0, 1, 31),
 }
@@ -41,6 +43,10 @@ def panels(name, root):
     t, n, lags, threads, repeat = CASES[name]
     rng = np.random.default_rng(144)
     r = rng.normal(0.0003, 0.025, (t, n))
+    if name == "empty_columns":
+        r.fill(np.nan)
+    elif name == "valid":
+        return r, lags, threads, repeat
     r[::101, ::7] = np.nan
     r[: t // 2, ::23] = np.nan
     r[:, ::167] = np.nan
