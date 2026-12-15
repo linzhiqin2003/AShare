@@ -1101,6 +1101,11 @@ REFERENCES = {"my_range": my_range}
 - **读取**：`ashare.data.crypto.minute.bars(symbol, market, kind, start, end, *, root=None)` 返回 Polars（按需读月文件，不整表载入）；`python -m ashare.data.crypto.minute sync | build | verify | status`。
 - 回测引擎这一批不接分钟线（引擎逐小时推进），分钟线先用于研究和小时内路径检查（例如插针、小时内先到哪个价位）。
 
+分钟预测的收益标签见 [5 分钟研究指南](CRYPTO_5M_PREDICTION.md)。`ashare.factor.prediction.forward_returns`
+直接在输出的有效区间写入收益，尾部保留 NaN。信号行 t 的持仓资金费为第 t+1 至 t+h 行之和，
+以第 t+h 行和第 t 行的累计值作差。累计从第 0 行开始，保留逐列的原始加法次序；
+仅当存在非有限资金费时累计缺失次数，持仓区间内任一天缺失都使该标签无效。
+
 ### 6.10.2 合约指标 metrics（C8，2026-11-15 用户定：BTC 择时开工）
 
 币安 U 本位 `metrics` 日度归档（`data.binance.vision/data/futures/um/daily/metrics/<交易对>/`，只有日度，没有月度；BTCUSDT 从 2020-09-01 起，5 分钟一行）。第一批 BTCUSDT、ETHUSDT。
