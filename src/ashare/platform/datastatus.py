@@ -623,7 +623,6 @@ class DataStatus:
                     self._stats = {version: value}
                     return version, value
             if version not in self._computing:
-                self._computing.add(version)
                 thread = threading.Thread(
                     target=self._compute,
                     args=(version, path),
@@ -631,6 +630,8 @@ class DataStatus:
                     daemon=True,
                 )
                 thread.start()
+                # _compute 退出时也要拿这把锁。启动成功后再登记，启动失败可原样重试。
+                self._computing.add(version)
             else:
                 thread = None
         if wait and thread is not None:

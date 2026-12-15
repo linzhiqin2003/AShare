@@ -1,0 +1,75 @@
+"""数据页线程启动失败后，同一面板版本仍然可以重新求值。"""
+
+import json
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from ashare.platform import datastatus
+
+
+@pytest.fixture
+def panel(tmp_path):
+    path = tmp_path / "cn" / "panel" / "one"
+    path.mkdir(parents=True)
+    (path.parent / "current.json").write_text(json.dumps({"version": "one"}))
+    meta = {"fields": {"close": {}}, "dates": ["20261214", "20261215"]}
+    (path / "metadata.json").write_text(json.dumps(meta))
+    np.save(path / "close.npy", np.array([[1.0, 2.0], [3.0, np.nan]]))
+    return tmp_path
+
+
+@pytest.mark.parametrize("phase", ["construct", "start"])
+def test_stats_retries_same_version_after_launch_failure(panel, monkeypatch, phase):
+    expected = datastatus.DataStatus(panel).stats(wait=True)
+    assert expected[1]["fields"][0]["latest_count"] == 1
+    service = datastatus.DataStatus(panel)
+
+    def reject():
+        raise RuntimeError("launch failure")
+
+    def thread(**options):
+        assert options["name"] == "datastatus"
+        if phase == "construct":
+            reject()
+        return SimpleNamespace(start=reject)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(datastatus, "threading", SimpleNamespace(Thread=thread))
+        with pytest.raises(RuntimeError, match="launch failure"):
+            service.stats(wait=True)
+
+    assert service.stats(wait=True) == expected
+    assert not service._computing
+    assert service.stats() == expected
+
+
+def test_concurrent_queries_share_the_active_statistics_worker(panel, monkeypatch):
+    service = datastatus.DataStatus(panel)
+    entered = threading.Event()
+    finish = threading.Event()
+    workers = []
+    compute = service._compute
+
+    def delayed(version, path):
+        workers.append(threading.current_thread())
+        entered.set()
+        assert finish.wait(10)
+        compute(version, path)
+
+    monkeypatch.setattr(service, "_compute", delayed)
+    try:
+        assert service.stats() == ("one", None)
+        assert entered.wait(10)
+        for _ in range(12):
+            assert service.stats() == ("one", None)
+    finally:
+        finish.set()
+        for worker in workers:
+            worker.join(timeout=10)
+            assert not worker.is_alive()
+    assert len(workers) == 1
+    assert not service._computing
+    assert service.stats()[1]["fields"][0]["latest_count"] == 1
