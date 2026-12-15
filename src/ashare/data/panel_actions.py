@@ -17,11 +17,13 @@ DILUTION_MIN = 0.85
 def prior_prices(close):
     """停牌缺口只用于事件核对找前收，不改价格面板。"""
     rows = np.arange(len(close), dtype=np.int32)[:, None]
-    indices = np.maximum.accumulate(np.where(np.isfinite(close), rows, -1), axis=0)
-    indices = np.concatenate((np.full((1, close.shape[1]), -1), indices[:-1]))
-    return np.where(
-        indices >= 0, np.take_along_axis(close, np.maximum(indices, 0), axis=0), np.nan
-    )
+    indices = np.where(np.isfinite(close), rows, -1)
+    np.maximum.accumulate(indices, axis=0, out=indices)
+    first = np.full((1, close.shape[1]), -1, dtype=indices.dtype)
+    indices = np.concatenate((first, indices[:-1]))
+    available = indices >= 0
+    np.maximum(indices, 0, out=indices)
+    return np.where(available, np.take_along_axis(close, indices, axis=0), np.nan)
 
 
 def implied_ratio(previous, split, cash):
@@ -95,6 +97,13 @@ def dilution_ratios(previous, ratio, split, cash):
     return np.where(cash == 0, stock_only, general)
 
 
+def _diluted_check(previous, ratio, split, cash, dilution_min):
+    k = dilution_ratios(previous, ratio, split, cash)
+    shares = 1 + k * (split - 1)
+    theta = np.where(cash == 0, shares, previous * shares / (previous - k * cash))
+    return theta, ~((k >= dilution_min) & (k < 1))
+
+
 def reconciliation_check(
     previous,
     factors,
@@ -117,24 +126,40 @@ def reconciliation_check(
     )
     with np.errstate(all="ignore"):
         ratio = factors / old
+        del old
         theta = implied_ratio(previous, split, cash)
         diluted = (
             np.zeros(split.shape, bool) if source is None else listed & (source == 5)
         )
-        k = dilution_ratios(previous, ratio, split, cash)
-        # 来源 5 核对摊薄后的参考价比，而不是公告值本身。
-        k_used = np.where(diluted, k, 1.0)
-        diluted_theta = np.where(
-            cash == 0,
-            1 + k_used * (split - 1),
-            previous * (1 + k_used * (split - 1)) / (previous - k_used * cash),
-        )
-        theta = np.where(diluted, diluted_theta, theta)
+        # 只有来源 5 使用摊薄后的参考价。普通双精度面板只抽取这些位置；
+        # 密集、列主序、混合精度和广播输入保留整块的类型提升与内存布局。
+        fields = previous, ratio, split, cash
+        if (
+            diluted.dtype == bool
+            and all(
+                isinstance(a, np.ndarray)
+                and a.shape == diluted.shape
+                and a.dtype == np.float64
+                and a.flags.c_contiguous
+                for a in fields
+            )
+            and np.ndim(dilution_min) == 0
+            and (count := np.count_nonzero(diluted)) * 8 < diluted.size
+        ):
+            out_of_range = diluted.copy()
+            if count:
+                idx = np.nonzero(diluted)
+                theta[idx], out_of_range[idx] = _diluted_check(
+                    *(a[idx] for a in fields), dilution_min
+                )
+        else:
+            adjusted, invalid = _diluted_check(*fields, dilution_min)
+            theta = np.where(diluted, adjusted, theta)
+            out_of_range = diluted & invalid
         deviation = theta / ratio - 1
     valid = listed & np.isfinite(ratio) & (ratio > 0)
     event = listed & ((split != 1) | (cash != 0))
     changed = valid & (np.abs(ratio - 1) > FACTOR_EPSILON)
-    out_of_range = diluted & ~((k >= dilution_min) & (k < 1))
     bad = (
         (changed & (~np.isfinite(deviation) | (np.abs(deviation) > tolerance)))
         | (event & ~changed)
@@ -180,6 +205,10 @@ def reconcile(
     shifted = 0
     examples, synthetic_examples, diluted_examples = [], [], []
     dilution_values = []
+    year_rows = {
+        y: np.flatnonzero(np.char.startswith(dates, y))
+        for y in sorted({d[:4] for d in dates})
+    }
     for left in range(0, len(symbols), 128):
         right = min(left + 128, len(symbols))
         close = np.array(arrays["close"][:, left:right])
@@ -262,10 +291,11 @@ def reconcile(
                 )
         for key, value in check.items():
             checks[key] += value
-        for code, count in zip(*np.unique(source, return_counts=True), strict=True):
-            counts[int(code)] += int(count)
-        for year in sorted({d[:4] for d in dates}):
-            years[year] += int((source[np.char.startswith(dates, year)] == 3).sum())
+        for code in range(6):
+            counts[code] += int(np.count_nonzero(source == code))
+        synthetic_by_day = np.count_nonzero(source == 3, axis=1)
+        for year, rows in year_rows.items():
+            years[year] += int(synthetic_by_day[rows].sum())
         for i, j in np.argwhere(bad)[: max(0, 20 - len(examples))]:
             examples.append(
                 dict(
