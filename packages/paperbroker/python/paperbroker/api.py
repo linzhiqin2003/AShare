@@ -230,10 +230,19 @@ class Broker:
             self.journal = Journal(
                 Path(journal), self, quote_store, read_only=read_only
             )
-            self._sync_symbols()
-            additions = [s for s in requested if s not in self.symbol_ids]
-            if additions and not read_only:
-                self.append_symbols(additions)
+            try:
+                self._sync_symbols()
+                additions = [s for s in requested if s not in self.symbol_ids]
+                if additions and not read_only:
+                    self.append_symbols(additions)
+            except BaseException as error:
+                # A failed constructor cannot hand the caller a context manager.
+                # Release the writer lock even if the traceback stays alive.
+                try:
+                    self.journal.close()
+                except OSError as close_error:
+                    error.add_note(f"Journal close also failed: {close_error}")
+                raise
 
     def _sync_symbols(self) -> None:
         self.symbols = self._core._symbol_names()
