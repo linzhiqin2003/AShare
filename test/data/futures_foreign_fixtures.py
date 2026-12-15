@@ -406,7 +406,7 @@ class FakeStore:
 PUBLISHER = {"GLBX.MDP3": 1, "IFEU.IMPACT": 57}
 
 
-def _frame(rows, schema, dataset=None):
+def _frame(rows, schema, dataset):
     utc = "datetime64[ns, UTC]"
     if schema in RTYPE:
         publishers = [r.get("publisher_id", PUBLISHER[dataset]) for r in rows]

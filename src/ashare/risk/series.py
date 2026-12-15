@@ -29,6 +29,7 @@ from .statistical import statistical_model
 from .window import ResidualWindow
 
 _DEFAULT_EXPOSURES_AT = exposures_at
+_DEFAULT_CACHE_SAVE = ModelCache.save
 CACHE_SCHEMA = 3
 
 
@@ -422,6 +423,16 @@ def _regress_days(first, returns, designs, cap, estimation, industry_stop):
     return regressed
 
 
+def _checkpoint_for_save(rolling, cache):
+    # 内置缓存入队前同步复制数组；外部实现仍取得独立快照。
+    if (
+        type(cache) is ModelCache
+        and getattr(cache.save, "__func__", None) is _DEFAULT_CACHE_SAVE
+    ):
+        return rolling._checkpoint_views()
+    return rolling.checkpoint()
+
+
 def _iterate(
     prefixes,
     source,
@@ -443,18 +454,22 @@ def _iterate(
     batch_stop = 0
     industry_stop = len(c.industry_codes) + 2
     history_f, history_bias = [], []
-    # 残差历史放在预分配的双份环形缓冲里，窗口是连续视图（不再每天拼 48 MB 新数组）。
-    residual_window = ResidualWindow(len(source.symbols), c.history)
-    # 特质方差分块累加；从头算模式下为 None，与旧实现同一路径。
-    moments = (
-        SpecificMoments(len(source.symbols), c, residual_window)
-        if c.specific_incremental
-        else None
-    )
     previous = None
     previous_key = None
     keys = [hashlib.sha256(params.encode() + p).hexdigest() for p in prefixes]
     first, miss, preloaded = _plan(cache, keys, start, end, c.history)
+    # 全部命中时只需接收当前残差，保留原有形状检查。如果快照在读取时损坏，
+    # 下方会重新计划并重建完整窗口，不会沿用这段历史估计方差。
+    cached_only = miss == end
+    capacity = 1 if cached_only else c.history
+    residual_window = ResidualWindow(
+        len(source.symbols), capacity, max_rows=end - first
+    )
+    moments = (
+        SpecificMoments(len(source.symbols), c, residual_window)
+        if c.specific_incremental and not cached_only
+        else None
+    )
     for day in range(first, end):
         prefix = prefixes[day]
         key = keys[day]
@@ -502,6 +517,8 @@ def _iterate(
                     checkpoint = cache.checkpoint(previous_key)
                     if checkpoint is not None and int(checkpoint["day"]) == day - 1:
                         rolling.restore(checkpoint)
+                    # restore 已复制递推量，生成器挂起时不要再持有原检查点。
+                    del checkpoint
                 batch_first = day
                 batch_stop = min(end, day + batch_size)
                 prepared = exposure_batch(range(day, batch_stop))
@@ -624,7 +641,9 @@ def _iterate(
                     state,
                     day=day,
                     latest=day == end - 1,
-                    checkpoint=rolling.checkpoint() if day == end - 1 else None,
+                    checkpoint=_checkpoint_for_save(rolling, cache)
+                    if day == end - 1
+                    else None,
                 )
         if day + 1 == batch_stop:
             prepared = None
@@ -635,7 +654,7 @@ def _iterate(
                 residual_window.push(day, state["residual"])
         history_f.append(state["f"])
         history_bias.append(state["bias"])
-        if len(history_f) > c.history:
+        if len(history_f) > capacity:
             history_f.pop(0)
             history_bias.pop(0)
         previous = model, state

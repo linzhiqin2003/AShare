@@ -1,5 +1,6 @@
 """优化问题、约束与求解诊断的数据契约；收益和风险均为日频。"""
 
+import zlib
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -225,7 +226,34 @@ def weight_bounds(p):
 
 def factor_indices(p, matrix):
     """精确匹配 B 的列；任意外部约束矩阵仍走原有 N 维表达。"""
-    columns = {p.risk.B[:, j].tobytes(): j for j in range(p.risk.B.shape[1])}
+    b = p.risk.B
+    n, k = b.shape
+    if (
+        n >= 1024
+        and k >= 8
+        and type(b) is np.ndarray
+        and b.dtype == np.float64
+        and type(matrix) is np.ndarray
+        and matrix.ndim == 2
+        and matrix.dtype == np.float64
+    ):
+        # 大矩阵只留列号，避免同时持有 B 的所有列副本。两条路径都取最后一列。
+        positions = {zlib.crc32(np.ascontiguousarray(b[:, j])): j for j in range(k)}
+        matches = []
+        for col in matrix.T:
+            values = np.ascontiguousarray(col)
+            j = positions.get(zlib.crc32(values))
+            if j is None:
+                return None
+            # 校验值只用于缩小范围，逐位确认（含正负零）。碰撞时重走字节索引。
+            if not np.array_equal(b[:, j].view(np.uint64), values.view(np.uint64)):
+                break
+            matches.append(j)
+        else:
+            return np.asarray(matches, dtype=int)
+        del positions, matches, values
+
+    columns = {b[:, j].tobytes(): j for j in range(k)}
     indices = [columns.get(matrix[:, j].tobytes()) for j in range(matrix.shape[1])]
     return None if any(i is None for i in indices) else np.asarray(indices, dtype=int)
 

@@ -135,11 +135,23 @@ def adjusted_returns(source, end):
     return r
 
 
+def _wide_listing_panel(days, symbols):
+    # 小面板和窄面板保留 NumPy 整体累计，避免逐行调用的开销。
+    return symbols >= 2048 and days * symbols >= 1024 * 1024
+
+
 def _listing_ages(source, end):
     """用最终的 int32 缓冲区累计上市日数，避免 cumsum 内部再升型整份输入。"""
     listed = source["is_listed"]
     ages = np.empty((end, listed.shape[1]), dtype=np.int32)
+    wide = _wide_listing_panel(*ages.shape)
     for first in range(0, end, 256):
         rows = slice(first, min(first + 256, end))
         ages[rows] = np.asarray(listed[rows], dtype=bool)
+        if wide:
+            # 趁这一块仍在缓存里，按连续行推进同一列的 int32 前缀和。
+            for i in range(max(first, 1), rows.stop):
+                np.add(ages[i - 1], ages[i], out=ages[i])
+    if wide:
+        return ages
     return np.cumsum(ages, axis=0, dtype=np.int32, out=ages)

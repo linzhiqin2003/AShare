@@ -5,6 +5,7 @@
 
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -93,7 +94,7 @@ def test_backtest_records_read_only_from_result_store(tmp_path):
     assert empty.get(KEY) is None and empty.completed() == []
     folder = tmp_path / "platform" / "backtests"
     folder.mkdir(parents=True)
-    with sqlite3.connect(folder / "index.sqlite3") as db:
+    with closing(sqlite3.connect(folder / "index.sqlite3")) as db, db:
         db.execute(SCHEMA)
         for i, status in enumerate(("complete", "failed", "complete")):
             db.execute(

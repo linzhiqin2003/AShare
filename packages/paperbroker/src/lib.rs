@@ -57,16 +57,9 @@ impl BrokerCore {
     fn apply(&mut self, event: &str) -> PyResult<()> {
         let input: Input =
             serde_json::from_str(event).map_err(|_| PyValueError::new_err("invalid event JSON"))?;
-        let before = self.engine.clone();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.engine.apply(input))) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                self.engine = before;
-                Err(PyOverflowError::new_err(
-                    "accounting overflow; input not applied",
-                ))
-            }
-        }
+        self.engine
+            .apply_atomic(input)
+            .map_err(PyOverflowError::new_err)
     }
     #[pyo3(signature = (quotes, received_at=None))]
     fn feed(
@@ -78,28 +71,14 @@ impl BrokerCore {
             return Err(PyValueError::new_err("quotes must have 18 columns"));
         }
         let rows = quotes.as_slice()?;
-        // No accounting is performed without open orders; avoid cloning a whole
-        // market universe on the common observation-only path.
-        let before = self
-            .engine
-            .state
-            .orders
-            .iter()
-            .any(|o| o.status == "open")
-            .then(|| self.engine.clone());
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.engine.feed_at(rows, received_at)
-        })) {
-            Ok(result) => result.map_err(PyValueError::new_err),
-            Err(_) => {
-                if let Some(before) = before {
-                    self.engine = before;
+        self.engine
+            .feed_atomic(rows, received_at)
+            .map_err(|error| match error {
+                paperbroker_core::FeedError::Invalid(message) => PyValueError::new_err(message),
+                paperbroker_core::FeedError::Overflow => {
+                    PyOverflowError::new_err("accounting overflow; input not applied")
                 }
-                Err(PyOverflowError::new_err(
-                    "accounting overflow; input not applied",
-                ))
-            }
-        }
+            })
     }
     #[staticmethod]
     fn validate_quotes(quotes: PyReadonlyArray2<'_, i64>, symbols: usize) -> PyResult<()> {
@@ -179,7 +158,10 @@ impl BrokerCore {
     /// Fork only persisted state, just like restore(dump()), and return its clock.
     fn _trial(&self) -> PyResult<(Self, i32, i64)> {
         let state = &self.engine.state;
-        let engine = Engine::from_state(state.clone()).map_err(PyValueError::new_err)?;
+        let engine = self
+            .engine
+            .preflight_copy()
+            .map_err(PyValueError::new_err)?;
         Ok((Self { engine }, state.day, state.time))
     }
     fn dump(&self) -> String {
@@ -187,6 +169,27 @@ impl BrokerCore {
     }
     fn account(&self) -> String {
         serde_json::to_string(&self.engine.account_snapshot()).expect("integer account")
+    }
+    fn session_state(&self) -> String {
+        let s = &self.engine.state;
+        serde_json::json!({
+            "day":s.day,
+            "time":s.time,
+            "phase":s.phase,
+            "settled_day":s.settled_day,
+        })
+        .to_string()
+    }
+    fn quote_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        // Copy the rows directly to Python lists while the engine is borrowed.
+        pyo3::types::PyList::new(
+            py,
+            self.engine
+                .state
+                .quotes
+                .iter()
+                .map(|row| row.as_ref().map(|q| q.as_slice())),
+        )
     }
     fn events(&mut self) -> String {
         self.engine.drain_json()
@@ -196,6 +199,23 @@ impl BrokerCore {
         Ok(Self {
             engine: Engine::restore(state).map_err(PyValueError::new_err)?,
         })
+    }
+    /// Read account, names, marks and orders under one shared engine borrow.
+    fn report_inputs(&self) -> String {
+        let state = &self.engine.state;
+        let names: Vec<_> = state
+            .config
+            .instruments
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        serde_json::to_string(&(
+            self.engine.account_snapshot(),
+            names,
+            &state.marks,
+            &state.orders,
+        ))
+        .expect("integer report")
     }
 }
 #[pymodule]

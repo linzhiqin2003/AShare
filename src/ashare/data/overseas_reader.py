@@ -29,7 +29,7 @@ import polars as pl
 
 from .overseas_fields import fields_for
 from .overseas_sync import spec_for
-from .reader import Panel
+from .reader import Panel, _project_columns
 from .store import Store
 from .sync import compact
 
@@ -126,7 +126,7 @@ class OverseasData:
             if columns is None:
                 arrays[name] = full[rows]
             else:
-                out = np.ascontiguousarray(full[rows][:, columns])
+                out = _project_columns(full[rows], columns)
                 out.flags.writeable = False
                 arrays[name] = out
         return Panel(dates[rows].copy(), chosen.copy(), arrays, self.version)
