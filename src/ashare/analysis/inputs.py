@@ -91,35 +91,106 @@ def total_returns(panel):
 def reference_prices(close, cash_dividend=None, split=None):
     """panelbt 的估值价（数组版）：最近有效收盘价，之后每遇派现减去每股派现、每遇送转
     除以送转比例（`panelbt` 内核的 `past_close`）。有收盘价的日子就是收盘价。"""
-    close = np.asarray(close, dtype=float)
+    return _valuation(
+        np.asarray(close, dtype=float), cash_dividend, split, cash=False, direct=True
+    )
+
+
+def _valuation(close, cash_dividend, split, *, cash, direct=False):
     t, n = close.shape
-    div = np.zeros((t, n)) if cash_dividend is None else np.nan_to_num(cash_dividend)
-    if split is None:
-        split = np.ones((t, n))
-    else:
-        split = np.asarray(split, dtype=float)
-        split = np.where(np.isfinite(split) & (split > 0), split, 1.0)
-    out = np.full((t, n), np.nan)
+    dividend = None if cash_dividend is None else np.asanyarray(cash_dividend)
+    ratio = None if split is None else np.asarray(split)
+    # 窄面板多取几行，避免频繁调度小块。广播输入保留整段的 NumPy 语义。
+    step = max(64, 262144 // max(n, 1))
+    if (dividend is not None and dividend.shape != close.shape) or (
+        ratio is not None and ratio.shape != close.shape
+    ):
+        step = max(t, 1)
+    out = np.empty((t, n))
+    if cash:
+        out[:1] = np.nan
+        # 只有首日时没有可计算的收益。非常规形状或类型仍走原有转换与校验。
+        if t == 1 and all(
+            a is None or (a.shape == close.shape and a.dtype.kind in "biuf")
+            for a in (dividend, ratio)
+        ):
+            return out
     last = np.full(n, np.nan)
-    for day in range(t):
-        # 先除权再取当日收盘：与引擎每日先处理公司行为、再按收盘估值的顺序相同。
-        last = np.maximum(last - div[day], 0.0) / split[day]
-        last = np.where(np.isfinite(close[day]), close[day], last)
-        out[day] = last
+    limit = np.finfo(float).max
+    for first in range(0, t, step):
+        rows = slice(first, min(first + step, t))
+        values = close[rows]
+        if dividend is None:
+            div = np.broadcast_to(0.0, values.shape)
+        else:
+            raw = dividend if step >= t else dividend[rows]
+            # 数组版按派现原类型清理无穷值，面板版先转为双精度。
+            div = np.array(
+                raw, dtype=None if direct else float, copy=True, subok=direct
+            )
+            if direct:
+                np.nan_to_num(div, copy=False)
+            else:
+                # 同 nan_to_num 的默认值，复用私有数组，避免多张并存的掩码。
+                div[np.isnan(div)] = 0.0
+                np.clip(div, -limit, limit, out=div)
+        if ratio is None:
+            scale = np.broadcast_to(1.0, values.shape)
+        else:
+            raw = ratio if step >= t else ratio[rows]
+            # 只算估值时，当日比例用过即可由当日收盘估值覆盖。
+            if not cash and raw.shape == values.shape:
+                scale = out[rows]
+                scale[:] = raw
+            else:
+                scale = np.array(raw, dtype=float, copy=True, order="C")
+            scale[~(np.isfinite(scale) & (scale > 0))] = 1.0
+        if cash:
+            # 只算现金收益时，估值价只需本块和前一日。
+            prices = np.empty((len(values) + int(first > 0), n))
+            if first:
+                prices[0] = last
+            current = prices[-len(values) :]
+        else:
+            current = out[rows]
+        for day, row in enumerate(values):
+            # 先除权再取当日收盘，跨块停牌也要逐日处理全部公司行为。
+            if dividend is not None:
+                last = last - div[day]
+            last = np.maximum(last, 0.0)
+            if ratio is not None:
+                last = last / scale[day]
+            last = np.where(np.isfinite(row), row, last)
+            current[day] = last
+        if cash:
+            start = 1 if first == 0 else 0
+            previous = prices[:-1]
+            block = out[first + start : rows.stop]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                np.multiply(current[start:], scale[start:], out=block)
+                np.add(block, div[start:], out=block)
+                np.divide(block, previous, out=block)
+                block -= 1
+            block[~(previous > 0)] = np.nan
+            del previous, current, prices
+        del div, scale
     return out
+
+
+def _optional_action(panel, name):
+    try:
+        return field(panel, name, dtype=None)
+    except KeyError:
+        return None
 
 
 def reference_close(panel):
     """面板的 panelbt 估值价（见 `reference_prices`）；缺 cash_dividend、split 时按无事件。"""
-
-    def optional(name):
-        try:
-            return field(panel, name)
-        except KeyError:
-            return None
-
-    return reference_prices(
-        field(panel, "close"), optional("cash_dividend"), optional("split")
+    return _valuation(
+        field(panel, "close"),
+        _optional_action(panel, "cash_dividend"),
+        _optional_action(panel, "split"),
+        cash=False,
     )
 
 
@@ -130,23 +201,12 @@ def cash_returns(panel):
     （以及数据层按复权因子合成的公司行为日）不同。持仓按这个口径算出的收益与 panelbt 的
     净值逐日一致；归因仍用复权因子口径，两者之差单列在诊断 `dividend_convention` 里。
     """
-    close = field(panel, "close")
-    price = np.where(np.isfinite(close), close, reference_close(panel))
-    t, n = close.shape
-    try:
-        div = np.nan_to_num(field(panel, "cash_dividend"))
-    except KeyError:
-        div = np.zeros((t, n))
-    try:
-        split = field(panel, "split")
-        split = np.where(np.isfinite(split) & (split > 0), split, 1.0)
-    except KeyError:
-        split = np.ones((t, n))
-    r = np.full((t, n), np.nan)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        r[1:] = (price[1:] * split[1:] + div[1:]) / price[:-1] - 1
-    r[1:][~(price[:-1] > 0)] = np.nan
-    return r
+    return _valuation(
+        field(panel, "close"),
+        _optional_action(panel, "cash_dividend"),
+        _optional_action(panel, "split"),
+        cash=True,
+    )
 
 
 def held_from_weights(weights):
