@@ -5,6 +5,7 @@
 mod group_weights;
 #[allow(unsafe_code)]
 mod numpy_dot;
+mod permissions;
 mod weights;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -2377,6 +2378,7 @@ fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(replace_nan, m)?)?;
     m.add_function(wrap_pyfunction!(_fill_forward, m)?)?;
     m.add_function(wrap_pyfunction!(validate_ohlc, m)?)?;
+    m.add_function(wrap_pyfunction!(permissions::fill_permissions, m)?)?;
     m.add_function(wrap_pyfunction!(from_dense, m)?)?;
     m.add_function(wrap_pyfunction!(validate_futures, m)?)?;
     m.add_function(wrap_pyfunction!(validate_crypto, m)?)?;
