@@ -21,6 +21,26 @@ from .store import Store
 from .sync import compact
 
 
+def _project_columns(rows, indices):
+    """按请求顺序复制面板列，保持只读入口原有的 C 连续布局。"""
+    n, width = len(rows), len(indices)
+    if (
+        n < 128
+        or width < 128
+        or n * width < 512 * 1024
+        or rows.ndim != 2
+        or not rows.flags.c_contiguous
+    ):
+        return np.ascontiguousarray(rows[:, indices])
+    # NumPy 对列做高级索引先生成列优先结果。逐块转成行优先，
+    # 避免大面板同时分配两张完整结果表，也缩短跨行取数的跨度。
+    source = np.asarray(rows)
+    result = np.empty((n, width), dtype=source.dtype)
+    for start in range(0, n, 32):
+        result[start : start + 32] = source[start : start + 32, indices]
+    return result
+
+
 class Panel:
     def __init__(
         self, dates, symbols, arrays, version, temporary=None, *, action_slice=None
@@ -193,7 +213,7 @@ class Data:
                 if temporary is None:
                     temporary = tempfile.TemporaryDirectory(prefix="ashare-projection-")
                 path = Path(temporary.name) / f"{name}.npy"
-                np.save(path, np.ascontiguousarray(full[row_slice][:, indices]))
+                np.save(path, _project_columns(full[row_slice], indices))
                 arrays[name] = np.load(path, mmap_mode="r")
 
         action_slice = None

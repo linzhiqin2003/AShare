@@ -97,7 +97,7 @@ class FactorHistory:
         source：构建这些模型用的 `PanelSource`（`risk_source` 的返回值）。
         columns：要保存暴露的证券（代码序列或长度 N 的布尔掩码）；None 为全部。
         """
-        from ashare.risk.data import adjusted_returns
+        from ashare.risk.data import _wide_listing_panel, adjusted_returns
         from ashare.risk.engine import cross_section
         from ashare.risk.fundamental import FundamentalConfig
 
@@ -115,7 +115,15 @@ class FactorHistory:
         suspended = np.asarray(source["is_suspended"], dtype=bool)
         returns[suspended] = np.nan
         listed = np.asarray(source["is_listed"], dtype=bool)
-        ages = np.cumsum(listed, axis=0, dtype=np.int32)
+        # 模型必须逐日连续，只读宽面板只需保留一行。可写输入仍在消费模型前快照。
+        rolling_age = (
+            listed.ndim == 2
+            and listed.flags.c_contiguous
+            and not listed.flags.writeable
+            and _wide_listing_panel(*listed.shape)
+        )
+        ages = None if rolling_age else np.cumsum(listed, axis=0, dtype=np.int32)
+        age = None
         total_mv = np.asarray(source["total_mv"], dtype=float)
 
         rows, b_out, f_out, cov_out, d_out = [], [], [], [], []
@@ -142,7 +150,14 @@ class FactorHistory:
                 p = day - 1
                 cap = total_mv[p]
                 good_cap = np.isfinite(cap) & (cap > 0)
-                est = listed[p] & (ages[p] >= c.min_listing_days) & ~suspended[p]
+                if ages is not None:
+                    age = ages[p]
+                elif age is None:
+                    # 模型可能从数据中间开始。首次回归也要包含起点前的上市日。
+                    age = np.sum(listed[: p + 1], axis=0, dtype=np.int32)
+                else:
+                    np.add(age, listed[p], out=age)
+                est = listed[p] & (age >= c.min_listing_days) & ~suspended[p]
                 est &= good_cap
                 eligible = est & np.isfinite(returns[day])
                 if eligible.sum() >= 2:
