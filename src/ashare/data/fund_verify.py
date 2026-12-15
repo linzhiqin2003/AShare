@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import time
 from collections import Counter, defaultdict
@@ -622,6 +623,60 @@ def check_fund_events(path, meta, register):
     return gap, fac, miss
 
 
+def _tied_amounts(amount, traded, days):
+    """只筛掉不可能匹配的格子，返回行主序下的候选。稠密时改为逐日处理。"""
+    if amount.dtype != np.float64:
+        # 混合整型和浮点型堆叠时可能丢失低位，保留原始类型提升顺序。
+        return None
+    tied = np.zeros(traded.shape, dtype=bool)
+    for day in days:
+        cols = np.flatnonzero(traded[day])
+        order = cols[np.argsort(amount[day, cols])]
+        values = amount[day, order]
+        equal = values[1:] == values[:-1]
+        if equal.any():
+            tied[day, order[:-1][equal]] = True
+            tied[day, order[1:][equal]] = True
+    # 稀疏分支另需两个下标及六个字段的取值，限制其总量。
+    if np.count_nonzero(tied) > traded.size // 8:
+        return None
+    return np.nonzero(tied)
+
+
+def _quote_rows(path, traded, volume):
+    """六个字段同原顺序堆叠。候选稀疏时，四张价格矩阵依次读入和释放。"""
+    amount = _load(path, "amount")
+    names = ("open", "high", "low", "close")
+    days = np.flatnonzero(traded.sum(axis=1) > 1)
+    locations = _tied_amounts(amount, traded, days)
+    if locations is None:
+        fields = [_load(path, k) for k in names] + [volume, amount]
+        for day in days:
+            cols = np.flatnonzero(traded[day])
+            yield day, cols, np.stack([f[day, cols] for f in fields])
+        return
+
+    row, col = locations
+    values = [_load(path, k)[row, col] for k in names]
+    keys = np.stack([*values, volume[row, col], amount[row, col]])
+    del values
+    for day, start, count in zip(
+        *np.unique(row, return_index=True, return_counts=True), strict=True
+    ):
+        at = slice(start, start + count)
+        yield day, col[at], keys[:, at]
+
+
+def _equal_quotes(cols, keys):
+    # 稳定排序让完全相同的列保持升序。逐元比较保留正负零相等、NaN 不等的规则。
+    order = np.lexsort(keys)
+    values = keys[:, order]
+    equal = (values[:, 1:] == values[:, :-1]).all(axis=0)
+    edges = np.flatnonzero(np.diff(equal, prepend=False, append=False))
+    for start, end in edges.reshape(-1, 2):
+        yield cols[order[start : end + 1]]
+
+
 def check_duplicate_quotes(path, meta, kind):
     """硬不变量：同一段行情不许出现在两列里（代码复用拆错、七位 / 六位代码重复、别的代码的行情记错地方），
     会让全市场等权之类的配置把同一只证券算两遍。
@@ -633,24 +688,15 @@ def check_duplicate_quotes(path, meta, kind):
     """
     has = _load(path, "has_quote")
     vol = _load(path, "volume")
-    fields = [
-        _load(path, k) for k in ("open", "high", "low", "close", "volume", "amount")
-    ]
     symbols = np.array(meta["symbols"])
     dates = np.array(meta["dates"])
     traded = has & (vol > 0)
     same = defaultdict(list)
-    for i in np.flatnonzero(traded.sum(axis=1) > 1):
-        cols = np.flatnonzero(traded[i])
-        keys = np.stack([f[i, cols] for f in fields], axis=1)
-        _, inverse, counts = np.unique(
-            keys, axis=0, return_inverse=True, return_counts=True
-        )
-        for k in np.flatnonzero(counts > 1):
-            group = cols[inverse.ravel() == k]
-            for x in range(len(group)):
-                for y in range(x + 1, len(group)):
-                    same[(int(group[x]), int(group[y]))].append(int(i))
+    for i, cols, keys in _quote_rows(path, traded, vol):
+        day = int(i)
+        for group in _equal_quotes(cols, keys):
+            for pair in itertools.combinations(group.tolist(), 2):
+                same[pair].append(day)
     problems = []
     for (a, b), rows in sorted(same.items()):
         common = np.flatnonzero(traded[:, a] & traded[:, b])
