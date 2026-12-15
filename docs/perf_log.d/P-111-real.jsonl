@@ -1,0 +1,14 @@
+{"pair":1,"version":"A","results":[{"name":"futures","ms":5890.495708,"cpu_ms":6139.266,"peak_bytes":217925396,"rss_bytes":1117421568,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":1,"version":"B","results":[{"name":"futures","ms":1849.204125,"cpu_ms":1804.484,"peak_bytes":3512702,"rss_bytes":1015037952,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":2,"version":"B","results":[{"name":"futures","ms":2070.156958,"cpu_ms":2176.192,"peak_bytes":3512702,"rss_bytes":876888064,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":2,"version":"A","results":[{"name":"futures","ms":7108.494959,"cpu_ms":7081.098,"peak_bytes":217925396,"rss_bytes":862142464,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":3,"version":"A","results":[{"name":"futures","ms":6175.439208,"cpu_ms":6242.972,"peak_bytes":217925396,"rss_bytes":1146585088,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":3,"version":"B","results":[{"name":"futures","ms":2349.497375,"cpu_ms":2412.203,"peak_bytes":3512702,"rss_bytes":786006016,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":4,"version":"B","results":[{"name":"futures","ms":2321.646542,"cpu_ms":2294.849,"peak_bytes":3512702,"rss_bytes":805830656,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":4,"version":"A","results":[{"name":"futures","ms":7043.905125,"cpu_ms":6382.141,"peak_bytes":217925396,"rss_bytes":885227520,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":5,"version":"A","results":[{"name":"futures","ms":6349.677417,"cpu_ms":6351.158,"peak_bytes":217925396,"rss_bytes":911179776,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":5,"version":"B","results":[{"name":"futures","ms":2175.459333,"cpu_ms":2158.002,"peak_bytes":3512702,"rss_bytes":1150468096,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":6,"version":"B","results":[{"name":"futures","ms":2213.55875,"cpu_ms":2176.463,"peak_bytes":3512702,"rss_bytes":811302912,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":6,"version":"A","results":[{"name":"futures","ms":6956.416334,"cpu_ms":6325.541,"peak_bytes":217925396,"rss_bytes":829161472,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":7,"version":"A","results":[{"name":"futures","ms":6257.879291,"cpu_ms":5867.916,"peak_bytes":217925396,"rss_bytes":859439104,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}
+{"pair":7,"version":"B","results":[{"name":"futures","ms":2012.865292,"cpu_ms":2057.818,"peak_bytes":3512702,"rss_bytes":890650624,"sha256":"0f18abeb4c81029f253f1aba50e99518852a6f963e2b2e3f88f5011f9bc84bc2"}]}

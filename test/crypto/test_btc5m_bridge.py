@@ -274,3 +274,91 @@ def test_location_json_pointer_resolution(tmp_path, monkeypatch) -> None:
     )
     monkeypatch.setenv("ASHARE_DATA_DIR", str(data_root))
     assert btc5m.root_dir() == ext_cache.resolve()
+
+
+@pytest.mark.parametrize(
+    "base,interval,step,case",
+    [
+        (base, interval, step, case)
+        for case in ("sorted", "duplicate", "reverse")
+        for base, interval, step in [
+            ("1m", "1m", 60000),
+            ("1m", "5m", 60000),
+            ("1s", "1s", 1000),
+            ("1s", "5s", 1000),
+        ]
+    ]
+    + [("1m", "1m", 60000, "day"), ("1s", "1s", 1000, "day")],
+)
+def test_spot_bars_match_keep_last_across_archives(
+    tmp_path, base, interval, step, case
+):
+    # 两包在各自内部有序还不够，归一成毫秒后需连同边界一起检查。
+    edge = millis("2025-01-01T00:00:00")
+    earlier = [edge + k * step for k in range(-2409, 0)]
+    later = [edge + k * step for k in range(2477)]
+    if case == "day":
+        earlier, later = earlier[-721:], later[:720]
+    elif case == "duplicate":
+        earlier.append(later[0])
+        later[-2] = later[-1]
+    elif case == "reverse":
+        later[4], later[5] = later[5], later[4]
+    files = [
+        tmp_path / f"BTCUSDT-{base}-2024-12.zip",
+        tmp_path / f"BTCUSDT-{base}-2025-01.zip",
+    ]
+    _write_kline_zip(files[0], earlier, step_ms=step, base=2000.0)
+    _write_kline_zip(files[1], later, step_ms=step, micro=True, base=30000.0)
+    start = earlier[1]
+    end = later[-1] + step
+    actual = btc5m.load_spot_bars(
+        start, end, interval=interval, root=tmp_path, verify_checksum=True
+    )
+    expected = pl.concat([btc5m._read_vision_zip(f) for f in files])
+    expected = expected.filter(
+        (pl.col("open_time") >= start) & (pl.col("open_time") < end)
+    )
+    expected = expected.unique(subset=["open_time"], keep="last").sort("open_time")
+    if interval == "5m":
+        expected = btc5m.minute.aggregate(expected, interval=300000)
+    elif interval == "5s":
+        expected = btc5m._aggregate_subminute(expected, 5000)
+    assert actual.schema == expected.schema
+    assert actual.flags == expected.flags
+    assert actual.height == expected.height
+    for name in actual.columns:
+        assert actual[name].to_numpy().tobytes() == expected[name].to_numpy().tobytes()
+    assert actual.write_ipc(None).getvalue() == expected.write_ipc(None).getvalue()
+
+
+@pytest.mark.parametrize("case", ["missing-price", "missing-time", "off-grid", "long"])
+def test_spot_bars_preserve_full_sort_when_layout_matters(tmp_path, monkeypatch, case):
+    # 有空值时，IPC 会保留底层槽位。长周期分组的求和可能受物理布局影响。
+    ts = np.arange(8193, dtype=np.int64) * 1000 + millis("2024-01-01")
+    if case == "off-grid":
+        ts[53] += 1
+    frame = pl.DataFrame({"open_time": ts, "open": ts / 1000.0})
+    if case.startswith("missing"):
+        field = "open" if case == "missing-price" else "open_time"
+        frame = frame.with_columns(
+            pl.when(pl.col("open_time") == ts[500])
+            .then(None)
+            .otherwise(pl.col(field))
+            .alias(field)
+        )
+    source = pl.concat([frame[:503], frame[503:]])
+    (tmp_path / "BTCUSDT-1s-2024-01.zip").touch()
+    monkeypatch.setattr(btc5m, "_read_vision_zip", lambda *args, **kwargs: source)
+    seen = []
+
+    def before_aggregate(df, bar_ms):
+        seen.append(bar_ms)
+        return df
+
+    monkeypatch.setattr(btc5m, "_aggregate_subminute", before_aggregate)
+    interval = "30s" if case == "long" else "5s"
+    actual = btc5m.load_spot_bars(root=tmp_path, interval=interval)
+    expected = source.unique(subset=["open_time"], keep="last").sort("open_time")
+    assert seen == [30000 if case == "long" else 5000]
+    assert actual.write_ipc(None).getvalue() == expected.write_ipc(None).getvalue()

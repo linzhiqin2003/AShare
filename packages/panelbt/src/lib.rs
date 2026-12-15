@@ -5,6 +5,7 @@
 mod group_weights;
 #[allow(unsafe_code)]
 mod numpy_dot;
+mod permissions;
 mod weights;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
@@ -1219,6 +1220,43 @@ fn validate_crypto(
         .map_err(PyValueError::new_err)
 }
 
+/// Copy into a fresh C-order result before mutating anything. The result
+/// cannot be observed by the caller until its last row has been filled.
+#[pyfunction]
+fn _fill_forward<'py>(
+    py: Python<'py>,
+    source: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    // Casting a subclass can publish the new buffer via __array_finalize__
+    // before the detached write. Only a plain ndarray guarantees privacy.
+    if !source.is_exact_instance_of::<PyArray2<f64>>() {
+        return Err(PyValueError::new_err("expected a base ndarray"));
+    }
+    let out = source.cast_array::<f64>(false)?;
+    let columns = out.shape()[1];
+    if columns == 0 || out.shape()[0] <= 1 {
+        return Ok(out);
+    }
+    {
+        let mut writer = out
+            .try_readwrite()
+            .map_err(|_| PyValueError::new_err("could not borrow the fresh output"))?;
+        let data = writer.as_slice_mut()?;
+        py.detach(|| {
+            let (mut previous, rest) = data.split_at_mut(columns);
+            for row in rest.chunks_exact_mut(columns) {
+                for (current, &last) in row.iter_mut().zip(previous.iter()) {
+                    if !current.is_finite() && last.is_finite() {
+                        *current = last;
+                    }
+                }
+                previous = row;
+            }
+        });
+    }
+    Ok(out)
+}
+
 /// Parallel single-pass validation of optional OHLC bar panels.
 #[pyfunction]
 fn validate_ohlc(
@@ -2322,11 +2360,9 @@ impl Simulator {
     #[pyo3(signature = (blob, digest=None))]
     fn load(&mut self, py: Python<'_>, blob: &[u8], digest: Option<&[u8]>) -> PyResult<()> {
         let header = self.header(py, digest.unwrap_or(&self.market_digest))?;
-        let mut fresh = self.stepper.clone();
-        with_vectors!(py, self.arrays, |v| fresh.decode(blob, &header, v))
-            .map_err(PyValueError::new_err)?;
-        self.stepper = fresh;
-        Ok(())
+        // decode validates the full payload before it changes either owner.
+        with_vectors!(py, self.arrays, |v| self.stepper.decode(blob, &header, v))
+            .map_err(PyValueError::new_err)
     }
 }
 
@@ -2358,7 +2394,9 @@ fn panelbt_ext(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(prepare_market, m)?)?;
     m.add_function(wrap_pyfunction!(extract_actions, m)?)?;
     m.add_function(wrap_pyfunction!(replace_nan, m)?)?;
+    m.add_function(wrap_pyfunction!(_fill_forward, m)?)?;
     m.add_function(wrap_pyfunction!(validate_ohlc, m)?)?;
+    m.add_function(wrap_pyfunction!(permissions::fill_permissions, m)?)?;
     m.add_function(wrap_pyfunction!(from_dense, m)?)?;
     m.add_function(wrap_pyfunction!(validate_futures, m)?)?;
     m.add_function(wrap_pyfunction!(validate_crypto, m)?)?;

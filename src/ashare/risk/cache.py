@@ -99,8 +99,13 @@ class _Writer:
             threading.Thread(target=self._run, name="risk-cache-writer", daemon=True)
             for _ in range(4)
         ]
-        for thread in self.threads:
-            thread.start()
+        try:
+            for thread in self.threads:
+                thread.start()
+        except BaseException:
+            # 启动中断时，已经运行的线程还在等待队列。
+            self.close()
+            raise
 
     def submit(self, path, job):
         with self.condition:
@@ -164,7 +169,8 @@ class _Writer:
             for _ in self.threads:
                 self.jobs.put(None)
             for thread in self.threads:
-                thread.join()
+                if thread.is_alive():
+                    thread.join()
             self.threads.clear()
 
 
@@ -229,6 +235,7 @@ class ModelCache:
         self._symbols = None
         self._symbols_sha = None
         self._writer = None
+        self._writer_cleanup = None
         self._lock = threading.RLock()
         self._pid = os.getpid()
         self._failure = None
@@ -244,6 +251,9 @@ class ModelCache:
 
     def _after_fork(self):
         if self._pid != os.getpid():
+            if self._writer_cleanup is not None:
+                self._writer_cleanup.detach()
+                self._writer_cleanup = None
             self._writer = None
             self._lock = threading.RLock()
             self._pid = os.getpid()
@@ -262,9 +272,14 @@ class ModelCache:
         self._check()
         with self._lock:
             if self._writer is None:
-                self._writer = _Writer()
-                weakref.finalize(self, self._writer.close)
-                _LIVE.add(self)
+                writer = _Writer()
+                try:
+                    _LIVE.add(self)
+                    self._writer_cleanup = weakref.finalize(self, writer.close)
+                except BaseException:
+                    writer.close()
+                    raise
+                self._writer = writer
 
             directory = self.directory
 
@@ -290,6 +305,9 @@ class ModelCache:
             writer, self._writer = self._writer, None
             if writer is not None:
                 writer.close()
+                # 成功停机后撤销兜底回收，否则每次重开都留下一个旧写入器。
+                self._writer_cleanup.detach()
+                self._writer_cleanup = None
 
     def _wait_for(self, path):
         self._check()
@@ -471,7 +489,7 @@ class ModelCache:
                 # 证券表读不出或被改过：只判未命中；快照本身完好，不删（下次 prepare 会重写证券表）。
                 return None
             symbols = stored[0]
-            latest = self._latest(key)
+            latest = self._latest(key, keep=lambda name: name == "B")
             if latest is not None:
                 b = latest["B"]
             elif exposure_loader is not None:
@@ -528,7 +546,7 @@ class ModelCache:
             self._submit(target, lambda stream: _savez(stream, exposure))
         self.entries[day] = key
 
-    def _latest(self, key):
+    def _latest(self, key, *, keep=None):
         path = self.directory / ".checkpoint.cache"
         self._wait_for(path)
         if not path.exists():
@@ -537,7 +555,14 @@ class ModelCache:
             with np.load(path, allow_pickle=False) as data:
                 if str(data["key"]) != key:
                     return None
-                return {name: data[name] for name in data.files}
+                # 任一成员损坏仍使整份档案失效。逐个解码，及时释放未请求的数组。
+                values = {}
+                for name in data.files:
+                    value = data[name]
+                    if keep is None or keep(name):
+                        values[name] = value
+                    del value
+                return values
         except _UNREADABLE:
             path.unlink(missing_ok=True)
             return None
@@ -581,13 +606,11 @@ class ModelCache:
         )
 
     def checkpoint(self, key):
-        latest = self._latest(key)
+        latest = self._latest(key, keep=lambda name: name.startswith("rolling_"))
         if latest is None:
             return None
         values = {
-            name.removeprefix("rolling_"): value
-            for name, value in latest.items()
-            if name.startswith("rolling_")
+            name.removeprefix("rolling_"): value for name, value in latest.items()
         }
         return values or None
 

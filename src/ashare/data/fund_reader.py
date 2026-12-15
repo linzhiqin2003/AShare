@@ -22,7 +22,7 @@ import numpy as np
 import polars as pl
 
 from .fund_schema import KINDS
-from .reader import Panel
+from .reader import Panel, _project_columns
 from .sync import compact
 
 
@@ -96,7 +96,11 @@ class FundData:
         unknown = sorted(set(requested) - set(codes))
         if unknown:
             raise KeyError(f"{kind} 面板里没有 {unknown[:10]}")
-        index = [int(np.searchsorted(codes, c)) for c in requested]
+        # 批量二分要求有序。窄请求或旧库列序异常时沿用逐列查找。
+        if len(requested) >= 64 and np.all(codes[1:] >= codes[:-1]):
+            index = np.searchsorted(codes, requested)
+        else:
+            index = [int(np.searchsorted(codes, c)) for c in requested]
         if len(set(index)) != len(index):
             raise ValueError("symbols 不允许重复")
         arrays, temporary = {}, None
@@ -108,7 +112,7 @@ class FundData:
                 if temporary is None:
                     temporary = tempfile.TemporaryDirectory(prefix="ashare-funds-")
                 path = Path(temporary.name) / f"{name}.npy"
-                np.save(path, np.ascontiguousarray(full[rows][:, index]))
+                np.save(path, _project_columns(full[rows], index))
                 arrays[name] = np.load(path, mmap_mode="r")
         return Panel(
             dates[rows], np.array(requested), arrays, meta["version"], temporary
