@@ -12,7 +12,7 @@ use clarabel::solver::*;
 use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static NUM_THREADS: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,44 +75,6 @@ pub fn pool(threads: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     Ok(pool)
 }
 
-const VARIANCE_WIDTH: usize = 64;
-
-// With no autocorrelation terms we never need an earlier standardized
-// observation again. Preserve both time-ordered sums independently per asset.
-fn variance_block(x: &[f64], n: usize, first: usize, weights: &[f64], out: &mut [f64]) {
-    let mut total = [0.; VARIANCE_WIDTH];
-    let mut mean = [0.; VARIANCE_WIDTH];
-    let width = out.len();
-    for (i, &weight) in weights.iter().enumerate() {
-        let row = &x[i * n + first..][..width];
-        for j in 0..width {
-            let v = row[j];
-            if v.is_finite() {
-                total[j] += weight;
-                mean[j] += weight * v;
-            }
-        }
-    }
-    for j in 0..width {
-        if total[j] != 0. {
-            mean[j] /= total[j];
-        }
-    }
-    for (i, &weight) in weights.iter().enumerate() {
-        let row = &x[i * n + first..][..width];
-        for j in 0..width {
-            let v = row[j];
-            if v.is_finite() && total[j] != 0. {
-                let z = (v - mean[j]) * (weight / total[j]).sqrt();
-                out[j] += z * z;
-            }
-        }
-    }
-    for value in out {
-        *value = value.max(0.);
-    }
-}
-
 pub fn ew_variance(
     x: &[f64],
     t: usize,
@@ -125,17 +87,15 @@ pub fn ew_variance(
         .map(|i| (-((t - 1 - i) as f64) / half_life).exp2())
         .collect();
     Ok(pool(threads)?.install(|| {
-        if lags == 0 && n >= 512 && t >= 128 {
-            let width = n
-                .div_ceil(3 * rayon::current_num_threads())
-                .clamp(8, VARIANCE_WIDTH);
-            let mut out = vec![0.; n];
-            out.par_chunks_mut(width)
-                .enumerate()
-                .for_each(|(i, block)| {
-                    variance_block(x, n, i * width, &weights, block);
-                });
-            return out;
+        if lags == 0 && n >= 512 && t >= 128 && half_life > 0. {
+            let full = weights.iter().sum::<f64>();
+            // Allocate at most one set of normalized weights, and only
+            // when some column would have needed the old temporary vector.
+            let scales = OnceLock::new();
+            return (0..n)
+                .into_par_iter()
+                .map(|j| unlagged_column(x, n, j, &weights, full, &scales))
+                .collect();
         }
         (0..n)
             .into_par_iter()
@@ -144,7 +104,7 @@ pub fn ew_variance(
     }))
 }
 
-fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) -> f64 {
+fn column_totals(x: &[f64], n: usize, j: usize, weights: &[f64]) -> (f64, f64) {
     let t = weights.len();
     let mut sum = 0.;
     let mut mean = 0.;
@@ -155,6 +115,59 @@ fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) 
             mean += weights[i] * v;
         }
     }
+    (sum, mean)
+}
+
+fn unlagged_column(
+    x: &[f64],
+    n: usize,
+    j: usize,
+    weights: &[f64],
+    full: f64,
+    scales: &OnceLock<Vec<f64>>,
+) -> f64 {
+    fn squared_sum(
+        x: &[f64],
+        n: usize,
+        j: usize,
+        mean: f64,
+        weights: &[f64],
+        scale: impl Fn(f64) -> f64,
+    ) -> f64 {
+        weights
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| {
+                let v = x[i * n + j];
+                let z = if v.is_finite() {
+                    (v - mean) * scale(w)
+                } else {
+                    0.
+                };
+                z * z
+            })
+            .sum::<f64>()
+            .max(0.)
+    }
+
+    let (sum, numerator) = column_totals(x, n, j, weights);
+    if sum == 0. {
+        return 0.;
+    }
+    let mean = numerator / sum;
+    // An identical denominator is sufficient even if some missing rows
+    // have negligible weights. Keep testing each observation in both paths.
+    if sum == full {
+        let cached = scales.get_or_init(|| weights.iter().map(|&w| (w / full).sqrt()).collect());
+        squared_sum(x, n, j, mean, cached, |s| s)
+    } else {
+        squared_sum(x, n, j, mean, weights, |w| (w / sum).sqrt())
+    }
+}
+
+fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) -> f64 {
+    let t = weights.len();
+    let (sum, mut mean) = column_totals(x, n, j, weights);
     if sum == 0. {
         return 0.;
     }
