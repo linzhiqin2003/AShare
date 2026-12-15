@@ -81,3 +81,17 @@ def test_selects_directly_from_unsigned_panel(monkeypatch, live):
     assert out[0, 0] == -1
     assert out[0, 1] == 1
     assert seen and all(seen)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_readonly_mapped_codes(tmp_path, live):
+    path = tmp_path / "codes.npy"
+    np.save(path, np.array([[0, 2**32 - 1, 1], [0, 0, 9]], dtype=np.uint32))
+    raw = np.load(path, mmap_mode="r")
+    actual = mapped(raw, live)
+    assert type(actual) is np.ndarray
+    assert actual.dtype == np.int64 and actual.flags.c_contiguous
+    assert actual.flags.writeable == (not live)
+    assert not np.shares_memory(raw, actual)
+    assert actual.tolist() == [[-1, 2**32 - 1, 1], [-1, -1, 9]]
+    assert raw[0, 0] == 0 and not raw.flags.writeable

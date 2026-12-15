@@ -13,7 +13,7 @@ def industry_l1(codes):
         and codes.flags.c_contiguous
     ):
         # uint32 只有零表示缺失。在 int64 中只给零减一，正码（含 2**32-1）原样保留。
-        return np.subtract(codes, codes == 0, dtype=np.int64)
+        return np.subtract(codes, np.logical_not(codes), dtype=np.int64)
     # 其余输入保留先转换再判断的顺序，特别是浮点截断和 uint64 上界。
     codes = codes.astype(np.int64)
     return np.where(codes > 0, codes, -1)
