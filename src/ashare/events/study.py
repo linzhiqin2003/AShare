@@ -94,11 +94,39 @@ def size_industry_groups(industry, market_cap, buckets=5, listed=None):
     bucket = np.zeros(cap.shape, dtype=np.int64)
     for k in range(buckets - 1):
         bucket += lag > edges[:, k : k + 1]
-    _, dense = np.unique(industry, return_inverse=True)
-    dense = dense.reshape(industry.shape).astype(np.int64)
-    group = dense * buckets + bucket
+    group = _industry_groups(industry, bucket, buckets)
     group[(industry == 0) | np.isnan(lag)] = -1
     return group
+
+
+# 限制每块的单元格数，避免同时保留整张面板的索引、求和、计数和分母。
+_GROUP_CELLS = 65536
+
+
+def _industry_groups(industry, bucket, buckets):
+    # 行业是有界非负整数时，按出现标记的前缀和还原全样本升序编号。
+    # 缺失码 0 同样占一个编号，最后由调用方排除。
+    if (
+        industry.dtype.kind in "iu"
+        and industry.shape == bucket.shape
+        and industry.size >= 4 * _GROUP_CELLS
+        and np.result_type(bucket, buckets) == bucket.dtype
+        and int(industry.min()) >= 0
+        and (high := int(industry.max())) < min(industry.size, 1 << 20)
+    ):
+        offsets = np.zeros(high + 1, dtype=np.int64)
+        offsets[industry] = 1
+        np.cumsum(offsets, out=offsets)
+        offsets -= 1
+        offsets *= buckets
+        step = max(1, _GROUP_CELLS // industry.shape[1])
+        for first in range(0, len(bucket), step):
+            rows = slice(first, first + step)
+            bucket[rows] += offsets[industry[rows]]
+        return bucket
+    _, dense = np.unique(industry, return_inverse=True)
+    dense = dense.reshape(industry.shape).astype(np.int64, copy=False)
+    return dense * buckets + bucket
 
 
 def group_benchmark(returns, groups, min_size=5, member=None):
@@ -111,15 +139,50 @@ def group_benchmark(returns, groups, min_size=5, member=None):
     r = np.asarray(returns, dtype=np.float64)
     g = np.asarray(groups, dtype=np.int64)
     t, n = r.shape
+    if member is not None:
+        member = np.asarray(member, dtype=bool)
+    span = max(1, int(g.max()) + 1) if g.size else 1
+    sparse = span > max(_GROUP_CELLS, 4 * n)
+    if (
+        r.size
+        and (t > 1 or sparse)
+        and g.shape == r.shape
+        and (member is None or member.shape == r.shape)
+        and g.flags.c_contiguous
+        and r.flags.c_contiguous
+        and t * max(n, span) > 2 * _GROUP_CELLS
+        # 保留超出可表示数组长度时 NumPy 的异常。
+        and t * span <= np.iinfo(np.intp).max // 8
+    ):
+        # 各交易日互不依赖，不切开一天，bincount 内的累加顺序不变。
+        out = np.empty_like(r)
+        step = max(1, _GROUP_CELLS // max(n, span))
+        for first in range(0, t, step):
+            rows = slice(first, first + step)
+            part = None if member is None else member[rows]
+            codes, width = g[rows], span
+            if sparse:
+                # 此时每块只有一天。稀疏大编号不用分配到最大代码。
+                labels, inverse = np.unique(codes, return_inverse=True)
+                codes = np.where(codes >= 0, inverse.reshape(codes.shape), -1)
+                width = len(labels)
+            out[rows] = _peer_returns(r[rows], codes, min_size, part, width)
+        return out
+    return _peer_returns(r, g, min_size, member, span)
+
+
+def _peer_returns(r, g, min_size, member, span):
+    t = len(r)
     ok = (g >= 0) & np.isfinite(r)
     if member is not None:
-        ok &= np.asarray(member, dtype=bool)
-    span = int(g.max()) + 1 if g.size and g.max() >= 0 else 1
+        ok &= member
     key = np.where(g >= 0, np.arange(t)[:, None] * span + g, 0)
-    flat = key.ravel()
+    # 贡献收益和计数的成员相同，只提取一次，并保留行主序。
     okf = ok.ravel()
-    sums = np.bincount(flat[okf], weights=r.ravel()[okf], minlength=t * span)
-    cnts = np.bincount(flat[okf], minlength=t * span).astype(np.float64)
+    selected = key.ravel()[okf]
+    sums = np.bincount(selected, weights=r.ravel()[okf], minlength=t * span)
+    cnts = np.bincount(selected, minlength=t * span).astype(np.float64)
+    del selected
     s = sums[key] - np.where(ok, r, 0.0)
     c = cnts[key] - ok
     out = np.where(
