@@ -127,3 +127,30 @@ def test_permission_writer_rejects_wrong_lengths_before_writing():
                     *args[:4], tuple(args[4:6]), PRICE_TOL, tuple(args[6:])
                 )
             assert np.all(args[4] == 7) and np.all(args[5] == 7)
+
+
+def test_native_permissions_distinguish_quiet_nan_and_exceptional_prices():
+    from panelbt import _core
+
+    n = 3 * 16384 + 1
+    p = np.full(n, 10.0)
+    up, down = p + 1, p - 1
+    up[162] = down[172] = np.nan
+    up[42] = p[42] + PRICE_TOL
+    down[43] = p[43] - PRICE_TOL
+    low = p - 0.1
+    high = p + 0.1
+    high[16384] = low[16384] = 11.0
+    p[16386] = np.nan
+    stop = np.zeros(n, np.uint8)
+    stop[42:47:2] = [2, 128, 255]
+    masks = np.zeros(n, np.uint8), np.zeros(n, np.uint8)
+    expected = reference(p, high, low, up, down, stop.view(np.bool_))
+    for k, span in enumerate((None, (high, low))):
+        assert _core.fill_permissions(p, up, down, stop, masks, PRICE_TOL, span)
+        for actual, value in zip(masks, expected[k], strict=True):
+            assert actual.tobytes() == value.tobytes()
+    high[-1] = low[-1] = np.inf
+    assert not _core.fill_permissions(p, up, down, stop, masks, PRICE_TOL, (high, low))
+    down.view(np.uint64)[16384] = 0x7FF0000000000001
+    assert not _core.fill_permissions(p, up, down, stop, masks, PRICE_TOL, None)

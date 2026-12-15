@@ -5,8 +5,12 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 type Prices<'py> = PyReadonlyArray1<'py, f64>;
 type Mask<'py> = PyReadwriteArray1<'py, u8>;
 
-fn signaling(value: f64) -> bool {
-    value.is_nan() & (value.to_bits() & (1 << 51) == 0)
+// Exponent all ones and quiet bit clear identifies infinity or a signaling
+// NaN. Ordinary quiet NaNs (missing prices) fail the ordered comparisons.
+fn exceptional(value: f64) -> bool {
+    const EXPONENT: u64 = f64::INFINITY.to_bits();
+    const QUIET: u64 = 1 << 51;
+    value.to_bits() & (EXPONENT | QUIET) == EXPONENT
 }
 
 /// Keep the GIL throughout the borrow. The Python caller supplies two fresh
@@ -34,46 +38,46 @@ pub fn fill_permissions(
         None => None,
     };
     let n = price.len();
-    if [
-        upper.len(),
-        lower.len(),
-        suspended.len(),
-        buy.len(),
-        sell.len(),
-    ]
-    .into_iter()
-    .any(|len| len != n)
+    if upper.len() != n
+        || lower.len() != n
+        || suspended.len() != n
+        || buy.len() != n
+        || sell.len() != n
         || span.is_some_and(|(h, l)| h.len() != n || l.len() != n)
     {
         return Err(PyValueError::new_err("permission length mismatch"));
     }
 
-    let mut replay = false;
-    for i in 0..n {
-        let p = price[i];
-        let up = upper[i];
-        let down = lower[i];
-        replay |= signaling(p) | signaling(up) | signaling(down);
-        let valid = p.is_finite() & (p > 0.) & (suspended[i] == 0);
-        let max_price = up - tolerance;
-        let min_price = down + tolerance;
-        let mut at_up = p >= max_price;
-        let mut at_down = p <= min_price;
-        if let Some((h, l)) = span {
-            let high = h[i];
-            let low = l[i];
-            let spread = (high - low).abs();
-            replay |= signaling(high)
-                | signaling(low)
-                | high.is_infinite()
-                | low.is_infinite()
-                | spread.is_infinite();
-            let locked = high.is_finite() & low.is_finite() & (spread <= tolerance);
-            at_up |= locked & (high >= max_price);
-            at_down |= locked & (low <= min_price);
+    // Check for exceptional values once per block. On replay the caller
+    // discards these private masks before evaluating the original expressions.
+    for start in (0..n).step_by(16_384) {
+        let end = (start + 16_384).min(n);
+        let mut replay = false;
+        for i in start..end {
+            let p = price[i];
+            let up = upper[i];
+            let down = lower[i];
+            replay |= exceptional(p) | exceptional(up) | exceptional(down);
+            let valid = (p > 0.) & (suspended[i] == 0);
+            let max_price = up - tolerance;
+            let min_price = down + tolerance;
+            let mut at_up = p >= max_price;
+            let mut at_down = p <= min_price;
+            if let Some((h, l)) = span {
+                let high = h[i];
+                let low = l[i];
+                let spread = (high - low).abs();
+                replay |= exceptional(high) | exceptional(low) | spread.is_infinite();
+                let locked = spread <= tolerance;
+                at_up |= locked & (high >= max_price);
+                at_down |= locked & (low <= min_price);
+            }
+            buy[i] = u8::from(valid & !at_up);
+            sell[i] = u8::from(valid & !at_down);
         }
-        buy[i] = u8::from(valid & !(up.is_finite() & at_up));
-        sell[i] = u8::from(valid & !(down.is_finite() & at_down));
+        if replay {
+            return Ok(false);
+        }
     }
-    Ok(!replay)
+    Ok(true)
 }

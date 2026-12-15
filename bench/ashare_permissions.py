@@ -22,6 +22,7 @@ CASES = {
     "boundary": (513, 1024, 11),
     "small": (45, 73, 21),
     "column": (257, 1024, 11),
+    "infinite": (768, 4096, 5),
 }
 
 
@@ -46,6 +47,9 @@ def synthetic(name):
     down[4::23] = np.nan
     p[::16] = np.nan
     stop = rng.random((t, n)) < 0.03
+    if name == "infinite":
+        up[:, ::17] = np.inf
+        down[:, 1::23] = -np.inf
     arrays = (p, h, lo, up, down, stop)
     if name == "column":
         arrays = tuple(np.asfortranarray(a) for a in arrays)
