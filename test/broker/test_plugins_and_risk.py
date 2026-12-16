@@ -62,13 +62,16 @@ def test_discovery(monkeypatch):
         Entry("ashare.brokers", "qmt", MockQmtStyleBroker),
         Entry("ashare.hooks", "other", BaseHook),
         Entry("ashare.feeds", "stream", lambda: create_feed("minute", records=[])),
+        Entry("other.mods", "unrelated", AssertionError("不应加载其他组")),
     ]
+    scans = []
+
+    def entries(group=None):
+        scans.append(group)
+        return [e for e in eps if group is None or e.group == group]
+
     monkeypatch.setattr(plugins, "_cache", None)
-    monkeypatch.setattr(
-        plugins.metadata,
-        "entry_points",
-        lambda group: [e for e in eps if e.group == group],
-    )
+    monkeypatch.setattr(plugins.metadata, "entry_points", entries)
     reg = discover(refresh=True)
     assert reg.brokers["mock"].origin == "ashare.mods:z = extension:factory"
     assert reg.feeds["stream"].origin == "ashare.feeds:stream = extension:factory"
@@ -80,6 +83,15 @@ def test_discovery(monkeypatch):
     assert discover().brokers == reg.brokers
     discover(refresh=True)
     assert seen == ["a", "bundle", "a", "bundle"]
+    assert scans == [None, None]  # 初次发现和显式刷新各一次
+
+    # 加载失败时，已经登记的一半不能覆盖上次的完整快照。
+    previous = discover()
+    eps.append(Entry("ashare.hooks", "zz", RuntimeError("unavailable")))
+    with pytest.raises(ImportError, match="ashare.hooks:zz"):
+        discover(refresh=True)
+    assert discover() is previous
+    assert scans == [None, None, None]
 
 
 @pytest.mark.parametrize(

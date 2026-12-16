@@ -1394,6 +1394,7 @@ CLI 用 `platform_dir(service=True)` 共享网页结果库，按结果目录以�
 将券商执行、行情源与生命周期钩子抽成可插拔的 Mod 架构（沿用 `ashare.factor.formula.plugins` 的 Python `entry_points` 严格发现机制：导入失败、注册报错或重名一律立即报错，绝不静默跳过）：
 
 - **入口点组**：`ashare.brokers`（券商适配器）、`ashare.feeds`（行情源适配器）、`ashare.hooks`（生命周期钩子）与 `ashare.mods`（组合注册整套券商/行情/钩子）；由 `PluginHub` 统一登记，`discover()` / `create_broker()` / `create_feed()` / `create_hook()` / `list_plugins()` 提供发现与实例化。
+- **发现范围**：首次发现或显式刷新时只枚举一次已安装的入口点，从同一批元数据中筛出上述四组，仍按名称和组名排序后加载。显式传入入口点、缓存命中以及刷新失败后保留旧注册表的规则不变。
 - **内置默认插件**：券商 `"paper"` / `"paperbroker"`（`PaperBrokerAdapter`，包装现有 `paperbroker.Broker` 作为参考实现）、行情 `"tushare_rt"` / `"replay"` / `"minute"`、钩子 `"audit_log"`；外部实盘适配器（miniQMT / CTP / IBKR / Binance）放在独立包中通过 `entry_points` 挂载，零污染主库依赖与许可证。
 - **`BrokerAdapter` 契约**：`connect()`、`close()`、`status()`（显式连接态、断线不自动重连）、幂等 `submit(order) -> client_order_id`（≤ 24 ASCII 字符，重放不重复下单）、`cancel(client_order_id)`、`orders()`、`trades()`、`positions()`、`cash()`（`BrokerQueryError` 严格区分查询失败与空结果）、`events()`，以及统一 9 态订单状态机（`PENDING / SUBMITTED / PARTIAL / FILLED / CANCELING / CANCELED / PARTIAL_CANCELED / REJECTED / UNKNOWN`）。
 - **`FeedAdapter` 与 `HookPlugin` 契约**：`FeedAdapter` 统一 `connect/close/status/subscribe/poll`；`HookPlugin` 提供 `on_before_order / on_after_order / on_fill / on_day_settled / on_error` 生命周期扩展点。
