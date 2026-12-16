@@ -55,7 +55,7 @@ panelops-bench = ["pandas>=2.2", "polars>=2.1", "bottleneck>=1.4"]
 panelops-crosscheck = ["alphalens-reloaded>=0.4", "matplotlib>=3.9"]
 
 [tool.pytest.ini_options]
-testpaths = ["test", "packages/paperbroker/tests"]
+testpaths = ["test", "packages/paperbroker/tests", "packages/panelbt/tests"]
 # pytest-randomly 默认关闭，随机顺序只在 flaky 检测与 CI 里显式打开。
 addopts = "-ra -p no:randomly"
 

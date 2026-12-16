@@ -54,10 +54,58 @@ def _cell(value, t, n):
     return a[t]
 
 
+_VOLATILITY_CELLS = 131_072
+
+
+def _volatility_block(block, window):
+    """一只证券的历史连续存放，同一缓冲区依次计算三个前缀和。"""
+    t, n = block.shape
+    x = np.array(block.T, order="C", copy=True)
+    valid = np.isfinite(x)
+    x[~valid] = 0.0
+    prefix = np.empty((n, t + 1))
+    prefix[:, 0] = 0.0
+
+    def trailing(values):
+        np.cumsum(values, axis=1, dtype=float, out=prefix[:, 1:])
+        return prefix[:, window:t] - prefix[:, : t - window]
+
+    s1 = trailing(x)
+    np.multiply(x, x, out=x)
+    s2 = trailing(x)
+    cnt = trailing(valid)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        var = (s2 - s1 * s1 / cnt) / (cnt - 1)
+    var[cnt < max(5, window // 2)] = np.nan
+    np.maximum(var, 0, out=var)
+    return np.sqrt(var, out=var).T
+
+
 def volatility(panel, window=20, returns=None):
     """每只证券此前 window 日（不含当日）的日收益标准差，T×N；样本不足为 NaN。"""
     r = total_returns(panel) if returns is None else returns
     t, n = r.shape
+    if (
+        t * n > _VOLATILITY_CELLS
+        and type(r) in (np.ndarray, np.memmap)
+        and r.dtype == np.float64
+        and isinstance(window, (int, np.integer))
+        and 0 < window < t
+    ):
+        out = np.full((t, n), np.nan)
+        width = max(1, _VOLATILITY_CELLS // t)
+        try:
+            # 不逐块触发调用者的错误策略。极端值可能让某列平方溢出
+            # 先于另一列累加溢出，此时按整表顺序重新计算一次。
+            with np.errstate(all="raise"):
+                for first in range(0, n, width):
+                    cols = slice(first, first + width)
+                    out[window:, cols] = _volatility_block(r[:, cols], window)
+        except FloatingPointError:
+            del out
+        else:
+            return out
+
     x = np.where(np.isfinite(r), r, 0.0)
     m = np.isfinite(r).astype(float)
     c1 = np.vstack([np.zeros((1, n)), np.cumsum(x, axis=0)])
@@ -86,6 +134,10 @@ def impact_coefficients(panel, coefficient=1.0, window=20, returns=None):
             warnings.simplefilter("ignore", RuntimeWarning)
             median = np.nanmedian(vol, axis=1)
     median = np.where(np.isfinite(median), median, 0.02)
+    if vol.size > _VOLATILITY_CELLS and type(coefficient) is float:
+        # vol 是本次调用的私有结果，中位数仍取完整截面。
+        np.copyto(vol, median[:, None], where=~np.isfinite(vol))
+        return np.multiply(coefficient, vol, out=vol)
     vol = np.where(np.isfinite(vol), vol, median[:, None])
     return coefficient * vol
 
@@ -128,9 +180,25 @@ class MarketArrays:
         self.close_cf = reference_prices(self.close, self.cash_div, self.split)
         split = np.where(np.isfinite(self.split), self.split, 1.0)
         # S_t = Π_{u≤t} split_u；第 s 日派现按送转前股数：q_last·S_{s-1}/S_last·div_s。
-        self.split_cum = np.cumprod(split, axis=0)
-        before = np.vstack([np.ones((1, n)), self.split_cum[:-1]])
-        self.div_cum = np.cumsum(before * np.nan_to_num(self.cash_div), axis=0)
+        if (
+            t * n > 131_072
+            and split.shape == (t, n)
+            and split.dtype == np.float64
+            and split.flags.c_contiguous
+            and type(self.cash_div) in (np.ndarray, np.memmap)
+            and self.cash_div.shape == (t, n)
+            and self.cash_div.dtype == np.float64
+            and self.cash_div.flags.c_contiguous
+        ):
+            # where 与 nan_to_num 各自分配私有结果。首日前的送转倍数为 1。
+            self.split_cum = np.cumprod(split, axis=0, out=split)
+            dividend = np.nan_to_num(np.asarray(self.cash_div))
+            np.multiply(split[:-1], dividend[1:], out=dividend[1:])
+            self.div_cum = np.cumsum(dividend, axis=0, out=dividend)
+        else:
+            self.split_cum = np.cumprod(split, axis=0)
+            before = np.vstack([np.ones((1, n)), self.split_cum[:-1]])
+            self.div_cum = np.cumsum(before * np.nan_to_num(self.cash_div), axis=0)
         d = np.asarray(self.delist, bool)
         first = np.where(d.any(axis=0), d.argmax(axis=0), t)
         self.first_delist = first
@@ -919,8 +987,14 @@ def _liquidation(days, rows, panel, aum, cap, window):
     此前 window 日没有成交额的持仓（长期停牌）卖不出去，单列为 `share_no_volume`，
     其余各列只在有成交额的持仓上算。"""
     amount = panel_field(panel, "amount")
-    x = np.where(np.isfinite(amount), amount, 0.0)
-    c = np.vstack([np.zeros((1, x.shape[1])), np.cumsum(x, axis=0)])
+    if amount.ndim == 2 and amount.size > 131_072 and amount.flags.c_contiguous:
+        # 保留原来的零首行，累计仍从第一条输入开始。
+        c = np.zeros((len(amount) + 1, amount.shape[1]))
+        np.copyto(c[1:], amount, where=np.isfinite(amount))
+        np.cumsum(c[1:], axis=0, out=c[1:])
+    else:
+        x = np.where(np.isfinite(amount), amount, 0.0)
+        c = np.vstack([np.zeros((1, x.shape[1])), np.cumsum(x, axis=0)])
     out = []
     for size in aum:
         weighted, worst, within1, within5, stuck = [], [], [], [], []

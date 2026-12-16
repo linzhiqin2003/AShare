@@ -69,6 +69,26 @@ def _chunk_digest(fd, start, length):
     return hashlib.sha256(buffer).digest()
 
 
+def _submit_chunks(fd, size, futures):
+    pool = _hash_pool()
+    gate = threading.Lock()
+    last = -1
+
+    def read(offset, length):
+        # 线程池可能先排队，再因无法启动线程而抛错。任务只有在
+        # 对应的 Future 登记后才能读文件，锁外的各块读取仍可并行。
+        with gate:
+            if offset > last:
+                return None
+        return _chunk_digest(fd, offset, length)
+
+    for start in range(0, size, _CHUNK):
+        length = min(_CHUNK, size - start)
+        with gate:
+            futures.append(pool.submit(read, start, length))
+            last = start
+
+
 def _checksum(path):
     fd = os.open(path, os.O_RDONLY)
     futures = []
@@ -80,13 +100,11 @@ def _checksum(path):
             if size:
                 total.update(_chunk_digest(fd, 0, size))
         else:
-            pool = _hash_pool()
-            # 提交到一半也可能抛异常。立即登记每个已启动的任务，以便关 fd 前等待。
-            for start in range(0, size, _CHUNK):
-                length = min(_CHUNK, size - start)
-                futures.append(pool.submit(_chunk_digest, fd, start, length))
+            _submit_chunks(fd, size, futures)
             for future in futures:
                 total.update(future.result())
+            # 所有读任务均已结束，正常路径无需重新等待。
+            futures.clear()
         return total.hexdigest()
     finally:
         # 某一块失败时其余块可能还在读：全部结束（或取消）后才关 fd，免得它们读到

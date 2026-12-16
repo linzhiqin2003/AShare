@@ -2335,6 +2335,24 @@ impl Simulator {
         }
         let header = self.header(py, digest.unwrap_or(&self.market_digest))?;
         let stepper = &self.stepper;
+        let out = &stepper.core.out;
+        // The final bytes are zero-initialized by PyO3. Avoid paying for a
+        // second pass over a large trade log to skip a small panel copy.
+        let cells = out.daily.len() + out.positions.as_ref().map_or(0, Vec::len);
+        if cells >= 131_072
+            && cells
+                >= 9 * out.trades.as_ref().map_or(0, Vec::len)
+                    + 2 * out.sparse_positions.as_ref().map_or(0, |p| p.shares.len())
+                    + 8 * self.n
+        {
+            let parts = with_vectors!(py, self.arrays, |v| stepper.snapshot_parts(&header, &v));
+            let len = parts
+                .encoded_len()
+                .ok_or_else(|| PyValueError::new_err("snapshot: too large"))?;
+            return PyBytes::new_with(py, len, |dst| {
+                parts.write_to(dst).map_err(PyValueError::new_err)
+            });
+        }
         let blob = with_vectors!(py, self.arrays, |v| stepper.encode(&header, &v));
         Ok(PyBytes::new(py, &blob))
     }

@@ -47,12 +47,13 @@ class CvxpySession:
             p.risk_aversion,
         )
         if key != self.key:
-            self.key = key
-            self.parameters = {}
+            # 旧图不再匹配。先释放它，建图和 DPP 核验都完成后再发布新键。
+            self.key = self.problem = self.parameters = self.a = None
+            parameters = {}
 
             def param(name, shape, nonneg=False):
                 x = cp.Parameter(shape, nonneg=nonneg)
-                self.parameters[name] = x
+                parameters[name] = x
                 return x
 
             a, y, buy, sell = (
@@ -61,7 +62,6 @@ class CvxpySession:
                 cp.Variable(n),
                 cp.Variable(n),
             )
-            self.a = a
             B = param("B", (n, k))
             fr = param("fr", (k, k)) if self.expanded_quadratic else None
             dr = param("dr", n, True)
@@ -126,9 +126,13 @@ class CvxpySession:
                 ) + cp.sum(cp.multiply(dr, cp.square(a)))
                 impact = cp.sum(cp.multiply(ir, cp.square(a))) + io @ a
             loss = risk + impact + bc @ buy + sc @ sell - alpha @ a
-            self.problem = cp.Problem(cp.Minimize(loss), constraints)
-            if not self.problem.is_dpp():
+            problem = cp.Problem(cp.Minimize(loss), constraints)
+            if not problem.is_dpp():
                 raise RuntimeError("参考建模应满足 DPP")
+            self.problem = problem
+            self.parameters = parameters
+            self.a = a
+            self.key = key
         vals, vec = np.linalg.eigh(p.risk.F)
         root = np.sqrt(np.maximum(vals, 0))[:, None] * vec.T
         current = n * (p.current - p.benchmark)

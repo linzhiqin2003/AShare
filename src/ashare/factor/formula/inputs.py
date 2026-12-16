@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from ashare._industry import industry_l1
+
 DEFAULT_BENCHMARK = "000300.SH"
 
 # 参考实现和三套翻译用到的数据层字段。
@@ -51,9 +53,7 @@ class PublicSource:
         if name == "benchmark_close":
             return _required(self.benchmark_close, name)
         if name == "industry_l1":
-            # 数据层的行业编码是 uint32：先转 int64 再放 −1（uint32 里放不下负数）。
-            codes = np.asarray(self.arrays["industry"]).astype(np.int64)
-            return np.where(codes > 0, codes, -1)
+            return industry_l1(np.asarray(self.arrays["industry"]))
         return self.arrays[name]
 
     @property
