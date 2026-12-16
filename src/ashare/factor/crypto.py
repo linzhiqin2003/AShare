@@ -6,7 +6,7 @@ import numpy as np
 import polars as pl
 
 from ashare.data.crypto.signals import BAD_PRICE, QUARTER_BAD_PRICE
-from ashare.data.crypto.timeutil import DAY, HOUR, millis
+from ashare.data.crypto.timeutil import DAY, HOUR, millis, millis_array
 
 FACTOR_DEFINITION = "crypto-factors-v1-design4.18v5.1"
 FACTOR_NAMES = (
@@ -61,7 +61,7 @@ def daily_factor(values, trade_hour=0):
     if not isinstance(trade_hour, int) or not 0 <= trade_hour < 24:
         raise ValueError("trade_hour 必须是 0..23")
     at, x = values
-    at = np.asarray([millis(t) for t in at], dtype=np.int64)
+    at = millis_array(at)
     x = np.asarray(x)
     if len(at) != len(x) or np.any(np.diff(at) <= 0) or np.any(at % HOUR):
         raise ValueError("因子时间必须为唯一递增整点且与值对齐")

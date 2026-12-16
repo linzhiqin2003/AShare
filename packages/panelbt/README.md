@@ -50,10 +50,12 @@ result = bt.run_weights(
 `GroupWeightTargets(labels, long_group, short_group=-1, long_budget=1,
 short_budget=0)` shares integer labels across plans without expanding a dense
 target panel per group. `keep_weights` can also be a per-plan list in batch mode.
-The weight engine releases the GIL and reacquires it for NumPy dot products.
-Concurrent callers must keep inputs unchanged. Borrowed array views are temporarily marked read-only and their
-original flags restored after the last overlapping call, including on errors.
-This does not lock pre-existing aliases of the same storage. The independent
+The weight engine releases the GIL during computation, including dot products.
+Borrowed views are temporarily read-only. The last overlapping call restores
+their flags, including on errors. When NumPy cannot restore a writable flag
+(e.g. some DLPack imports), the engine and price cache bind a separate
+read-only view of the same storage. Keep inputs unchanged during the borrow,
+including through the original array and any aliases. The independent
 NumPy oracle lives in `panelbt.reference_weights`.
 
 `run_group_weights` additionally streams neutralization, stable grouping and

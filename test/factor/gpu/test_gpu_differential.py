@@ -293,3 +293,352 @@ def test_fused_range_flag(be):
     assert run("divide", [1.0, 2.0], [1e-16, 1.0])
     assert not run("divide", [1.0, 2.0], [0.0, 1.0])
     assert not run("add", [1e14, 0.0], [1e14, 0.0])
+
+
+def test_long_windows_and_adversarial_cancellation(be):
+    """长窗口（W=60/120）及对抗性相消/离群值退出/大偏移趋势序列与 panelops 差分对齐。"""
+    rng = np.random.default_rng(42)
+    t, n = 260, 73
+    x = 30.0 * np.exp(np.cumsum(rng.normal(0.001, 0.02, (t, n)), axis=0))
+    y = rng.normal(0.0, 1.0, (t, n))
+    # 大偏移线性趋势（测试均值重锚抗漂移）
+    x[:, 0] = 1e5 + np.linspace(0.0, 50.0, t)
+    y[:, 0] = -1e5 + np.linspace(0.0, 25.0, t) + rng.normal(0.0, 0.5, t)
+    # 单点极端离群值退出后无永久漂移（测试 peak_s2 / peak_xx / peak_yy 守卫）
+    x[:, 1] = rng.normal(0.0, 1.0, t)
+    y[:, 1] = 0.6 * x[:, 1] + rng.normal(0.0, 0.8, t)
+    x[30, 1] = 1e5
+    y[30, 1] = 1e5
+    # 交替大幅震荡与长常数段、停牌缺失
+    x[:, 2] = np.where(np.arange(t) % 2 == 0, 500.0, -500.0) + rng.normal(0.0, 1e-2, t)
+    x[80:210, 3] = 42.5
+    y[80:210, 3] = -7.25
+    x[50:65, 4] = np.nan
+    x[:, 5:10] = np.round(x[:, 5:10])
+    x, y = np.ascontiguousarray(x), np.ascontiguousarray(y)
+    gx, gy = be.upload(x), be.upload(y)
+
+    for w in (60, 120):
+        for op, extra, tol in [
+            ("ts_mean", {}, MEAN_TOL),
+            ("ts_sum", {}, MEAN_TOL),
+            ("ts_std", {"ddof": 1}, SPREAD_TOL),
+            ("ts_zscore", {"ddof": 1}, SPREAD_TOL),
+            ("ts_decay_linear", {}, MEAN_TOL),
+            ("ts_slope", {}, SPREAD_TOL),
+            ("ts_max", {}, MEAN_TOL),
+            ("ts_min", {}, MEAN_TOL),
+            ("ts_skew", {}, SPREAD_TOL),
+        ]:
+            params = {"window": w, **extra}
+            got = be.to_host(be.compute(op, _full(op, params), [gx], (t, n)))
+            r = compare(got, _cpu(op, [x], params))
+            assert r["missing"] == 0 and r["rel"] <= tol, (op, w, r)
+
+        for op, extra in [
+            ("ts_rank", {"normalize": False}),
+            ("ts_rank", {"normalize": True}),
+            ("ts_argmax", {}),
+            ("ts_argmax", {"ties": "earliest"}),
+            ("ts_argmin", {}),
+            ("ts_argmin", {"ties": "earliest"}),
+        ]:
+            params = {"window": w, **extra}
+            got = be.to_host(be.compute(op, _full(op, params), [gx], (t, n)))
+            r = compare(got, _cpu(op, [x], params))
+            assert r["missing"] == 0 and r["differ"] <= RANK_CELLS, (op, w, r)
+
+        p_corr = {"window": w, "min_periods": w}
+        got_c = be.to_host(be.compute("ts_corr", p_corr, [gx, gy], (t, n)))
+        rc = compare(got_c, panelops.ts_corr(x, y, window=w))
+        assert rc["missing"] == 0 and rc["rel"] <= SPREAD_TOL, ("ts_corr", w, rc)
+
+
+def test_signed_zero_ties_in_rank_ic_and_cs_rank(be):
+    """-0.0 与 +0.0 在 ash_sortable 中必须规一为同一并列键，不得拆成相邻假差或触发舍入噪声。"""
+    t, n = 8, 64
+    rng = np.random.default_rng(7)
+    score = rng.normal(size=(t, n))
+    ret = rng.normal(size=(t, n))
+    score[:, :16] = 0.0
+    score[:, 16:32] = -0.0
+    ret[:, 8:24] = -0.0
+    ret[:, 24:40] = 0.0
+    assert np.signbit(score[:, 16:32]).all() and not np.signbit(score[:, :16]).any()
+
+    gs, gr = be.upload(score), be.upload(ret)
+    for norm, pct in ((False, False), (True, False), (False, True)):
+        got = be.to_host(be.cs_rank(gs, normalize=norm, pct=pct))
+        # -0.0 与 +0.0 对应的秩必须逐格相等
+        assert np.array_equal(got[:, :16], got[:, 16:32])
+        raw_cpu = panelops.cs_rank(score, normalize=False)
+        want = (
+            panelops.cs_rank(score, normalize=True)
+            if norm
+            else (raw_cpu / n if pct else raw_cpu)
+        )
+        assert np.allclose(got, want, atol=1e-5, equal_nan=True)
+
+    ic, noise = be.rank_ic(gs, _all(be, score), gr)
+    got_ic = be.to_host(ic)
+    want_ic = panelops.rank_ic(score, ret)
+    assert np.allclose(got_ic, want_ic, atol=RANK_IC_TOL, equal_nan=True)
+    assert float(noise.item()) < 0.05
+
+
+@pytest.mark.parametrize("group", [None, 256, 64])
+@pytest.mark.parametrize("n", [1, 31, 33, 1025, 5461, 5462, 8192, 8193])
+def test_cs_rank_modes_widths_and_groups(be, n, group, monkeypatch):
+    """MLXBackend.cs_rank 三种模式（raw/normalize/pct）在线程组边界、kv_max=5461 边界与 8192/8193 均对齐。"""
+    if group is not None:
+        monkeypatch.setattr(be, "rank_group", group)
+    rng = np.random.default_rng(1000 + n)
+    t = 6
+    x = rng.normal(size=(t, n))
+    x[1] = np.round(x[1], 1)  # 大量并列
+    x[2] = 3.25  # 全常数行
+    x[3] = np.nan  # 全缺失行
+    x[4, 1:] = np.nan  # 单有效值行
+    x[rng.random((t, n)) < 0.05] = np.nan
+    x = np.ascontiguousarray(x)
+    gx = be.upload(x)
+
+    with pytest.raises(ValueError):
+        be.cs_rank(gx, normalize=True, pct=True)
+
+    cnt = np.isfinite(x).sum(axis=-1, keepdims=True)
+    raw_cpu = panelops.cs_rank(x, normalize=False)
+    norm_cpu = panelops.cs_rank(x, normalize=True)
+    pct_cpu = np.where(np.isfinite(x), raw_cpu / np.maximum(cnt, 1), np.nan)
+
+    for (norm, pct), want in (
+        ((False, False), raw_cpu),
+        ((True, False), norm_cpu),
+        ((False, True), pct_cpu),
+    ):
+        got = be.to_host(be.cs_rank(gx, normalize=norm, pct=pct))
+        r = compare(got, want)
+        assert r["missing"] == 0 and r["differ"] <= RANK_CELLS, (n, group, norm, pct, r)
+
+
+def test_f64_upload_bit_exact_and_range_boundaries(be):
+    """upload_panel / upload_panels 对 IEEE-754 RNE、次正规数、符号零、溢出与安全范围边界逐位精确。"""
+    f32_max = np.float64(np.finfo(np.float32).max)
+    # 构造精确就近偶舍入（tie-to-even）双精度数：尾数第 24 位恰为半步 2^-24
+    tie_even = np.float64(1.0 + 2.0**-24)  # mant32 LSB=0 -> 向下舍入回 1.0
+    tie_odd = np.float64(1.0 + 2.0**-23 + 2.0**-24)  # mant32 LSB=1 -> 向上进位
+    sub_min = np.float64(2.0**-149)  # 最小 f32 次正规数
+    sub_tie0 = np.float64(2.0**-150)  # 半步到 0 -> 偶舍入为 +0.0
+    sub_up = np.float64(2.0**-150 * (1.0 + 2.0**-20))  # 略大于半步 -> 进位为 2^-149
+    sub_to_norm = np.float64(
+        2.0**-126 - 2.0**-150
+    )  # 最大次正规数进位到最小正规数 2^-126
+
+    in_range = np.array(
+        [
+            [0.0, -0.0, 1.0, -1.0, tie_even, tie_odd, 1e15, -1e15],
+            [
+                1e-15,
+                -1e-15,
+                np.nan,
+                np.inf,
+                -np.inf,
+                3.141592653589793,
+                -42.5,
+                9999.125,
+            ],
+        ],
+        dtype=np.float64,
+    )
+    arr, flag = be.upload_panel(in_range)
+    be.evaluate(arr, flag)
+    assert not bool(flag.item())
+    got_f32 = np.array(arr, dtype=np.float32)
+    want_f32 = np.where(
+        np.isfinite(in_range), in_range.astype(np.float32), np.float32(np.nan)
+    )
+    fin = np.isfinite(want_f32)
+    assert np.array_equal(np.isfinite(got_f32), fin)
+    assert np.array_equal(got_f32[fin].view(np.uint32), want_f32[fin].view(np.uint32))
+
+    # 越界值与次正规/溢出边界（逐个验证 flag=True 与 f32 位精确）
+    oob_vals = [
+        1.0000001e15,
+        -1.0000001e15,
+        0.9999999e-15,
+        -0.9999999e-15,
+        1e50,
+        -1e50,
+        1e-60,
+        -1e-60,
+        sub_min,
+        -sub_min,
+        sub_tie0,
+        -sub_tie0,
+        sub_up,
+        sub_to_norm,
+        f32_max * (1.0 + 1e-7),  # f32 进位成 +Inf -> 必须清洗成 NaN 且置 flag=True
+    ]
+    for v in oob_vals:
+        a = np.array([[1.0, v]], dtype=np.float64)
+        out, fl = be.upload_panel(a)
+        be.evaluate(out, fl)
+        assert bool(fl.item()), f"expected range_flag=True for {v!r}"
+        g32 = np.array(out, dtype=np.float32)
+        with np.errstate(over="ignore"):
+            w32 = a.astype(np.float32)
+        w32 = np.where(np.isfinite(w32), w32, np.float32(np.nan))
+        assert np.array_equal(np.isfinite(g32), np.isfinite(w32)), v
+        m = np.isfinite(w32)
+        assert np.array_equal(g32[m].view(np.uint32), w32[m].view(np.uint32)), v
+
+    # 非连续视图 + 批量 upload_panels + int64 越界检查
+    strided = np.arange(64, dtype=np.float64).reshape(8, 8)[:, ::2]
+    int_oob = np.array([[1, 10**16]], dtype=np.int64)
+    res_batch = be.upload_panels([in_range, strided, int_oob])
+    assert len(res_batch) == 3
+    assert not bool(res_batch[0][1].item())
+    assert not bool(res_batch[1][1].item())
+    assert np.array_equal(
+        np.array(res_batch[1][0], dtype=np.float32), strided.astype(np.float32)
+    )
+    assert bool(res_batch[2][1].item())
+
+
+def test_cuda_and_metal_static_expansion_and_exports(be):
+    """全部内核的 CUDA/Metal 宏展开无残留、无 Metal 专属符号泄漏、共享内存满足双平台上限。"""
+    import re
+
+    from ashare.factor.mining.gpu import kernels
+
+    for sym in (
+        "BODIES",
+        "ELEM_OPS",
+        "ELEM_INPUTS",
+        "ELEM_STACK",
+        "RANK_IC_MAX_N",
+        "RANGE_HIGH",
+        "RANGE_LOW",
+        "CUDA_HEADER",
+        "METAL_HEADER",
+        "source",
+        "_REPLACE",
+        "KERNEL_ID",
+    ):
+        assert hasattr(kernels, sym), sym
+
+    metal_only = (
+        r"\bmetal::",
+        r"\bsimd_[a-z_]+\b",
+        r"\bthreadgroup\b",
+        r"\bthreadgroup_barrier\b",
+        r"\bas_type\b",
+        r"\bthread_position_in_grid\b",
+        r"\bthreadgroup_position_in_grid\b",
+        r"\bthread_position_in_threadgroup\b",
+        r"\bthread_index_in_simdgroup\b",
+    )
+    placeholders = tuple(kernels._REPLACE["cuda"].keys()) + (
+        "GAP",
+        "STACK",
+        "HIGH",
+        "LOW",
+    )
+    for pat in metal_only:
+        assert not re.search(pat, kernels.CUDA_HEADER), pat
+
+    for name, (body, _ins, _outs) in kernels.BODIES.items():
+        cu = kernels.source(body, "cuda")
+        mt = kernels.source(body, "metal")
+        for pat in metal_only:
+            assert not re.search(pat, cu), (name, pat)
+        for tok in placeholders:
+            assert not re.search(rf"\b{re.escape(tok)}\b", cu), (name, "cuda", tok)
+            assert not re.search(rf"\b{re.escape(tok)}\b", mt), (name, "metal", tok)
+        for m in re.finditer(r"__shared__\s+(?:unsigned\s+)?(\w+)\s+\w+\[(\d+)\]", cu):
+            ty, cnt = m.group(1), int(m.group(2))
+            sz = {
+                "char": 1,
+                "short": 2,
+                "int": 4,
+                "float": 4,
+                "long": 8,
+                "double": 8,
+            }.get(ty, 4) * cnt
+            assert sz <= 32768, (name, sz)
+
+    saved_plat, saved_rg = be.platform, be.rank_group
+    try:
+        for plat, max_shm in (("metal", 32768), ("cuda", 48 * 1024)):
+            be.platform = plat
+            for rg in (50, 64, 100, 256, 300, 512, 1024):
+                be.rank_group = rg
+                for n in (1, 31, 33, 512, 1025, 5461, 5929, 8177, 8185, 8192):
+                    sbuf_len, tg, e_max, nsg = be._radix_plan(n)
+                    assert tg == 32 * nsg and tg >= 32
+                    assert sbuf_len * 4 <= max_shm
+                    assert sbuf_len >= max(n, nsg * 128 + 256 + 3 * nsg)
+                    assert (n + 1) // 2 <= sbuf_len - 3 * nsg
+                    assert (2 * sbuf_len) // 3 <= sbuf_len - (2 * tg + 2 * nsg)
+                    assert e_max * tg >= n
+    finally:
+        be.platform, be.rank_group = saved_plat, saved_rg
+
+
+def test_p0_s_c16_wide_n_and_p2_hardening(be, monkeypatch):
+    """回归测试（#38）：N=8177/8185/8192 无 Phase-1 竞争、非 32 倍数 rank_group、空面板、混型零告警上传。"""
+    import warnings
+
+    # 1. N=8177 / 8185 / 8192 + 非 32 倍数 rank_group=100（覆盖原 N > SBUF_LEN - NSG 边界）
+    for n, rg in ((8177, None), (8185, 256), (8192, 100)):
+        if rg is not None:
+            monkeypatch.setattr(be, "rank_group", rg)
+        rng = np.random.default_rng(n)
+        t = 4
+        score = rng.normal(size=(t, n))
+        ret = np.round(rng.normal(size=(t, n)), 1)
+        univ = rng.random((t, n)) < 0.95
+        got = be.to_host(
+            be.rank_ic(be.upload(score), be.upload(univ), be.upload(ret))[0]
+        )
+        want = panelops.rank_ic(
+            np.ascontiguousarray(np.where(univ, score, np.nan)), ret
+        )
+        assert np.array_equal(np.isfinite(got), np.isfinite(want))
+        assert np.abs(got - want).max() <= RANK_IC_TOL
+        monkeypatch.undo()
+
+    # 2. t=0 / n=0 空面板安全返回 NaN + 0 噪声（不越界读 s_buf[-1]）
+    for shape in ((0, 16), (4, 0), (0, 0)):
+        empty_f = be.upload(np.empty(shape, dtype=np.float64))
+        empty_u = be.upload(np.empty(shape, dtype=bool))
+        ic, noise = be.rank_ic(empty_f, empty_u, empty_f)
+        be.evaluate(ic, noise)
+        assert ic.shape == (shape[0],)
+        assert np.isnan(np.array(ic)).all()
+        assert float(noise.item()) == 0.0
+
+    # 3. CUDA / 混型 upload / upload_panel / upload_panels 对 1e50 零 RuntimeWarning
+    big_f64 = np.array([[1.0, 1e50, -1e50, 2.5]], dtype=np.float64)
+    ok_f32 = np.array([[1.0, -2.0, np.inf, np.nan]], dtype=np.float32)
+    oob_i64 = np.array([[3, 10**16]], dtype=np.int64)
+    empty_f64 = np.empty((0, 4), dtype=np.float64)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        # 强制走主机 f32 降精度分支（等价 CUDA 路径）验证无 overflow warning
+        saved_plat = be.platform
+        try:
+            be.platform = "cuda"
+            u = be.upload(big_f64)
+            be.evaluate(u)
+            assert np.isnan(np.array(u)[0, 1]) and np.isnan(np.array(u)[0, 2])
+            p_arr, p_fl = be.upload_panel(big_f64)
+            be.evaluate(p_arr, p_fl)
+            assert bool(p_fl.item())
+        finally:
+            be.platform = saved_plat
+        # Metal 混型 batch（含 float64 + float32 + int64 + empty）：逐数组分发且零告警
+        res = be.upload_panels([big_f64, ok_f32, oob_i64, empty_f64])
+        assert [bool(f.item()) for _, f in res] == [True, False, True, False]
+        assert np.isnan(np.array(res[0][0])[0, 1])
+        assert np.isnan(np.array(res[1][0])[0, 2])

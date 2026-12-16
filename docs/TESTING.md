@@ -28,7 +28,7 @@
 4. 差分对拍是 `differential`：文件名带 bitwise / reference / crosscheck / exact / independent / parity / comparison，导入了参考实现模块（`test/comparison.py`、`legacy.py`、`digest.py`、`events/reference.py`、`analysis/analysis_reference.py`），或测试名带 bitwise / legacy / reference / parity；
 5. 其余是 `unit`。
 
-`packages/paperbroker/tests` 也按这套规则分类，但只在和 `test/` 一起跑时才打标记。
+默认收集 `test/`、`packages/paperbroker/tests/` 和 `packages/panelbt/tests/`。两个包内的用例也按这套规则分类，和 `test/` 一起跑时才打标记。分组回测的共享价格只读保护、并发隔离和异常后恢复在 `packages/panelbt/tests/test_group_weights.py` 中检查。
 
 ## 指标口径
 
