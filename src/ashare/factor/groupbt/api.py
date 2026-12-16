@@ -5,6 +5,8 @@
 """
 
 import mmap
+import threading
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -409,6 +411,110 @@ def run(
     )
 
 
+_PANEL_SENTINEL = ("__panel__",)
+_DEFAULT_PRICE_BUDGET = 512 * 1024**2
+
+
+def _readonly_array(arr):
+    arr.flags.writeable = False
+    return arr
+
+
+def _readonly_pair(pair):
+    a, b = pair
+    a.flags.writeable = False
+    b.flags.writeable = False
+    return a, b
+
+
+class SharedCache:
+    """跨 `run_many` 批次复用只读市场状态与价格/暴露缓存的上下文管理器。
+
+    仅缓存严格由同一 `panel` 派生的不可变对象（市值对数、股票池掩码、收盘涨跌停权限、
+    连续价格视图、RankIC 远期收益、以及 `GroupExposureCache` 与受预算约束的
+    `with_prices` 块）；不保存单次调用的因子矩阵或中性化向量，杜绝跨批内存泄漏与
+    `id()` 复用污染。作用域内不得修改 `panel` 底层数组，结束后通过 `with` 退出或
+    `close()` 立即释放内存并归还只读借用锁。
+    """
+
+    def __init__(self, panel=None, *, price_budget: int = _DEFAULT_PRICE_BUDGET):
+        if (
+            isinstance(price_budget, bool)
+            or not isinstance(price_budget, int)
+            or price_budget < 0
+        ):
+            raise ValueError("price_budget 必须为非负整数")
+        self._panel = panel
+        self._lock = threading.RLock()
+        self._entries: dict = {}
+        self._bound: dict = {}
+        self._budget = price_budget
+        self._stack = ExitStack()
+        self._active = 0
+        self._closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        """释放全部缓存与价格只读借用锁；可幂等重复调用。"""
+        with self._lock:
+            if self._closed:
+                return
+            if self._active > 0:
+                raise RuntimeError(
+                    "SharedCache 仍有正在执行的 run_many 调用，无法提前关闭"
+                )
+            self._closed = True
+            try:
+                self._stack.close()
+            finally:
+                self._bound.clear()
+                self._entries.clear()
+                self._panel = None
+
+    def _enter_call(self, panel):
+        with self._lock:
+            if self._closed:
+                raise ValueError("SharedCache 已关闭，不可继续复用")
+            if self._panel is None:
+                self._panel = panel
+            elif panel is not self._panel:
+                raise ValueError("SharedCache 只能用于同一个 panel 实例")
+            self._active += 1
+
+    def _exit_call(self):
+        with self._lock:
+            self._active -= 1
+
+    def get_or_create(self, key, build):
+        with self._lock:
+            if self._closed:
+                raise ValueError("SharedCache 已关闭，不可继续复用")
+            if key not in self._entries:
+                self._entries[key] = build()
+            return self._entries[key]
+
+    def bind_prices(self, cache, price, execution_start, *, weights_only, size):
+        with self._lock:
+            if self._closed:
+                raise ValueError("SharedCache 已关闭，不可继续复用")
+            bound = self._bound.get(cache)
+            if bound is not None:
+                return bound
+            if size > 0 and size <= self._budget:
+                bound = self._stack.enter_context(
+                    cache.with_prices(price, execution_start, weights_only=weights_only)
+                )
+                self._bound[cache] = bound
+                self._budget -= size
+                return bound
+            return cache
+
+
 def _prepare(
     factor,
     panel,
@@ -429,6 +535,7 @@ def _prepare(
     rank_ic=False,
     window=IS,
     _shared=None,
+    _call_shared=None,
 ):
     if not isinstance(weights_only, (bool, np.bool_)):
         raise ValueError("weights_only 必须为布尔值")
@@ -462,20 +569,34 @@ def _prepare(
     first = min(first, max(len(dates) - 1, 0))
     panel = _Until(history, len(dates), first)
     shared = {} if _shared is None else _shared
+    call_shared = (
+        (shared if isinstance(shared, dict) else {})
+        if _call_shared is None
+        else _call_shared
+    )
 
-    def reuse(key, build):
-        if key not in shared:
-            shared[key] = build()
-        return shared[key]
+    if isinstance(shared, SharedCache):
+        reuse = shared.get_or_create
+    else:
 
-    x = reuse(
+        def reuse(key, build):
+            if key not in shared:
+                shared[key] = build()
+            return shared[key]
+
+    def reuse_call(key, build):
+        if key not in call_shared:
+            call_shared[key] = build()
+        return call_shared[key]
+
+    x = reuse_call(
         ("factor", id(factor), first, len(dates)),
         lambda: _factor_window(x[first : len(dates)]),
     )
     if vector_neut is not None:
         many = isinstance(vector_neut, (list, tuple))
         cut = [
-            reuse(
+            reuse_call(
                 ("vector", id(v), first, len(dates)),
                 lambda v=v: np.asarray(v)[first : len(dates)],
             )
@@ -504,14 +625,14 @@ def _prepare(
         can_buy, can_sell = panel["can_buy_open"], panel["can_sell_open"]
     else:
         can_buy, can_sell = reuse(
-            ("close-masks", window_key), lambda: close_masks(panel)
+            ("close-masks", window_key), lambda: _readonly_pair(close_masks(panel))
         )
     names = [universe, *(NESTED[universe] if sub_universes else ())]
     pool_start = max(start, TOP1800_START) if universe == "TOP1800" else start
     masks = [
         reuse(
             ("pool", window_key, name, pool_start),
-            lambda name=name: universe_mask(panel, name, pool_start),
+            lambda name=name: _readonly_array(universe_mask(panel, name, pool_start)),
         )
         for name in names
     ]
@@ -672,6 +793,7 @@ def run_many(
     on_result=None,
     executor=None,
     weights_only: bool = False,
+    _shared=None,
 ):
     """一次任务的多个回测，按输入顺序返回；参数字典与 run 相同（不含 factor/panel）。
 
@@ -679,10 +801,11 @@ def run_many(
     workers 控制独立回测的并发数。on_result(index, result) 在调用线程按完成顺序通知，
     供下游统计与剩余回测重叠执行；返回值仍按输入顺序排列。调用期间不得修改任何输入及其底层别名。
     可传入由调用方管理的线程池 executor，让回测与下游统计共用同一并发预算。
+    可选 `_shared`（`SharedCache` 上下文或 `dict`）供同一 `panel` 的多次分批调用复用只读市场状态
+    （不保存单批因子与中性化向量）。
     """
     from collections import Counter
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-    from contextlib import ExitStack
 
     factors, configurations = list(factors), list(configurations)
     if len(factors) != len(configurations):
@@ -691,91 +814,128 @@ def run_many(
         raise ValueError("workers 必须为正整数")
     if not isinstance(weights_only, (bool, np.bool_)):
         raise ValueError("weights_only 必须为布尔值")
-    shared = {}
-    prepared = [
-        _prepare(
-            factor, panel, **{"weights_only": weights_only, **config}, _shared=shared
-        )
-        for factor, config in zip(factors, configurations, strict=True)
-    ]
+    if _shared is not None and not isinstance(_shared, (SharedCache, dict)):
+        raise TypeError("_shared 必须为 None、SharedCache 或 dict")
 
-    batches = {}
-    for i, p in enumerate(prepared):
-        batches.setdefault(p.key, []).append((i, p))
+    is_cache_obj = isinstance(_shared, SharedCache)
+    if is_cache_obj:
+        _shared._enter_call(panel)
+        market_shared = _shared
+    elif _shared is None:
+        market_shared = {}
+    else:
+        owner = _shared.get(_PANEL_SENTINEL)
+        if owner is None:
+            _shared[_PANEL_SENTINEL] = panel
+        elif owner is not panel:
+            raise ValueError("_shared 缓存只能用于同一个 panel 实例")
+        market_shared = _shared
 
-    def execute(batch):
-        p = batch[0][1]
-        if len(batch) == 1:
-            outputs = [panelbt.run_group_weights(*p.args, **p.options)]
-        else:
-            ledger = {"rebalance", "weighted", "record_holdings", "decay"}
-            outputs = panelbt.run_group_weights_batch(
-                *p.args,
-                **{k: v for k, v in p.options.items() if k not in ledger},
-                variants=[{k: item.options[k] for k in ledger} for _, item in batch],
+    try:
+        call_shared = {}
+        prepared = [
+            _prepare(
+                factor,
+                panel,
+                **{"weights_only": weights_only, **config},
+                _shared=market_shared,
+                _call_shared=call_shared,
             )
-        return [
-            (i, item.finish(out)) for (i, item), out in zip(batch, outputs, strict=True)
+            for factor, config in zip(factors, configurations, strict=True)
         ]
 
-    ordered = [None] * len(prepared)
+        batches = {}
+        for i, p in enumerate(prepared):
+            batches.setdefault(p.key, []).append((i, p))
 
-    def collect(batch):
-        for i, result in batch:
-            ordered[i] = result
-            if on_result is not None:
-                on_result(i, result)
-
-    def dispatch(pool):
-        iterator = iter(batches.values())
-        pending = set()
-
-        def refill():
-            while len(pending) < workers:
-                batch = next(iterator, None)
-                if batch is None:
-                    break
-                pending.add(pool.submit(execute, batch))
-
-        refill()
-        while pending:
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
-            pending.difference_update(done)
-            for future in done:
-                collect(future.result())
-            # 回调可先提交统计，再排下一批回测，避免队列中所有回测挡住统计。
-            refill()
-
-    # 只为有第二批使用者的行情分配缓存。按整次任务限额，超限继续流式推进。
-    heads = [batch[0][1] for batch in batches.values()]
-    # 每个大面板批次内部已用 Rayon 并行。仅收紧自建线程池，外部执行器遵照调用方预算。
-    if executor is None and any(p.args[0].size >= 1_000_000 for p in heads):
-        workers = min(workers, 4)
-    counts = Counter(p.options["exposure_cache"] for p in heads)
-    budget = 512 * 1024**2
-    bound = {}
-    with ExitStack() as stack:
-        for p in heads:
-            cache = p.options["exposure_cache"]
-            if counts[cache] < 2:
-                continue
-            only = p.options["weights_only"]
-            size = p.args[0].size * (8 if only else 32)
-            if cache not in bound and size <= budget:
-                bound[cache] = stack.enter_context(
-                    cache.with_prices(
-                        p.args[1], p.options["execution_start"], weights_only=only
-                    )
+        def execute(batch):
+            p = batch[0][1]
+            if len(batch) == 1:
+                outputs = [panelbt.run_group_weights(*p.args, **p.options)]
+            else:
+                ledger = {"rebalance", "weighted", "record_holdings", "decay"}
+                outputs = panelbt.run_group_weights_batch(
+                    *p.args,
+                    **{k: v for k, v in p.options.items() if k not in ledger},
+                    variants=[
+                        {k: item.options[k] for k in ledger} for _, item in batch
+                    ],
                 )
-                budget -= size
-            if cache in bound:
-                p.options["exposure_cache"] = bound[cache]
-        if executor is not None:
-            dispatch(executor)
-        elif workers == 1:
-            for batch in batches.values():
-                collect(execute(batch))
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
+            return [
+                (i, item.finish(out))
+                for (i, item), out in zip(batch, outputs, strict=True)
+            ]
+
+        ordered = [None] * len(prepared)
+
+        def collect(batch):
+            for i, result in batch:
+                ordered[i] = result
+                if on_result is not None:
+                    on_result(i, result)
+
+        def dispatch(pool):
+            iterator = iter(batches.values())
+            pending = set()
+
+            def refill():
+                while len(pending) < workers:
+                    batch = next(iterator, None)
+                    if batch is None:
+                        break
+                    pending.add(pool.submit(execute, batch))
+
+            refill()
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                pending.difference_update(done)
+                for future in done:
+                    collect(future.result())
+                # 回调可先提交统计，再排下一批回测，避免队列中所有回测挡住统计。
+                refill()
+
+        # 只为有第二批使用者的行情分配缓存（跨批 SharedCache 则直接跨调用绑定）。按整次任务限额，超限继续流式推进。
+        heads = [batch[0][1] for batch in batches.values()]
+        # 每个大面板批次内部已用 Rayon 并行。仅收紧自建线程池，外部执行器遵照调用方预算。
+        if executor is None and any(p.args[0].size >= 1_000_000 for p in heads):
+            workers = min(workers, 4)
+        counts = Counter(p.options["exposure_cache"] for p in heads)
+        budget = _DEFAULT_PRICE_BUDGET
+        bound = {}
+        with ExitStack() as stack:
+            for p in heads:
+                cache = p.options["exposure_cache"]
+                only = p.options["weights_only"]
+                size = p.args[0].size * (8 if only else 32)
+                if is_cache_obj:
+                    p.options["exposure_cache"] = _shared.bind_prices(
+                        cache,
+                        p.args[1],
+                        p.options["execution_start"],
+                        weights_only=only,
+                        size=size,
+                    )
+                    continue
+                if counts[cache] < 2:
+                    continue
+                if cache not in bound and size <= budget:
+                    bound[cache] = stack.enter_context(
+                        cache.with_prices(
+                            p.args[1], p.options["execution_start"], weights_only=only
+                        )
+                    )
+                    budget -= size
+                if cache in bound:
+                    p.options["exposure_cache"] = bound[cache]
+            if executor is not None:
                 dispatch(executor)
-    return ordered
+            elif workers == 1:
+                for batch in batches.values():
+                    collect(execute(batch))
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    dispatch(pool)
+        return ordered
+    finally:
+        if is_cache_obj:
+            _shared._exit_call()
