@@ -116,26 +116,26 @@ pub struct RowOps {
 }
 
 impl RowOps {
-    pub fn demean(&mut self, row: &mut [f64]) {
-        self.temp.clear();
-        let mut count = 0;
-        for &v in row.iter() {
-            self.temp.push(if v.is_nan() {
-                0.0
-            } else {
-                count += 1;
-                v
-            });
+    // Keep all columns, including gaps, in the NumPy reduction tree. Filling
+    // a fixed-width slice lets the compiler vectorize the mask and count.
+    fn mean(&mut self, row: &[f64]) -> f64 {
+        self.temp.resize(row.len(), 0.0);
+        let mut count = 0usize;
+        for (slot, &v) in self.temp.iter_mut().zip(row) {
+            *slot = if v.is_nan() { 0.0 } else { v };
+            count += usize::from(!v.is_nan());
         }
-        let mean = if count > 0 {
+        if count > 0 {
             sum(&self.temp) / count as f64
         } else {
             f64::NAN
-        };
+        }
+    }
+
+    pub fn demean(&mut self, row: &mut [f64]) {
+        let mean = self.mean(row);
         for v in row {
-            if !v.is_nan() {
-                *v -= mean;
-            }
+            *v = if v.is_nan() { *v } else { *v - mean };
         }
     }
 
@@ -275,16 +275,13 @@ impl RowOps {
     }
 
     pub fn normalize(&mut self, row: &mut [f64]) {
-        self.demean(row);
-        self.temp.clear();
-        let mut count = 0;
-        for &v in row.iter() {
-            self.temp.push(if v.is_nan() {
-                0.0
-            } else {
-                count += 1;
-                v.abs()
-            });
+        let mean = self.mean(row);
+        let mut count = 0usize;
+        for (v, slot) in row.iter_mut().zip(&mut self.temp) {
+            *v = if v.is_nan() { *v } else { *v - mean };
+            // Even a non-missing input can become NaN after centering.
+            *slot = if v.is_nan() { 0.0 } else { v.abs() };
+            count += usize::from(!v.is_nan());
         }
         let total = sum(&self.temp);
         if count >= 2 && total > 0.0 {

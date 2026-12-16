@@ -3,7 +3,7 @@
 import cvxpy as cp
 import numpy as np
 
-from .problem import box_limits, factor_indices
+from .problem import _box_arrays, factor_indices
 
 
 class CvxpySession:
@@ -156,7 +156,7 @@ class CvxpySession:
             )
         if c.invested is not None:
             values["budget"] = n * (c.invested - p.benchmark.sum())
-        upper, active_lower, active_upper, _ = box_limits(p)
+        upper, active_lower, active_upper = _box_arrays(p)
         if c.max_weight is not None:
             values["upper"] = n * (upper - p.benchmark)
         if c.active_bound is not None:

@@ -1578,55 +1578,36 @@ def profile_backtest_stages(screener, variants, candidates, peak_bw):
     }
 
 
-def profile_select_top(backend, t_live, counts=(450, 2400), keep_top=60, max_corr=0.7):
-    """独立剖析 `_select_top` 相关矩阵 GPU matmul 与多轮多样性挑选耗时。"""
-    from ashare.factor.mining.gpu.sweep import DEFAULT_CORR_MARGIN
-
-    mx, s = backend.mx, backend.stream
-    rng = np.random.default_rng(42)
+def profile_select_top(
+    screener, t_live, counts=(450, 2400), keep_top=60, max_corr=0.7, *, clustered=False
+):
+    """实测生产选择器，含堆叠、上传、相关性计算、读回和多轮挑选。"""
     out = {}
-    corr_cap = min(0.99, float(max_corr) + DEFAULT_CORR_MARGIN)
     for m in counts:
-        # 模拟有家族相关性的日收益矩阵
-        factors = rng.standard_normal((25, t_live)).astype(np.float64)
-        pnls = [factors[i % 25] + rng.standard_normal(t_live) * 0.4 for i in range(m)]
-
+        rng = np.random.default_rng(42)
+        factors = rng.standard_normal((25, t_live))
+        gated = []
+        for i in range(m):
+            family = i * 25 // m if clustered else i % 25
+            pnl = factors[family] + rng.standard_normal(t_live) * 0.4
+            pnl[: i % 4] = np.nan
+            gated.append((i, {"sharpe": m - i}, pnl))
+        mx = screener.mx
+        _reset_peak_memory(mx)
+        before = screener.backend.active_memory()
         t0 = time.perf_counter()
-        mat = np.stack([np.nan_to_num(p, nan=0.0) for p in pnls]).astype(np.float32)
-        t1 = time.perf_counter()
-        p = mx.array(mat)
-        p = p - mx.mean(p, axis=1, keepdims=True, stream=s)
-        norm = mx.sqrt(mx.sum(p * p, axis=1, keepdims=True, stream=s), stream=s)
-        safe = mx.where(norm > 0.0, norm, 1.0, stream=s)
-        pn = p / safe
-        corr_abs = mx.abs(mx.matmul(pn, mx.transpose(pn, stream=s), stream=s), stream=s)
-        backend.evaluate(corr_abs)
-        t2 = time.perf_counter()
-        corr_np = np.asarray(corr_abs, dtype=np.float32)
-        t3 = time.perf_counter()
-        remaining = list(range(m))
-        chosen = []
-        while remaining and len(chosen) < keep_top:
-            round_picked = []
-            next_rem = []
-            for i in remaining:
-                if len(chosen) < keep_top and all(
-                    corr_np[i, j] <= corr_cap for j in round_picked
-                ):
-                    round_picked.append(i)
-                    chosen.append(i)
-                else:
-                    next_rem.append(i)
-            remaining = next_rem
-        t4 = time.perf_counter()
+        chosen, dropped = screener._select_top(
+            gated, min(keep_top, m), max_corr, target_top=20
+        )
+        elapsed = time.perf_counter() - t0
         out[str(m)] = {
             "m": m,
             "keep_top": keep_top,
-            "total_ms": 1e3 * (t4 - t0),
-            "stack_cast_ms": 1e3 * (t1 - t0),
-            "gpu_matmul_ms": 1e3 * (t2 - t1),
-            "readback_ms": 1e3 * (t3 - t2),
-            "python_greedy_ms": 1e3 * (t4 - t3),
+            "total_ms": 1e3 * elapsed,
+            "extra_peak_bytes": max(0, _get_peak_memory(mx) - before),
+            "clustered": clustered,
+            "selected_indices": chosen,
+            "dropped": dropped,
         }
     return out
 
@@ -1734,12 +1715,11 @@ def _print_report(report):
         print(f"\n[5] Backtest ({bt.get('mode')}): {1e3 * bt['total_seconds']:.1f} ms")
 
     sel = st["select_top"]
-    print("\n[6] _select_top Correlation Matrix")
+    print("\n[6] _select_top")
     for m, info in sel.items():
         print(
             f"  M={m:>4}: total={info['total_ms']:.2f} ms "
-            f"(stack={info['stack_cast_ms']:.2f}, gpu_matmul={info['gpu_matmul_ms']:.2f}, "
-            f"readback={info['readback_ms']:.2f}, py_greedy={info['python_greedy_ms']:.2f})"
+            f"extra_peak={info['extra_peak_bytes'] / 2**20:.1f} MiB"
         )
 
 
@@ -1873,7 +1853,7 @@ def main(argv=None):
         bt_prof = profile_backtest_stages(sc, variants, candidates, bw_bytes)
         print("[bench]   backtest stages done", flush=True)
         sel_prof = profile_select_top(
-            shared_be, sc.market.t_live, counts=(450, 2400), keep_top=args.keep_top
+            sc, sc.market.t_live, counts=(450, 2400), keep_top=args.keep_top
         )
         del sc
         mx.clear_cache()

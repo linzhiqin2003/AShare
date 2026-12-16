@@ -25,6 +25,7 @@ from ashare.backtest.market import MASKS, RULES
 from ashare.factor import groupbt
 from ashare.factor.groupbt.api import UNIVERSES
 from ashare.report import build_tearsheet
+from ashare.report.build import _SuspensionFlags
 from ashare.report.context import index_benchmark, industry_switch_date
 
 from ..analysis import evaluate_signal
@@ -100,7 +101,14 @@ def universe_mask(view, name):
         return groupbt.universe_mask(view, name)
     listed = np.asarray(view["is_listed"], dtype=bool)
     member = np.asarray(view[INDEX_POOLS[name]], dtype=bool)
-    # 成分数据还没开始的日子整行为空，不把全市场当成分。
+    # 没有成分的行与上市状态相交后仍全为假，无需再逐行检查一次。
+    if (
+        member.ndim == 2
+        and member.shape == listed.shape
+        and member.flags.c_contiguous
+        and listed.flags.c_contiguous
+    ):
+        return member & listed
     return member & listed & member.any(axis=1)[:, None]
 
 
@@ -206,6 +214,30 @@ def window_market(view, trade_at, markets):
     return cached[1]
 
 
+def _report_suspensions(view, targets, positions):
+    stopped = np.asarray(view["is_suspended"], dtype=bool)
+    quoted = view["has_quote"]
+    # 查询只可能来自本次目标和上日持仓，连续卖不掉的持仓也要逐日计入。
+    # 先限制调仓日数，以免很多空调仓日的索引比停牌表还大。
+    limit = stopped.size // 256
+    if (
+        len(targets.cols) <= limit
+        and len(targets.days) <= limit
+        and not stopped.flags.owndata
+        and isinstance(quoted, np.ndarray)
+        and quoted.dtype == np.bool_
+        and not quoted.flags.owndata
+        and stopped.shape == quoted.shape
+    ):
+        days = targets.days[targets.days > 0]
+        ptr = positions.indptr
+        held = (ptr[days] - ptr[days - 1]).sum()
+        if len(targets.cols) + held <= limit:
+            return _SuspensionFlags(stopped, np.asarray(quoted))
+    # 让取反复用临时的布尔转换结果，不额外持有报价表的副本。
+    return stopped | ~np.asarray(quoted, dtype=bool)
+
+
 def run_window(panel, alpha, settings, window, context, *, targets=None):
     """一个窗口的完整回测，返回 (panelbt 结果, 行情, 目标, 报告数据)。"""
     dates = np.asarray(panel.dates)
@@ -220,6 +252,7 @@ def run_window(panel, alpha, settings, window, context, *, targets=None):
         targets = build_targets(
             np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
         )
+        del pool, days
     market = window_market(view, settings["trade_at"], context["markets"])
     symbols = np.asarray(panel.symbols)
     window_dates = iso_dates(view.dates)
@@ -242,9 +275,7 @@ def run_window(panel, alpha, settings, window, context, *, targets=None):
         config = ASHARE.config(lot_sizes=np.zeros(len(symbols)), **options)
     result = panelbt.run(market, targets, costs, config)
     industry = np.asarray(view["industry"])
-    suspended = np.asarray(view["is_suspended"], dtype=bool) | ~np.asarray(
-        view["has_quote"], dtype=bool
-    )
+    suspended = _report_suspensions(view, targets, result.positions)
     benchmark = None
     if context.get("benchmark"):
         try:

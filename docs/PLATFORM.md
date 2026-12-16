@@ -1,26 +1,21 @@
-# 本地研究平台（第一期）
+# 本地研究平台
 
 ## 安装与启动
 
-要求 Python 3.13、uv、Rust stable；前端构建需要 Node 22.12+ 和 npm。框架与平台单向依赖，
+要求 Python 3.13、uv 和[仓库指定的 Rust 版本](../rust-toolchain.toml)。前端构建需要 Node 22.12+ 和 npm。框架与平台单向依赖，
 `import ashare` 不会加载 FastAPI、Uvicorn 或平台。`platform` 是可选依赖；开发依赖组也包含它。
 
+在仓库根目录运行以下命令。默认从 `data/` 读取行情。若面板位于其他位置，请先把 `ASHARE_DATA_DIR` 设为包含 `cn/` 的数据根目录。
+
 ```sh
-export CARGO_HOME="$PWD/.cache/cargo-home"
-export UV_PYTHON_INSTALL_DIR="$PWD/.cache/uv-python"
-export MPLCONFIGDIR="$PWD/.cache/mpl"
-export npm_config_cache="$PWD/.cache/npm"
-export GIT_OPTIONAL_LOCKS=0
-timeout 900s make dev
-timeout 300s make web
-# DATA_ROOT 指向已经构建的只读行情库。
-export ASHARE_DATA_DIR="$DATA_ROOT"
-export ASHARE_PLATFORM_DIR="$PWD/.cache/platform"
-timeout 3600s .venv/bin/python -m ashare.platform --port 8765
+make dev
+make web
+.venv/bin/ashare platform serve --port 8765
 ```
 
-浏览器打开 `http://127.0.0.1:8765`。激活虚拟环境后也可以直接运行
-`python -m ashare.platform`；默认端口 8765，只绑定 127.0.0.1。
+浏览器打开 `http://127.0.0.1:8765`。默认只绑定 127.0.0.1。命令行入口与 `.venv/bin/python -m ashare.platform --service-results --port 8765` 共享结果库，便于在网页上查看 `alpha run` 已保存的条目。直接运行模块时省略 `--service-results` 会使用另一默认目录，见[结果库与检验](#结果库与检验)。
+
+大量模板可先在终端运行 [`alpha sweep`](CLI.md#brain-模板批量筛选)。GPU 粗筛由该命令显式开启，网页不会自动使用 GPU。`sweep` 的结果不入因子库。
 
 让同一 VPN 里的协作者访问时，再加一块具体网卡的地址，并用环境变量设访问口令（至少 16 个字符）：
 
@@ -33,7 +28,7 @@ python -m ashare.platform --host <VPN 网卡地址>
 （经域名访问再加 `--allow-host 名字`）。非本机来的请求先进 `/login` 输入口令，登录后
 靠 HttpOnly、SameSite=Strict 的 cookie 保持 30 天（存口令的派生值，换口令即全部失效）；
 同一来源 10 分钟内输错 10 次锁 10 分钟。本机回环连接用本机名访问免登录。写操作仍要求同源。
-没有前端构建产物时只输出一行 `make web` 提示，不启动服务、不报栈。
+没有前端构建产物时，`ashare platform serve` 提示运行 `make web` 并返回退出码 2。直接运行模块时只打印构建提示并退出。
 只安装 Python 平台依赖可以使用 `uv sync --extra platform`。
 
 ### 常驻服务（macOS）
@@ -459,8 +454,14 @@ timeout 180s .venv/bin/python -m bench.platform.holdings_size
 
 ## 结果库与检验
 
-目录由 `$ASHARE_PLATFORM_DIR` 决定，默认 `$ASHARE_DATA_DIR/platform/`。
-没有设置数据目录时使用当前目录的 `data/platform/`。目录仅在服务器使用，不返回浏览器。
+显式指定 `ASHARE_PLATFORM_DIR` 时，所有入口直接使用该目录，不再追加 `results`。未指定时，各入口的默认值如下。
+
+| 入口 | 默认结果目录 |
+|---|---|
+| `ashare platform serve`、`ashare alpha run`、`ashare library` 和常驻服务 | 数据根目录下的 `platform/results/` |
+| `python -m ashare.platform`（不带 `--service-results`） | 数据根目录下的 `platform/` |
+
+项目根目录下默认数据根目录为 `data/`。目录仅在服务器使用，不返回浏览器。
 
 - `platform.sqlite3`：WAL 模式，`entries` 为因子条目，`jobs` 为 tab 提交，`runs` 为每个变体的试验，`events` 为续传事件。
 - `entries.family` 保存数值参数同族摘要，`t`/`margin` 用于列表；`runs.benchmark` 单独记录展示基准。旧库启动时自动补列和回填。

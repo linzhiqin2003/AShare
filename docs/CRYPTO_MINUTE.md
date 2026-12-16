@@ -1,10 +1,10 @@
 # BTC、ETH 分钟线（C7）
 
-`ashare.data.crypto.minute` 实现 DESIGN 6.10.1，是独立的 `crypto_minute` 数据集，不改变小时面板版本，也不接入回测引擎。只有 BTCUSDT、ETHUSDT：现货成交 K 线，U 本位永续成交 K 线、标记价、指数价，共八条序列。
+`ashare.data.crypto.minute` 实现 DESIGN 6.10.1，是独立的 `crypto_minute` 数据集，不改变小时面板版本。现货和 U 本位永续可通过 `ashare.backtest.crypto.crypto_minute_market` 构建分钟级回测市场，见[多周期聚合与五分钟回测](CRYPTO_5M_PREDICTION.md)。只有 BTCUSDT、ETHUSDT：现货成交 K 线，U 本位永续成交 K 线、标记价、指数价，共八条序列。
 
 ## 使用
 
-时间使用 UTC，区间左闭右开。`sync` 的窗口须为完整日；省略终点时取今天 UTC 00:00，只取已完成的日度归档。所有入口接受显式 `root`；当前默认 `data/crypto_minute`，D1 合并后改走统一数据路径。
+时间使用 UTC，区间左闭右开。`sync` 的窗口须为完整日；省略终点时取今天 UTC 00:00，只取已完成的日度归档。所有入口接受显式 `root`；未指定时通过 `ashare.paths.dataset_dir("crypto_minute")` 解析 `data/crypto_minute` 及其外置盘指针，见[数据位置](DATA_LOCATIONS.md)。
 
 ```bash
 nice -n 15 timeout 840 .venv/bin/python -m ashare.data.crypto.minute sync \
@@ -17,12 +17,13 @@ nice -n 15 timeout 840 .venv/bin/python -m ashare.data.crypto.minute verify --ro
 `--root` 也可以放在子命令之前。完整历史同步默认从 2020-01-01 开始，默认每次最多下载 2 GB（`--max-bytes` 可调整）；被 `timeout` 停止后原命令续跑。只有显式 `sync --refresh` 才重新下载已核对的归档，用于发现上游修订。
 
 ```python
-from ashare.data.crypto.minute import bars, aggregate_hourly
+from ashare.data.crypto.minute import aggregate, aggregate_hourly, bars
 
 frame = bars(
-    "BTCUSDT", "usdm", "klines", "2025-03-31", "2025-04-02",
+    "BTCUSDT", "usdm", "klines", "2025-03-30", "2025-04-01",
     root="tmp/crypto_minute",
 )
+five_minutes = aggregate(frame, interval="5m")
 hours = aggregate_hourly(frame)
 ```
 

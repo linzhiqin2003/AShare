@@ -2,7 +2,9 @@
 
 2026-11-14 凌晨记下，作为下一个工作日的目标：先补全本地测试，再把它接进 GitHub Actions。
 
-## 现状
+现已接入 [GitHub Actions](../.github/workflows/ci.yml)。下文保留立项时的基线和目标，当前命令与 GPU 专项验证见[测试指南](TESTING.md)。
+
+## 立项时的状态
 
 - 本地 `make check`：ruff 检查和格式、Rust fmt / clippy / `cargo test`、pytest（4556 通过、7 跳过，约 8 分钟，单进程串行）。
 - 已有：

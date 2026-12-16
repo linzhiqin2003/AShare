@@ -28,6 +28,23 @@ class ReportError(ValueError):
     """输入不满足报告的前提；消息是给使用者看的中文说明。"""
 
 
+class _SuspensionFlags:
+    """平台已持有的两个同形布尔面板，只查询未成交的格子。"""
+
+    __slots__ = ("quoted", "stopped")
+
+    def __init__(self, stopped, quoted):
+        self.stopped = stopped
+        self.quoted = quoted
+
+    @property
+    def shape(self):
+        return self.stopped.shape
+
+    def __getitem__(self, cell):
+        return self.stopped[cell] or not self.quoted[cell]
+
+
 @dataclass(frozen=True)
 class Benchmark:
     """基准序列。
@@ -546,7 +563,8 @@ def build_tearsheet(
     can_sell = np.asarray(market.can_sell)
     exec_px = np.asarray(market.exec_price)
     if suspended is not None:
-        suspended = np.asarray(suspended, dtype=bool)
+        if not isinstance(suspended, _SuspensionFlags):
+            suspended = np.asarray(suspended, dtype=bool)
         if suspended.shape != (T, N):
             raise ReportError("停牌掩码形状与行情不一致")
     if extras:
