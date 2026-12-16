@@ -1,22 +1,38 @@
-# 因子挖掘的 GPU 粗筛（`ashare.factor.mining.gpu`）
+# GPU 粗筛与 CPU 复核
+
+两种入口默认都使用 CPU。启用 GPU 后，第一轮只决定把哪些候选交给 CPU。最终指标仍由 CPU 精算。选择入口时先看要解决的问题。
+
+| 任务 | 启用方式 | GPU 判断依据 | CPU 负责 |
+|---|---|---|---|
+| [批量比较已有模板](CLI.md#选择精算范围) | `ashare alpha sweep --gpu` | 样本内理想权重收益、换手等门槛，可限制入围数量 | 重新求值，按交易限制复核和去重 |
+| 在表达式空间内搜索 | Python `mine(..., screen="gpu")` | 训练段 Rank IC 的 t 值 | 复算、回测、统计检验和台账 |
+
+下文先介绍 `mine`。模板用户可直接查看[批量测速](#批量模板测速)和[命令行参数](CLI.md#brain-模板批量筛选)。
 
 选型与探针测量见 `docs/GPU_PROBE.md`；本文是正式实现的用法、精确性约定和测量。
 
 ## 用法
 
 ```bash
-uv sync --extra gpu          # macOS 装 mlx（Metal），Linux 装 mlx[cuda12]；默认安装不带
+# 在项目开发环境加装 MLX，macOS 使用 Metal，Linux 使用 CUDA 12
+uv sync --all-packages --group dev --group ml --extra platform --extra gpu --inexact
+.venv/bin/python -c 'from ashare.factor.mining.gpu import available; print(available())'
 ```
 
 ```python
-from ashare.factor.mining import Evolution, Split, mine
-from ashare.factor.mining.gpu import GpuScreen, available
+from tempfile import TemporaryDirectory
+from ashare.factor.mining import Random, Split, mine
+from ashare.factor.mining.synthetic import market
 
-ok, why = available()                         # 只探测设备，不编译内核
-result = mine(panel, split=Split.standard(), strategy=Evolution(), screen="gpu")
-result = mine(..., screen=GpuScreen(margin=0.5, chunk=64, memory_limit=8 * 2**30))
-print(result.summary["gpu"])                  # 设备、内核编号、粗筛 / 复算 / 判为不过线的个数、耗时
+panel = market(t=900, n=150, strength=0.003)
+split = Split.recent(panel.dates, holdout_years=1, valid_years=1)
+with TemporaryDirectory() as root:
+    result = mine(panel, split=split, strategy=Random(n=32, seed=1),
+                  screen="gpu", root=root)
+    print(result.summary["gpu"])
 ```
+
+示例使用合成行情和临时台账。正式研究应指定持久化的私有目录。要调整参数，可从 `ashare.factor.mining.gpu` 导入 `GpuScreen` 并传入 `screen=GpuScreen(margin=0.5, chunk=64, memory_limit=8 * 2**30)`。
 
 `screen="cpu"`（默认）与加入 GPU 之前逐位相同。GPU 不可用（没装 MLX、看不到 GPU、内核编译失败）时
 `mine(screen="gpu")` 抛 `GpuUnavailable`，不退回 CPU。
@@ -150,6 +166,55 @@ GCE 上的准备（第一次实测踩到的）：
   这正是差分测试要抓的。
 - 独立显存：字段经 PCIe 上传一次（8 个 float32 字段约 0.46 GB）；设备内存预算取 `device_info()` 给出的一半。
 
+## 批量模板测速
+
+2026-12-16 在 `85bc6bb0` 上复测。Apple M5 Pro、24 GiB 统一内存、MLX 0.32.4 Metal、Python 3.13。真实 A 股样本内 2016–2024 年共 2,187 日 × 5,929 股，主池 TOP1800 带 TOP800 子池，次日开盘成交。输入组合数按去重表达式与配置的笛卡尔积计算，子池不重复计数。
+
+### 从启动命令到返回结果
+
+每轮用独立进程，在同一台机器上串行运行。下表的 GPU 阶段来自 `data.timing.gpu_screen`，CPU 列为求值与回测之和。墙钟从启动命令到进程退出，另含解析、读盘、筛选、去重与结果输出。前两档各跑三轮，GPU、CPU 和总耗时分别取中位数，可能来自不同轮次。24,000 组只跑了一轮。
+
+| 模板 × 窗口 | 去重表达式 | 组合 | GPU 阶段 | CPU 求值和回测 | 墙钟 | 各轮墙钟（秒） | CPU 复核（含强制复核） |
+|---|---:|---:|---:|---:|---:|---|---:|
+| 32 条，混合窗口 | 250 | 3,000 | 5.07 s | 12.59 s | 17.77 s | 16.49 / 20.94 / 17.77 | 60（0） |
+| 125 × 8 | 1,000 | 12,000 | 13.97 s | 21.47 s | 35.87 s | 34.59 / 40.70 / 35.87 | 132（72） |
+| 1,000 × 2 | 2,000 | 24,000 | 24.39 s | 21.47 s | 47.55 s | 47.55 | 84（24） |
+
+3,000 组采用仓库基准的 `wide_plus` 模板。12,000 组采用 25 条标准模板再加 100 条量价组合，每条取 8 个窗口。24,000 组用 25 个量价序列、10 个条件序列和 4 种组合算子生成 1,000 条模板，取 10 日和 60 日两个窗口。各组的子式复用率、强制复核量不同。前两档的名单和指标在各自三轮中完全一致。
+
+用本地 UTF-8 模板文件复测同一组配置。下例的 12 种配置来自两种中性化、三种衰减和两种调仓周期。
+
+```bash
+time .venv/bin/ashare alpha sweep --file templates.txt --universe TOP1800 \
+  --neutralize industry,cap+industry --decay 0,6,12 --rebalance 1,5 \
+  --min-sharpe 0.5 --min-coverage 0.8 --max-turnover 0.5 --max-corr 0.70 \
+  --gpu --gpu-top 60 --top 20 --workers 4 --threads 8 --foreground --json
+```
+
+**为什么 CPU 复核会超过 60 组？** 常规入围上限不含强制复核。12,000 组中 11,928 组由 GPU 成功评分，另有 6 条短窗口 `ts_cov` 表达式的 72 组触发 float32 范围保护。CPU 实际复核 60 + 72 = 132 组，最终 20 组中有 2 组来自保护分支。24,000 组中有 24 组触发同类保护，CPU 复核 84 组。
+
+### 用同批 CPU 全量结果检查漏选
+
+用基准的 25 条模板 × 3 个窗口 × 6 套配置，沿用上面的门槛，改为 `--rebalance 1`。各模式单次实测。纯 CPU 共 322 组过线，相关去重后返回 17 组。召回按表达式、股票池、中性化、衰减和调仓周期同时匹配。
+
+| 模式 | CPU 精算数 | 墙钟 | 返回数 | 命中 CPU 前五 | 命中 CPU 最终名单 |
+|---|---:|---:|---:|---:|---:|
+| CPU 全量 | 450 | 44.84 s | 17 | 5/5 | 17/17 |
+| GPU 仅门槛 | 364 | 54.52 s | 17 | 5/5 | 17/17 |
+| GPU Top 120 | 120 | 32.75 s | 15 | 5/5 | 14/17 |
+| GPU Top 60 | 60 | 17.16 s | 13 | 4/5 | 9/17 |
+
+仅门槛模式本次与全量名单及指标相同，耗时更长。限制名额可以减少精算量，也可能漏掉高排名组合。这组对照无法推算其他模板的召回率。下文保留了内核优化时的另一组 450 组合对照，筛选门槛与本节不同。
+
+### 只测 GPU 粗筛
+
+```bash
+.venv/bin/python bench/gpu/sweep_profile.py --real --scales 3000,450,1200,2400 \
+  --no-stages --repeat 3 --out .cache/sweep-profile.json
+```
+
+省略 `--real` 可用合成面板（环境变量 `REAL` 也需未设置）。`cold_total` 包括新建后端、编译、初始化、上传和粗筛。`warm_full` 复用后端但重新初始化和上传。`warm_screen` 复用已驻留的字段。**三者都不含 CPU 精算**。本次 3,000 组依次为 9.26、3.60、3.03 秒。12,000 组另用 `--scales 2400 --templates templates.txt` 和 125 条模板复测，三项为 13.23、13.55、12.23 秒，驻留吞吐约 982 组/秒，MLX 峰值 4.04 GiB。自定义输入时按输出的 `sims` 和 `exprs` 读取实际规模，`--scales` 选择的是展开方式与配置网格。
+
 ## BRAIN 模板批量筛选两级漏斗（`ashare alpha sweep --gpu`）
 
 `ashare.factor.mining.gpu.sweep` 将上述 `MLXBackend` 复用到 BRAIN 风格的模板批量筛选（`ashare alpha sweep`），作为**默认关闭的可选模式**（不传 `--gpu` 时不加载 MLX，输出与纯 CPU 路径逐位一致）。
@@ -168,15 +233,15 @@ ashare alpha sweep --file templates.txt --max-corr 0.70 --top 20 --gpu --gpu-top
      - **超融合中性化 + 双池归一化（`neut_pool_norm`）**：零 `(T, N)` 中性化面板落盘，使用紧凑 `int8`/`int16`/`int32` 行业组号、两阶段确定性补偿居中与 `logcap_anchor` 单趟偏移 OLS（带自动双趟精确回退守卫），单次启动同时输出主池与前缀嵌套子池（如 `TOP1800` + `TOP800`）的 L1 归一化权重及末日覆盖率。
      - **零栈溢出展开权重回测（`weight_backtest`）**：配置数组常驻 `TG_SHARED`，按 `MAX_NC ∈ {4,8,16}`、`MAX_ND ∈ {2,4,8,16}` 模板分桶 `#pragma unroll`，单遍流式推进全部 `(decay, rebalance)` 组合（含 `abs_acc` 精确相消守卫、块边界连续性及 `uint8` `part_act`），零 `(T, M)` 衰减/持仓中间矩阵。
      - **单趟扩展算子与 2 维逐元素融合**：28 算子 6 输入扩展融合解释器（2 维 `(CHECK_RANGE, ELEM_MODE)` 模板减少冷编译变体）、单趟 `cs_scale`、带 `peak_xy` 离群退出重锚的 `ts_cov`、O(1) `ts_count`、二维列分块 `ts_sum(min_periods <= w)` 与 `ts_sumif`。
-     - **流式双缓冲与 Stage-1/Stage-2 重叠**：`_MarketState` 4 线程并发准备，求值/评分以 `score_flush = 4`（回退 `1`）配合 `mx.async_eval` 双缓冲重叠执行；仅门槛模式（`--gpu-top` 未设）将一级放行块通过后台线程流式喂给二级 Rust 复核。
+     - **流式双缓冲与 Stage-1/Stage-2 重叠**：`_MarketState` 4 线程并发准备，求值/评分以 `score_flush = 4`（回退 `1`）配合 `mx.async_eval` 双缓冲重叠执行；仅门槛模式（未设 `--gpu-top` 且设了夏普、适应度或子池夏普下限）将一级放行块通过后台线程流式喂给二级 Rust 复核。
    - 放宽门槛（`sharpe >= min_sharpe - margin`、`fitness >= min_fitness - margin * 0.5`、`turnover <= max_turnover + 0.05`、`sub_sharpe >= min_sub_sharpe - margin`、`coverage >= min_coverage - 0.02`，默认 `margin=0.25`）过滤明显不达标候选；当指定 `--gpu-top`（或未给质量门槛而按默认预算截断）且带 `--max-corr` 时，使用 GPU `P @ P.T` 相关性矩阵按聚焦 `top` 的多轮多样性上限优先保留高夏普头部族及其低换手/中性化备选。
    - **一律放行至二级复算**：GPU 不支持的算子/字段、上传前/幂运算/算子超出 float32 安全范围（`RANGE_HIGH`/`RANGE_LOW`）、`r_exec` 溢出、GPU 运行异常或任一主指标/已启门槛次级指标非有限的候选，绝不静默丢弃。
 2. **二级 Rust 精确复核（float64，含 A 股交易限制）**：
    - 仅对一级放行候选运行现有 `Evaluator` + `groupbt.run_many`（含开/收盘涨跌停与停牌冻结）及后续 `--validate-top`。
    - 多批 `_simulate` 与 `--gpu` 流式复核通过 `groupbt.SharedCache` 上下文跨批复用同一只读 `panel` 的市值对数、股票池掩码、涨跌停权限、连续价格视图、以及 512 MiB 预算内 `with_prices` 价格/暴露块（不保存单批因子矩阵或向量，IS 结束后立即关闭释放，与未共享调用 0-ULP 逐位一致）。
-   - 对外返回的 `survivors`、`passed_count` 和所有指标 100% 来自 Rust float64，不含任何 float32 数值；仅新增 `data.gpu` 汇总一级漏斗统计（设备、内核号、粗筛/淘汰/放行/兜底数与耗时）。
+   - `survivors`、`passed_count` 和最终指标来自 CPU 复核。`data.gpu` 汇总一级筛选统计，`data.timing.gpu_screen` 记录一级耗时。详见[计数口径](CLI.md#读懂-gpu-计数与耗时)。
 
-### 实测性能与 Top-K 召回（Apple M5 Pro 24 GB，MLX 0.32.4 Metal）
+### 内核优化前后对照与 Top-K 召回（Apple M5 Pro 24 GB，MLX 0.32.4 Metal）
 
 使用 `bench/gpu/sweep_profile.py --real` 在真实 `data/cn` 样本内（`4618 × 5929`、`IS = (2187, 5929)`、`eval = (2310..2325, 5929)`、`TOP1800` 3,176 活跃列 + 嵌套 `TOP800` 1,402 活跃列、18 个字段 940.4 MiB float32，峰值带宽 `258.2 GB/s`，3 轮中位数）测得：
 

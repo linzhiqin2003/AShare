@@ -1,6 +1,8 @@
 # 因子挖掘：评估、搜索、台账与多重检验
 
-设计见 `docs/DESIGN.md` 6.2.2。本仓库只放机制；挖出来的因子、试验记录、台账文件一律不进仓库（默认写到数据根目录下不入库的 `mining/`，`ASHARE_MINING_DIR` 或 `root=` 可指到私有仓库）。本文的例子和测试只用自编的玩具表达式和量价基础字段。
+[设计](DESIGN.md)第 6.2 节介绍了因子注册和搜索。仓库包含 [Alpha158、Alpha101 和国泰君安 191 的公开实现](../src/ashare/factor/alphas/)。自行挖掘的因子、试验记录、台账文件均不进仓库（默认写到数据根目录下不入库的 `mining/`，`ASHARE_MINING_DIR` 或 `root=` 可指到私有仓库）。本文的例子和测试只用自编的玩具表达式和量价基础字段。
+
+已有模板、希望比较衰减和调仓配置时，用 [`alpha sweep`](CLI.md#brain-模板批量筛选)。需要搜索表达式空间、记录试验并控制多重检验时，用下文的 `mine`。两者默认都在 CPU 上运行。可选[GPU 粗筛](GPU_MINING.md)分别依据理想权重收益和训练段 IC 的 t 值，筛选门槛不能混用。
 
 ## 最短例子
 
@@ -81,6 +83,8 @@ print(report.text())                              # report.to_dict() 只有基�
 ### 策略
 
 `Enumerate(limit, batch)` 按深度逐层穷举；`Random(n, seed, batch)` 随机长树（根上偏向算子）；`Evolution(population, generations, tournament, crossover, seed)` 初代随机，之后锦标赛选择 + 交叉（同量纲子树互换）或变异（换参数、换同量纲子树、提升子树），下一代取「上一代 ∪ 后代」最好的 population 个。三者同一接口 `run(space, evaluate)`，可以自己写策略。随机数只来自 `numpy.random.default_rng(seed)`（进化按代 `default_rng([seed, 代号])`），同一空间、同一种子、同一份数据给出同一批候选和同一个结果，与 `panelops`、`panelbt` 的线程数无关（测试在 1 线程和 4 线程下逐位比较）。
+
+另有 [`LLMResearch`](LLM_MINING.md)，也实现 `run(space, evaluate)`。模型按训练段反馈提出下一轮表达式，受预算限制，不承诺固定种子下结果一致。
 
 ### 两段式与适应度
 

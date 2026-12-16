@@ -12,7 +12,7 @@
 | `guide` | 研究纪律和常用口径 |
 | `status` | 快速数据、位置、任务和因子库总览 |
 | `alpha check` | 检查表达式和等价改写 |
-| `alpha sweep` | IS 批量筛选、相关去重和可选冻结验证 |
+| `alpha sweep` | IS 模板批量筛选、可选 GPU 粗筛、CPU 精算、相关去重和冻结验证 |
 | `alpha run` | 平台样本内和验证期回测，默认入库 |
 | `alpha test` | 完整面板的测试期，只许一次 |
 | `alpha import-views` | 导入既有测试期查看记录 |
@@ -121,12 +121,47 @@ printf '%s\n' 'rank(turnover)' | ashare alpha sweep --file - --workers 2 --threa
 | `--full` | 默认走 P-068 的 `weights_only=True`。开启后额外计算分组、多空和暴露，两种模式都用连续权重书筛选、汇总和去重 |
 | `--min-sharpe`、`--min-fitness`、`--min-sub-sharpe`、`--min-coverage` | 默认不设下限。子池取所有嵌套小池夏普的最小值，无子池为 null。覆盖率为窗口末日池内信号有限值占比。要求的指标缺失则不能通过 |
 | `--max-turnover`、`--max-corr`、`--top` | 日均换手上限默认 0.70。按 IS 夏普降序，同分保留输入顺序。可限制与已选各项的日盈亏绝对相关，按共同有效日计算，相关不可估时不入选。默认保留前 20 名 |
+| `--gpu` | 默认关闭。开启后用 MLX 做样本内粗筛，入围和需要复核的组合交给 CPU。设备不可用时退出 2，错误码 `gpu_unavailable` |
+| `--gpu-top K` | 限制 GPU 正常入围的组合数，K 为正整数。强制复核的组合另计。与最终输出数量 `--top` 分开设置 |
+| `--gpu-margin M` | 非负有限数，默认 0.25。只放宽粗筛门槛，CPU 仍按原阈值判断。此项和 `--gpu-top` 均要求 `--gpu` |
 | `--validate-top K` | 默认 0。冻结后才显式指定，最多追加前 K 名的验证期指标，不改变名单和次序 |
 | `--workers`、`--threads` | 回测并发上限 1–8，panelops 线程数 1–64，默认取平台 `parallel_budget()` 和 `ops_threads()`。大面板由引擎将并发进一步限制到 4 |
 
 先将字段和求值面板截到 IS 结束日前，再由 `Evaluator.evaluate_many` 复用子式。按面板大小分批，同一信号的所有配置共享同一数组，交给 `groupbt.run_many` 合并衰减和调仓变体、复用行情。所有批次合并筛选。IS 为 2016–2024，验证期为 2025，边界含起不含止。验证时只重新求值冻结名单，保留历史预热，独立起算。sweep 无 TEST 入口，不入因子库。
 
 结果 `data.timing` 按秒报告求值、回测与总耗时，含显式验证。`total_sims` 是 IS 组合数，`passed_count` 是过门槛且夏普有效的数量，尚未相关去重和截取前 K 名。`survivors` 每行含展开后的 expr、配置、is、max_self_corr（首名为 null）和按需追加的 validation。指标含年化 return、sharpe、fitness（夏普乘以年化收益绝对值除以 max(换手, 0.125) 后的平方根）、turnover、maxdrawdown、margin（bp）、正收益年数 pos_years、有效年数 n_years、sub_sharpe、coverage。未扣交易成本，margin 低于 15 bp 时尤其需要检查真实成本。
+
+### 选择精算范围
+
+不带 `--gpu` 时，CPU 精算所有去重后的表达式与配置组合。大批量探索可按[GPU 安装与测量说明](GPU_MINING.md)加装可选依赖。以下两个例子都要求本地已有 A 股面板。
+
+```sh
+# 只按门槛初筛，通过放宽门槛的组合全部复核
+ashare alpha sweep --file templates.txt --min-sharpe 1 --gpu --json
+
+# 常规候选最多复核 120 组，相关去重后最多返回 20 组
+ashare alpha sweep --file templates.txt --min-sharpe 1 --max-corr 0.70 \
+  --gpu --gpu-top 120 --gpu-margin 0.25 --top 20 --json
+```
+
+省略 `--gpu-top` 时，行为取决于质量门槛。
+
+- 指定 `--min-sharpe`、`--min-fitness`、`--min-sub-sharpe` 中任意一项时，只用门槛筛选。引擎可在 GPU 处理下一批时让 CPU 复核上一批。
+- 三项都未指定时，常规候选上限为 `max(5 × top, 64)`。默认 `--top 20` 对应 100 组。只设换手上限、覆盖率下限或相关性上限不会取消这个预算。
+
+GPU 按 float32 理想权重粗筛，忽略涨跌停和停牌限制。CPU 用 float64 重新求值并计入交易限制。**同一组合的复核指标沿用 CPU 口径，入选名单可能与全量精算不同。** `--full` 只改变复核时计算的账本，不能取消初筛。
+
+### 读懂 GPU 计数与耗时
+
+开启 `--gpu` 后，`data.gpu` 记录设备、内核、实际采用的 `keep_top` 和 `margin`，以及下列组合计数。一个组合是一个展开后的表达式搭配一套配置，嵌套子池不重复计数。
+
+| 字段 | 含义 |
+|---|---|
+| `gpu_screened` / `gpu_dropped` | 成功得到 GPU 评分的数量 / 其中被门槛或名额淘汰的数量 |
+| `fallback_count` / `fallback_reasons` | 强制送 CPU 的数量及原因，包括不支持的算子、数值范围保护和非有限指标 |
+| `cpu_rechecked` | 样本内 CPU 实际复核数，包含强制复核。`total_sims = gpu_screened + fallback_count = gpu_dropped + cpu_rechecked` |
+
+`data.passed_count` 只统计复核后满足原门槛的数量。`data.timing.gpu_screen` 为一级耗时，`evaluate` 和 `backtest` 统计 CPU 求值和回测。阶段可能重叠，不能直接相加。比较任务总耗时看 `data.timing.total`，比较从进程启动到输出完成的时间需在命令外计时。
 
 ## 常见任务
 

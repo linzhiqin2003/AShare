@@ -1,182 +1,154 @@
 # AShare
 
-A 股量化研究框架。回测、因子算子、风险模型、组合优化和模拟盘都是 Rust 内核加 NumPy 数组接口，交易所规则（T+1、涨跌停、停牌、整手、分红送转、退市）内置。
+[English](README.en.md) · [命令行](docs/CLI.md) · [研究平台](docs/PLATFORM.md) · [性能记录](docs/PERF_LOG.md) · [更新日志](CHANGELOG.md)
 
-研究层从数据一路做到报告：股票、基金、可转债和境内期货的数据仓库，因子表达式与因子挖掘，机器学习，事件研究，风险模型与组合优化，资产配置，归因与容量。回测引擎另带港股、美股的规则档案和独立的期货回测。
+AShare 是以 A 股为主的量化研究框架。用 Python 定义因子和策略，用 Rust 内核计算面板算子、组合回测和模拟成交。可以从一条表达式开始，在本地批量筛选、检查分组收益，再把选股信号交给考虑交易限制和成本的组合回测。
 
-[English](README.en.md)
-
-![AShare 的架构与成果](docs/assets/architecture.png)
-
-下面每个数字都出自仓库里的记录，可以重跑。测量机器是一台 Apple M5 Pro 笔记本。
-
-## 为什么选它
-
-### 全市场回测只要几毫秒
-
-![各引擎一次回测的耗时](docs/assets/backtest-engines.svg)
-
-4000 个交易日 × 5500 只股票，约 100 只持仓，只收比例佣金。各引擎拿到的输入相同；除标注的以外，逐日净值相差不超过 1e-9。
-
-| 引擎 | 每月调仓 | 加整手和现金缩减 | 每日调仓 |
-|---|---:|---:|---:|
-| **panelbt**（本仓库） | **2.7 ms** | **2.5 ms** | **27.6 ms** |
-| 手写 NumPy 逐日循环，稀疏持仓 | 9.0 ms | 8.0 ms | 80.7 ms |
-| 手写 NumPy 逐日循环，全截面 | 14.5 ms | 14.2 ms | 191 ms |
-| vectorbt（Numba） | 1.20 s | 0.99 s | 2.82 s |
-| vectorbt（Rust 引擎） | 1.29 s | — | 1.70 s |
-| bt | 7.4 s ¹ | 3.6 s | 44.8 s ¹ |
-| backtrader | 331 s | 278 s | 336 s |
-
-¹ 费用按该引擎自己的分配模型近似。— 表示该引擎跑不了这个场景。
-
-- `panelbt` 默认逐格检查输入（非有限的价格、互相矛盾的掩码、非法目标）。上面的手写 NumPy 循环不做任何检查。两边都带同一套检查时，完整跑一次是 8.0 ms 对 14.8 ms。
-- 第一个场景的峰值内存（含约 0.45 GB 的输入面板）：`panelbt` 0.46 GB，bt 2.6 GB，backtrader 2.9 GB，vectorbt 6.6–8.2 GB。
-- 完整 A 股规则（涨跌停、停牌、T+1、最低佣金、分红送转及红利税、退市、未成交顺延）在同一面板上约 1.7 ms，加上股指期货对冲腿是 3.5 ms。上面几个第三方引擎表达不了这组规则，所以这一项没有同口径的对比数字。
-
-### 因子算子单线程就比 bottleneck 快
-
-68 个时序、截面和逐元素算子，面板 4000 × 5500（窗口 20，缺失 5%）。单位毫秒，越小越好；粗体是单线程最快和总体最快的一格。
-
-| 算子 | panelops 单线程 | panelops 全部核 | bottleneck | NumPy | Polars 全部核 | pandas |
-|---|---:|---:|---:|---:|---:|---:|
-| `ts_rank` | **119** | **19** | 1,221 | 906 | 320 | 2,472 |
-| `ts_min` | **80** | **15** | 174 | 415 | 116 | 353 |
-| `ts_std` | 80 | **16** | **76** | 457 | 113 | 307 |
-| `ts_corr` | **339** | **40** | 524 | 703 | 298 | 456 |
-| `ts_median` | **467** | **61** | 558 | 2,930 | 297 | 2,456 |
-| `cs_rank` | **265** | **27** | 891 | 1,135 | 296 | 1,250 |
-| `cs_neutralize` | **312** | **46** | — | 3,396 | — | — |
-| `rank_ic` | **517** | **56** | 1,846 | 2,381 | 645 | 2,878 |
-
-- 单线程下，68 个算子里有 67 个 `panelops` 比 NumPy、bottleneck 和单线程 Polars 都快，剩下一个慢不到 10%。
-- 用默认线程数时，68 个算子全部快于各个库的默认配置。
-- 滑动求和、均值、方差用精确有理数参考来核对；精度保护要花几个百分点的时间，没有为了速度删掉。
-
-### 一次完整研究约一分钟
-
-![一次完整研究在优化前后的耗时](docs/assets/research-run.svg)
-
-在真实数据上跑一遍（4824 个交易日 × 5923 只股票）：算 95 个因子和它们的秩 IC，对最好的一个做全套检验，重建全历史的基本面风险模型，据此优化 61 个月末的组合，再按完整 A 股规则回测。
-
-| | 总耗时 | 95 个因子 | 秩 IC | 风险模型 | 61 期优化 |
-|---|---:|---:|---:|---:|---:|
-| 优化前 | 189.6 s | 8.3 | 2.9 | 168.1 | 7.0 |
-| 优化后，调用方式不变 | 75.9 s | 5.2 | 3.0 | 59.3 | 6.9 |
-| 优化后，改用批量和并行入口 | 66.5 s | 3.9 | 2.1 | 58.3 | 1.1 |
-
-这一轮共 13 项改动，每项一个提交，都不许改变结果：
-
-- 10 项与被替换的代码逐位相同。把风险模型的增量特质风险关掉后，整次研究的输出与优化前逐位相同。
-- 增量特质风险是唯一带容差的一项：相对从头算 1e-12，实测 1.5e-14，并用 50 位精度的参照核对过。
-- 各期互不依赖时并行求解，得到的权重同样最优但不逐位相同，所以是显式选项，默认仍然串行。表里最后两行的结果只差在这一处。
-- 有一项试过没有可测的收益，已撤回，和做成的各项记在一起。
-
-### 它不占优的地方
-
-- 1000 组小回测（1000 日 × 100 只，15 线程）：`panelbt` 56 ms，NumPy 整块近似 53 ms。Rust 内核的优势在全市场规模和真实交易规则上，小面板上没有。
-- 简化的期货对冲任务：手写 NumPy 0.56 ms，`panelbt` 1.0 ms。
-- `ts_std` 单线程比 bottleneck 慢 6%。
-- 风险模型的截面回归在单线程下：NumPy 的 Gram 解法 3.0 s，Rust 内核 5.0 s；开多线程后 Rust 更快（15 线程 0.64 s）。
-- 单次组合求解不管怎么调用都是同一个 Clarabel 求解器，内核在这里没有额外收益。
-
-### 这些数字靠什么守住
-
-- 回测内核与一份结构独立的纯 Python 参考实现、一份独立账本在几万组随机场景上对拍。
-- 数据层的公司行为与交易所复权因子在全历史上对账：53,487 个事件，0 个对不上。
-- 每一块工作都经过一次专门挑错的独立复核（副本试验、对抗输入、变异检查），查出的问题修完才合并。
-
-## 仓库里有什么
-
-| 包 | 做什么 |
-|---|---|
-| [`panelbt`](packages/panelbt/) | 日频组合回测内核：输入目标权重或股数，输出净值、成交和诊断。与市场无关，自带 A 股、港股（本地与港股通）、美股的规则档案，以及独立的期货回测（逐合约的费用、保证金、涨跌停板和换月）。 |
-| [`panelops`](packages/panelops/) | 因子研究用的面板算子和因子检验（IC、分组收益、换手）。滑动求和一族可选逐窗口精确求和（`exact=True`）。 |
-| [`portopt`](packages/portopt/) | 风险模型内核和锥规划求解器绑定。 |
-| [`paperbroker`](packages/paperbroker/) | 确定性的模拟盘引擎：订单、撮合、账户、结算。 |
-| [`src/ashare`](src/ashare/) | 研究层，见下表。 |
-
-四个包只依赖 NumPy，不导入 `ashare`。设计说明在 [docs/DESIGN.md](docs/DESIGN.md)。
-
-研究层的各个模块：
-
-| 模块 | 做什么 | 说明 |
-|---|---|---|
-| `ashare.data` | Tushare 数据仓库与时点面板：A 股（公司行为与复权因子对账）、境内期货（合约表、结算参数、连续合约）、基金与可转债；境外期货的 Databento、Bloomberg 适配器（未用真实账号验证） | [数据](docs/DATA_NOTES.md) · [期货](docs/FUTURES_DATA.md) · [基金与可转债](docs/FUND_CB_DATA.md) · [境外期货](docs/FOREIGN_FUTURES.md) · [接入自己的数据](docs/DATA_SPEC.md) |
-| `ashare.factor` | 因子表达式、求值与缓存、因子注册与加载；单因子评估；表达式搜索（枚举、随机、进化），带试验台账、留出段和多重检验（折算夏普、Holm、BH、回测过拟合概率） | [因子挖掘](docs/MINING_NOTES.md) |
-| `ashare.ml` | 样本集构造与防前视、滚动训练、线性模型与 LightGBM（可选依赖）、预测即因子、试验留痕 | [机器学习](docs/ML_NOTES.md) |
-| `ashare.events` | 事件表转目标持仓；事件研究（公告前后的累计超额收益） | [事件](docs/EVENTS_NOTES.md) |
-| `ashare.risk`、`ashare.portfolio` | 基本面风险模型（风格与行业因子、因子协方差、特质风险）；锥规划组合优化 | [风险模型](docs/RISK_NOTES.md) |
-| `ashare.allocation` | 资产配置：风险平价、目标波动 | [资产配置](docs/ALLOCATION_NOTES.md) |
-| `ashare.backtest` | 信号日到成交日的错位、按面板建行情、历史费率；期货回测的入口 | [期货回测](docs/FUTURES_BACKTEST.md) |
-| `ashare.analysis` | 收益与风险归因（市值、行业、风格、选股）、Brinson 归因、按冲击成本估计策略容量 | [归因与容量](docs/ANALYSIS_NOTES.md) |
-| `ashare.report` | 回测报告：自包含 HTML，以及给终端和 AI 代理看的文本与命令行 | [报告](docs/REPORT_NOTES.md) |
-| `ashare.paper` | 模拟盘：实时行情录制、调度、策略对接 | [模拟盘](docs/PAPER_NOTES.md) |
-
-因子公式库不在本仓库：这里只有机制（表达式、算子、注册与加载接口）和几个示例因子。
+- **研究因子**。内置 Alpha158、Alpha101 和国泰君安 191 的公开实现。支持 Rank IC、分组多空、连续权重、滚动训练和多重检验。
+- **检验能否成交**。A 股规则覆盖 T+1、涨跌停、停牌、整手、最低佣金、分红送转、红利税、退市和未成交顺延。回测与模拟盘共用 [`tradecore`](crates/tradecore/) 的费用和申报规则。
+- **批量筛选**。默认由 CPU 精算全部组合。可选 MLX 在 Apple Metal 或 NVIDIA CUDA 上做第一轮筛选，再由 CPU 精算候选。
 
 ## 快速开始
 
-需要 Python 3.13、[uv](https://docs.astral.sh/uv/) 和稳定版 Rust 工具链。
+在仓库根目录使用 Python 3.13、[uv](https://docs.astral.sh/uv/) 和 [Rust 工具链](rust-toolchain.toml)。以下步骤不需要行情或数据密钥。
 
 ```bash
-make dev      # 把 Rust 扩展编译进工作区环境
-make check    # 代码检查和全部测试
+make dev
+.venv/bin/ashare help --json
+.venv/bin/ashare alpha check '-ts_std(turnover,[5,20,60])' --json
 ```
 
-运行 `.venv/bin/ashare help --json` 查看[统一命令行](docs/CLI.md)。用 `alpha sweep` 在样本内批量筛选模板，冻结后再验证。可用 `make install-cli` 安装到用户目录。
-
-一次回测：
+`alpha check` 会列出三个窗口对应的表达式、所需字段和历史长度。用 `.venv/bin/python` 可以直接跑下面的三日回测，并生成离线 HTML 报告。
 
 ```python
 import numpy as np
 import panelbt as bt
+from ashare.report import tearsheet
 
-prices = np.array([[10.0, 20.0], [11.0, 19.0], [12.0, 21.0]])
+prices = np.array([[10., 20.], [11., 19.], [12., 21.]])
 market = bt.Market(prices, prices, prices > 0, prices > 0)
-targets = bt.Targets.from_dense([[0.5, 0.5], [np.nan, np.nan], [0, 0]])
+targets = bt.Targets.from_dense([[0.5, 0.5], [np.nan, np.nan], [0., 0.]])
 costs = bt.Costs(commission_rate=0, commission_min=0,
                  fee_rate_buy=0, fee_rate_sell=0, slippage=0)
-config = bt.Config(initial_cash=1000, min_qty=0, qty_step=0)
-bt.run(market, targets, costs, config).nav      # [1.0, 1.025, 1.125]
+config = bt.Config(initial_cash=1000, min_qty=0, qty_step=0, record_trades=True)
+result = bt.run(market, targets, costs, config)
+print(result.nav)  # [1.    1.025 1.125]
+
+dates = ["20240102", "20240103", "20240104"]
+symbols = ["A", "B"]
+report = tearsheet(result, market, targets, dates, symbols)
+report.save("report.html")
 ```
 
-一个因子和它的秩 IC：
+示例允许零碎股且费用为零。第一行等权买入，第二行全为 `NaN` 表示不调仓，第三行清仓。`panelbt` 在目标所在行成交。由收盘信号构造次日订单时，在研究层用 `ashare.backtest.execution_targets` 对齐一次。
+
+### 加载公开因子
+
+```python
+from ashare.factor.formula import load_registry
+
+for name in ("alpha158", "alpha101", "gtja191"):
+    registry = load_registry(name)
+    print(name, len(registry), registry.names()[0])
+```
+
+| 因子集 | 已注册 | 逐条核对 |
+|---|---:|---|
+| Qlib Alpha158 | 158 | [转换与验证](docs/factors/ALPHA158_VERIFY.md) |
+| WorldQuant Alpha101 | 101 | [公式核对](docs/factors/VERIFY_alpha101.md) |
+| 国泰君安 191 | 186 | [核对结果](docs/factors/VERIFY_gtja191.md) · [5 条排除项](docs/factors/CONVENTIONS.md) |
+
+参见[翻译约定](docs/factors/CONVENTIONS.md)、[来源与许可](docs/factors/sources/README.md)和[单因子检验 Notebook](docs/notebooks/single_factor_check.ipynb)。自行挖掘的因子和试验台账保存在本地。
+
+<details>
+<summary>用合成行情计算一个动量因子和次日 Rank IC</summary>
+
+每行是交易日，每列是一只股票。20 日均值只用截至当天的收益，向前对齐的次日收益只作检验标签。
 
 ```python
 import numpy as np
 import panelops
 
 rng = np.random.default_rng(0)
-close = 10 * np.exp(np.cumsum(rng.normal(0, 0.02, (500, 300)), axis=0))  # 日 × 股票
+close = 10 * np.exp(np.cumsum(rng.normal(0, 0.02, (500, 300)), axis=0))
 ret = close[1:] / close[:-1] - 1
 momentum = panelops.cs_rank(panelops.ts_mean(ret, window=20))
-forward = np.vstack([ret[1:], np.full((1, 300), np.nan)])                # 下一日收益
-ic = panelops.rank_ic(momentum, forward)                                 # 每天一个值
+forward = np.vstack([ret[1:], np.full((1, 300), np.nan)])
+ic = panelops.rank_ic(momentum, forward)
+print(np.isfinite(ic).sum())  # 479
 ```
 
-回测完出一份报告（自包含的 HTML，离线可打开，可直接打印成 A4 PDF；需 `Config(record_trades=True)`）：
+</details>
 
-```python
-import ashare.data, ashare.report
+## 在自己的行情上筛选模板
 
-ashare.report.tearsheet(result, market, targets, dates, symbols,
-                        data=ashare.data.open(), benchmark="000300.SH",
-                        benchmark_kind="price").save("report.html")
+仓库不分发行情。默认数据根目录是 `data/`，可用 `ASHARE_DATA_DIR` 指向已有数据根目录。自行同步 A 股行情时，从环境变量 `TUSHARE_TOKEN` 读取 [Tushare](https://tushare.pro) 凭据。用 `.venv/bin/ashare data sync` 同步，再用 `.venv/bin/ashare data build-panel` 构建面板。详见[数据位置](docs/DATA_LOCATIONS.md)和[自有数据接入](docs/DATA_SPEC.md)。
+
+在项目环境里运行下面的命令。三个窗口 × 两种中性化 × 三种衰减 × 两种调仓周期，共 36 组。主池 TOP1800 附带 TOP800 子池，子池不重复计数。
+
+```bash
+.venv/bin/ashare status --json
+.venv/bin/ashare alpha sweep --expr '-ts_std(turnover,[5,20,60])' \
+  --universe TOP1800 --neutralize industry,cap+industry \
+  --decay 0,6,12 --rebalance 1,5 --max-corr 0.70 --json
 ```
 
-在终端里看（给人和 AI 代理）：`print(ts)` 打印一屏摘要，`ts.save_json("report.json")` 存下后用 `python -m ashare.report show report.json --section yearly` 按小节看。指标口径见 [docs/REPORT_NOTES.md](docs/REPORT_NOTES.md)。
+`sweep` 默认只看样本内（2016–2024），按连续权重收益筛选，未扣交易成本，不写入因子库。冻结名单后可用 `--validate-top K` 检查 2025 年验证期。测试期从 2026 年开始，只能通过独立的 `alpha test` 按规范表达式预约一次。策略成本和交易细节见[组合回测](docs/PLATFORM.md#策略回测)。
 
-目标在给定的那一行成交：引擎不做信号移位。信号日与成交日的错位只在 `ashare` 里统一处理一次：`ashare.backtest.execution_targets`。
+### 可选 GPU 粗筛
 
-## 数据
+准备 UTF-8 文件 `templates.txt`，每行一条模板。以下命令在开发环境中加装 GPU 依赖，保留现有依赖。
 
-仓库不含任何行情数据。数据层用你自己的 [Tushare](https://tushare.pro) 密钥下载（读环境变量 `TUSHARE_TOKEN`），全部存在不入库的 `data/` 下。Tushare 数据受其条款约束，这里不再分发。境外期货（WTI、布伦特等）Tushare 取不到，要用你自己的 Databento 或 Bloomberg 账号。
+```bash
+uv sync --all-packages --group dev --group ml --extra platform --extra gpu --inexact
+.venv/bin/ashare alpha sweep --file templates.txt --rebalance 1,5 \
+  --min-sharpe 0.5 --max-turnover 0.5 --min-coverage 0.8 --max-corr 0.70 \
+  --gpu --gpu-top 60 --top 20 --json
+```
 
-## 状态
+GPU 用 float32 计算不含涨跌停和停牌限制的理想权重收益。`--gpu-top` 限制常规入围数，遇到不支持的算子或数值风险会额外交给 CPU。最终指标来自包含交易限制的 float64 复核，`--top` 决定最终返回上限。**初筛可能漏选**，需要逐组精算时去掉 `--gpu` 和所有 `--gpu-*` 参数。
 
-项目还早，变化快：接口可能改，也还没有发布到 PyPI。只做日频，不做分钟级以下的高频内容。这是研究软件，不会下真实订单，其中任何内容都不构成投资建议。路线图见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+### 性能实测
 
-## 许可证
+Apple M5 Pro，24 GiB 统一内存，MLX 0.32.4。A 股样本覆盖 2,187 个交易日、5,929 只股票，使用上述门槛和 `--gpu-top 60`。完整命令耗时包含启动、GPU 粗筛、CPU 精算、去重和结果输出。
 
-[Apache-2.0](LICENSE)。
+| 模板 | 展开后表达式 | 输入组合 | GPU 阶段 | CPU 精算组合 | 完整命令 |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 250 | 3,000 | 5.07 秒 | 60 | 17.77 秒 |
+| 125 | 1,000 | 12,000 | 13.97 秒 | 132 | 35.87 秒 |
+| 1,000 | 2,000 | 24,000 | 24.39 秒 | 84 | 47.55 秒 |
+
+前两行各取三轮中位数，最后一行单次实测。12,000 组中有 72 组触发数值保护，24,000 组中有 24 组。详见 [GPU 测量与召回率](docs/GPU_MINING.md#批量模板测速)。
+
+单次组合回测另有独立基准。4,000 日 × 5,500 只股票、约 100 只持仓、仅比例佣金，`panelbt` 每 21 日调仓耗时 2.70 ms，每日调仓 27.60 ms，均不含输入准备。见[引擎对比](docs/BENCHMARKS.md)、[算子对比](docs/PANELOPS_BENCHMARKS.md)和 [RQAlpha 逐笔对账](docs/RECON_RQALPHA.md)。
+
+![每 21 日调仓的历史基准，横轴为对数时间](docs/assets/backtest-engines.svg)
+
+## 按任务查文档
+
+| 任务 | 入口 |
+|---|---|
+| 在浏览器做研究 | 安装 Node.js 22.12+ 和 npm，运行 `make web` 和 `.venv/bin/ashare platform serve`，打开 [127.0.0.1:8765](http://127.0.0.1:8765)。见[研究平台](docs/PLATFORM.md) |
+| 检验和搜索因子 | [分组回测](docs/GROUP_BACKTEST.md) · [因子挖掘](docs/MINING_NOTES.md) · [LLM 搜索](docs/LLM_MINING.md) · [机器学习](docs/ML_NOTES.md) |
+| 构建和分析组合 | [风险与优化](docs/RISK_NOTES.md) · [资产配置](docs/ALLOCATION_NOTES.md) · [事件研究](docs/EVENTS_NOTES.md) · [归因与容量](docs/ANALYSIS_NOTES.md) · [报告](docs/REPORT_NOTES.md) |
+| 扩展到其他市场 | [港美股](docs/HKUS_DATA.md) · [基金与转债](docs/FUND_CB_DATA.md) · [转债回测](docs/CB_BACKTEST.md) · [期货](docs/FUTURES_BACKTEST.md) · [境外期货](docs/FOREIGN_FUTURES.md) |
+| 做加密资产研究 | [现货与永续](docs/CRYPTO_BACKTEST.md) · [分钟线](docs/CRYPTO_MINUTE.md) · [BTC 五分钟研究](docs/CRYPTO_5M_PREDICTION.md) |
+| 接入和同步数据 | [期货行情](docs/FUTURES_DATA.md) · [共享行情同步](docs/OSS_SYNC.md) · [数据层核验](docs/DATA_NOTES.md) |
+| 运行模拟盘 | [每日任务与对账](docs/PAPER_OPS.md) · [券商、行情和钩子插件](docs/BROKER_PLUGINS.md)。内置券商为模拟盘，外部适配器默认 `dry_run=True` |
+
+## 开发与测试
+
+[研究层](src/ashare/) 调用四个相互独立的原生扩展包。各包的 Python 运行依赖只有 NumPy。
+
+| 包 | 用途 |
+|---|---|
+| [panelbt](packages/panelbt/) | 组合、期货和事件驱动回测，支持批量摘要与逐步模拟 |
+| [panelops](packages/panelops/) | 时序与截面算子、IC 和换手 |
+| [portopt](packages/portopt/) | 风险模型计算与锥规划求解 |
+| [paperbroker](packages/paperbroker/) | 模拟订单、撮合、账户与结算 |
+
+修改 Rust 后重新运行 `make dev`。`make check` 运行 Python 和 Rust 检查与测试，前端另用 `make web-check`。`make install-cli` 可把命令行启动器安装到用户目录。
+
+[设计](docs/DESIGN.md) · [测试指南](docs/TESTING.md) · [路线图](docs/ROADMAP.md) · [Apache-2.0](LICENSE)
+
+项目仍在开发，接口可能变化。研究示例不构成投资建议。
