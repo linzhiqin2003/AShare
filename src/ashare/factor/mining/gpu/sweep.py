@@ -16,6 +16,7 @@ import weakref
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from time import perf_counter
 
 import numpy as np
@@ -105,6 +106,9 @@ DEFAULT_GPU_MARGIN = 0.25
 DEFAULT_TURNOVER_MARGIN = 0.05
 DEFAULT_COVERAGE_MARGIN = 0.02
 DEFAULT_CORR_MARGIN = 0.08
+_CORR_BLOCK_ROWS = 128
+_CORR_MASK_BYTES = 16 << 20
+_CORR_BLOCK_MIN = 2048
 
 
 @dataclass(frozen=True)
@@ -2573,32 +2577,59 @@ class SweepScreener:
     def _select_top(self, gated, keep_top, max_corr, *, target_top=None):
         """按 GPU Sharpe 排序；开启 max_corr 时用 GPU 相关矩阵优先保头部族多样性再补备选。"""
         gated.sort(key=lambda item: -item[1]["sharpe"])
-        if max_corr is None or float(max_corr) >= 1.0 or len(gated) <= 1:
+        corr_cap = (
+            1.0 if max_corr is None else min(1.0, float(max_corr) + DEFAULT_CORR_MARGIN)
+        )
+        n = len(gated)
+        # 原比较在 float32 中进行。门槛舍入到 1 时，截断后的相关值均不会被排除。
+        if np.float32(corr_cap) >= 1.0 or keep_top == 1 or n <= 1:
             return [row for row, _, _ in gated[:keep_top]], len(gated) - keep_top
 
-        # 在 GPU 上一次算出 M×M 绝对相关矩阵（截断到 1.0 避免 float32 舍入越界）
+        # 过线主池收益只有起算前的 NaN 与有限值。直接写入最终精度，不再复制每条 float64 序列。
         mx, s = self.mx, self.stream
-        mat = np.stack([np.nan_to_num(pnl, nan=0.0) for _, _, pnl in gated]).astype(
-            np.float32
-        )
+        mat = np.stack([pnl for _, _, pnl in gated], dtype=np.float32)
+        mat[np.isnan(mat)] = 0.0
         p = mx.array(mat)
+        del mat
         p = p - mx.mean(p, axis=1, keepdims=True, stream=s)
         norm = mx.sqrt(mx.sum(p * p, axis=1, keepdims=True, stream=s), stream=s)
         safe = mx.where(norm > 0.0, norm, 1.0, stream=s)
         pn = p / safe
-        corr_abs = mx.minimum(
-            mx.abs(mx.matmul(pn, mx.transpose(pn, stream=s), stream=s), stream=s),
-            1.0,
-            stream=s,
+        del p, norm, safe
+        # 小矩阵和未验证分块规约顺序的后端沿用整矩阵。大矩阵按需读行，轮间仅缓存布尔掩码。
+        block = (
+            _CORR_BLOCK_ROWS
+            if n >= _CORR_BLOCK_MIN and self.device.startswith("metal:")
+            else n
         )
-        self.backend.evaluate(corr_abs)
-        corr_np = np.asarray(corr_abs, dtype=np.float32)
-        corr_np = np.maximum(corr_np, corr_np.T)
+
+        # 同一族连续排列时多轮会再次访问分散的块。按位打包，只缓存本次选择的掩码；
+        # 当 block == n（小矩阵或 CUDA 整矩阵路径）直接按行比较，避免对未访问行白做全矩阵 packbits。
+        if block < n:
+            mask_bytes = block * ((n + 7) // 8)
+
+            @lru_cache(maxsize=max(1, _CORR_MASK_BYTES // mask_bytes))
+            def conflicts(start):
+                values = _correlation_block(self.backend, pn, start, block)
+                return np.packbits(values > corr_cap, axis=1)
+
+            def row_conflicts(i):
+                # 末块向前补齐，防止仅剩一行时 GEMM 换成规约顺序不同的矩阵向量乘法。
+                start = min(int(i) // block * block, n - block)
+                return np.unpackbits(conflicts(start)[i - start], count=n).view(
+                    np.bool_
+                )
+        else:
+            full_corr = None
+
+            def row_conflicts(i):
+                nonlocal full_corr
+                if full_corr is None:
+                    full_corr = _correlation_block(self.backend, pn, 0, n)
+                return full_corr[i] > corr_cap
 
         # 多轮多样性挑选（向量化掩码）：每轮上限聚焦在 target_top 附近的高夏普族，
         # 避免第 1 轮把名额浪费在低/负夏普长尾族上，同时给每个头部族保留多份低换手/中性化备选。
-        corr_cap = min(1.0, float(max_corr) + DEFAULT_CORR_MARGIN)
-        n = len(gated)
         round_cap = (
             min(
                 keep_top,
@@ -2623,9 +2654,26 @@ class SweepScreener:
                 round_count += 1
                 if len(chosen_idx) == keep_top or round_count >= round_cap:
                     break
-                blocked |= corr_np[i] > corr_cap
+                blocked |= row_conflicts(i)
         kept = [gated[i][0] for i in chosen_idx]
         return kept, len(gated) - len(kept)
+
+
+def _correlation_block(backend, pn, start, rows):
+    """计算指定行的双向绝对相关性。调用方仅与严格小于 1 的阈值比较，省去截断。"""
+    mx, s = backend.mx, backend.stream
+    full = rows == pn.shape[0]
+    part = pn if full else pn[start : start + rows]
+    forward = mx.abs(mx.matmul(part, mx.transpose(pn, stream=s), stream=s), stream=s)
+    if full:
+        backend.evaluate(forward)
+        a = np.asarray(forward, dtype=np.float32)
+        return np.maximum(a, a.T)
+    reverse = mx.abs(mx.matmul(pn, mx.transpose(part, stream=s), stream=s), stream=s)
+    backend.evaluate(forward, reverse)
+    return np.maximum(
+        np.asarray(forward, dtype=np.float32), np.asarray(reverse, dtype=np.float32).T
+    )
 
 
 def _host_metrics(pnl, turnover, active, periods=240, *, need_pnl: bool = True):
