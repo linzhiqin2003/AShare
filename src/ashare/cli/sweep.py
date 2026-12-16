@@ -1,7 +1,11 @@
 """BRAIN 模板粗筛。只在样本内选拔，冻结名单后才另行求值验证。"""
 
 import math
+import queue
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import copy
 from itertools import batched, product
 from pathlib import Path
@@ -81,6 +85,15 @@ def _grid(args):
         raise CLIError("换手上限、验证数量不能为负，--top 必须为正")
     if args.no_sub_universes and args.min_sub_sharpe is not None:
         raise CLIError("禁用子池时不能要求子池夏普")
+    gpu_enabled = bool(getattr(args, "gpu", False))
+    gpu_top = getattr(args, "gpu_top", None)
+    gpu_margin = getattr(args, "gpu_margin", None)
+    if not gpu_enabled and (gpu_top is not None or gpu_margin is not None):
+        raise CLIError("--gpu-top 与 --gpu-margin 仅在开启 --gpu 时有效")
+    if gpu_top is not None and gpu_top < 1:
+        raise CLIError("--gpu-top 必须为正整数")
+    if gpu_margin is not None and (not math.isfinite(gpu_margin) or gpu_margin < 0):
+        raise CLIError("--gpu-margin 必须是非负有限数")
     return [
         dict(universe=u, neutralize=n, decay=d, rebalance=r)
         for u, n, d, r in product(
@@ -92,12 +105,13 @@ def _grid(args):
     ]
 
 
-def _metrics(result, start, coverage):
+def _metrics(result, start, coverage, *, years=None):
     # groupbt 返回含预热的日期轴。统计和相关只传窗口内行，两个模式统一取 weights。
     pnl = result.pnl["weights"][start:]
     values = performance(pnl, result.turnover["weights"][start:])
     sh = finite(values["sharpe"])
-    years = np.asarray(result.dates)[start:].astype("U4")
+    if years is None:
+        years = np.asarray(result.dates)[start:].astype("U4")
     returns = [np.nansum(pnl[years == y]) for y in np.unique(years[np.isfinite(pnl)])]
     subs = [
         finite(
@@ -131,12 +145,15 @@ def _passes(values, args):
     return True
 
 
-def _simulate(panel, variants, candidates, window, args, timing):
-    # 共享同一个数据版本。截断字段加载边界（含基准、行业等派生列），不让验证使用 IS 的短缓存。
-    by_digest = {}
-    for row in candidates:
-        by_digest.setdefault(row["digest"], []).append(row)
-    nodes = {key: variants[key].expression for key in by_digest}
+def _eval_start(nodes, start):
+    """全部表达式的回看窗口均有限时，跳过窗口前冗余历史行（供 GPU 一级粗筛）。"""
+    lookbacks = [node.lookback for node in nodes.values()]
+    if lookbacks and all(lb is not None for lb in lookbacks):
+        return max(0, int(start) - max(lookbacks))
+    return 0
+
+
+def _prepare_window(panel, nodes, window):
     view = copy(panel)
     view.arrays = {}
     cut = CutPanel(view, window[1])
@@ -145,63 +162,118 @@ def _simulate(panel, variants, candidates, window, args, timing):
         raise CLIError("研究窗口内交易日不足", 2, "data_unavailable")
     view.end, view.dates = str(cut.dates[-1]), cut.dates
     view.ensure(set(groupbt.FIELDS).union(*(node.fields for node in nodes.values())))
-    last_day = WindowPanel(view, cut.stop - 1, cut.stop)
-    last_masks = {
-        u: groupbt.universe_mask(last_day, u)[0]
-        for u in {row["universe"] for row in candidates}
-    }
+    return view, cut, start
 
-    # 求值器自身限制中间数组；下游另给汇集的信号和 groupbt 的隔离副本留预算。
-    size = max(1, default_memory_limit() // (16 * math.prod(cut.shape)))
+
+def _simulate(
+    panel,
+    variants,
+    candidates,
+    window,
+    args,
+    timing,
+    *,
+    prepared=None,
+    last_masks_cache=None,
+    shared_cache=None,
+):
+    # 共享同一个数据版本。截断字段加载边界（含基准、行业等派生列），不让验证使用 IS 的短缓存。
+    if not candidates:
+        return
+    by_digest = {}
+    for row in candidates:
+        by_digest.setdefault(row["digest"], []).append(row)
+    nodes = {key: variants[key].expression for key in by_digest}
+    if prepared is None:
+        view, cut, start = _prepare_window(panel, nodes, window)
+    else:
+        view, cut, start = prepared
+        missing_fields = set(groupbt.FIELDS).union(
+            *(node.fields for node in nodes.values())
+        ) - set(view.arrays)
+        if missing_fields:
+            view.ensure(missing_fields)
+    if last_masks_cache is not None:
+        last_masks = last_masks_cache
+        needed_u = {row["universe"] for row in candidates} - set(last_masks)
+        if needed_u:
+            last_day = WindowPanel(view, cut.stop - 1, cut.stop)
+            for u in needed_u:
+                last_masks[u] = groupbt.universe_mask(last_day, u)[0]
+    else:
+        last_day = WindowPanel(view, cut.stop - 1, cut.stop)
+        last_masks = {
+            u: groupbt.universe_mask(last_day, u)[0]
+            for u in {row["universe"] for row in candidates}
+        }
+    years_cached = np.asarray(cut.dates)[start:].astype("U4")
+
+    # 求值器自身限制中间数组；weights_only 模式无需 10 组持仓簿，可放宽批次以减少 run_many 重复构市。
+    per_expr = (16 if args.full else 10) * math.prod(cut.shape)
+    size = max(1, default_memory_limit() // per_expr)
     batches = batched(Evaluator().evaluate_many(nodes, cut), size, strict=False)
-    while True:
-        tick = perf_counter()
-        batch = next(batches, None)
-        if batch is None:
-            return
-        timing["evaluate"] += perf_counter() - tick
-        signals = dict(batch)
-        rows = [row for key in signals for row in by_digest[key]]
-        options = [
-            dict(
-                universe=r["universe"],
-                group_neutralize=None if r["neutralize"] == "none" else r["neutralize"],
-                decay=r["decay"],
-                rebalance=r["rebalance"],
-                trade_at=args.trade_at,
-                sub_universes=not args.no_sub_universes,
-                weights_portfolio=True,
-                window=window,
-            )
-            for r in rows
-        ]
-        tick = perf_counter()
-        results = groupbt.run_many(
-            [signals[r["digest"]] for r in rows],
-            cut,
-            options,
-            workers=args.workers,
-            weights_only=not args.full,
-        )
-        timing["backtest"] += perf_counter() - tick
-        coverage = {}
-        for row, result in zip(rows, results, strict=True):
-            key = row["digest"], row["universe"]
-            if key not in coverage:
-                mask = last_masks[key[1]]
-                coverage[key] = (
-                    float(np.isfinite(signals[key[0]][-1, mask]).mean())
-                    if mask.any()
-                    else None
+    if shared_cache is not None:
+        cache_ctx = nullcontext(shared_cache)
+    elif len(nodes) > size:
+        cache_ctx = groupbt.SharedCache(cut)
+    else:
+        cache_ctx = nullcontext(None)
+    with cache_ctx as active_shared:
+        while True:
+            tick = perf_counter()
+            batch = next(batches, None)
+            if batch is None:
+                return
+            timing["evaluate"] += perf_counter() - tick
+            signals = dict(batch)
+            rows = [row for key in signals for row in by_digest[key]]
+            options = [
+                dict(
+                    universe=r["universe"],
+                    group_neutralize=None
+                    if r["neutralize"] == "none"
+                    else r["neutralize"],
+                    decay=r["decay"],
+                    rebalance=r["rebalance"],
+                    trade_at=args.trade_at,
+                    sub_universes=not args.no_sub_universes,
+                    weights_portfolio=True,
+                    window=window,
                 )
-            values = _metrics(result, start, coverage[key])
-            if window == groupbt.IS:
-                if _passes(values, args):
-                    row["is"] = values
-                    row["pnl"] = result.pnl["weights"][start:].copy()
-            else:
-                row["validation"] = values
-        del batch, signals, results
+                for r in rows
+            ]
+            run_kwargs = dict(workers=args.workers, weights_only=not args.full)
+            if active_shared is not None:
+                run_kwargs["_shared"] = active_shared
+            tick = perf_counter()
+            results = groupbt.run_many(
+                [signals[r["digest"]] for r in rows],
+                cut,
+                options,
+                **run_kwargs,
+            )
+            timing["backtest"] += perf_counter() - tick
+            coverage = {}
+            for row, result in zip(rows, results, strict=True):
+                key = row["digest"], row["universe"]
+                if key not in coverage:
+                    mask = last_masks[key[1]]
+                    coverage[key] = (
+                        float(np.isfinite(signals[key[0]][-1, mask]).mean())
+                        if mask.any()
+                        else None
+                    )
+                row_years = (
+                    years_cached if len(result.dates) == len(cut.dates) else None
+                )
+                values = _metrics(result, start, coverage[key], years=row_years)
+                if window == groupbt.IS:
+                    if _passes(values, args):
+                        row["is"] = values
+                        row["pnl"] = result.pnl["weights"][start:].copy()
+                else:
+                    row["validation"] = values
+            del batch, signals, results
 
 
 def _select(passed, dates, args):
@@ -228,6 +300,137 @@ def _select(passed, dates, args):
     return selected
 
 
+def _gpu_prefilter(
+    panel,
+    variants,
+    candidates,
+    args,
+    *,
+    _window_cache=None,
+    stage2_timing=None,
+    simulated_ids=None,
+):
+    from ashare.factor.mining.gpu.sweep import (
+        DEFAULT_GPU_MARGIN,
+        GpuUnavailable,
+        SweepGpuConfig,
+        SweepScreener,
+    )
+
+    nodes = {key: variant.expression for key, variant in variants.items()}
+    view, cut, start = _prepare_window(panel, nodes, groupbt.IS)
+    if _window_cache is not None:
+        _window_cache["is"] = (view, cut, start)
+    eval_start = _eval_start(nodes, start)
+    universes = list(dict.fromkeys(row["universe"] for row in candidates))
+    neutralizations = list(dict.fromkeys(row["neutralize"] for row in candidates))
+    margin = DEFAULT_GPU_MARGIN if args.gpu_margin is None else args.gpu_margin
+    config = SweepGpuConfig(margin=margin, keep_top=args.gpu_top)
+    has_quality_gate = any(
+        getattr(args, k) is not None
+        for k in ("min_sharpe", "min_fitness", "min_sub_sharpe")
+    )
+    # 仅门槛过滤模式（keep_top is None）下把 GPU 放行块流式交给后台 CPU/Rust 线程重叠复算
+    enable_stream = (
+        stage2_timing is not None
+        and simulated_ids is not None
+        and config.keep_top is None
+        and has_quality_gate
+        and len(candidates) > 0
+    )
+    try:
+        screener = SweepScreener(
+            cut,
+            start,
+            universes,
+            neutralizations,
+            trade_at=args.trade_at,
+            sub_universes=not args.no_sub_universes,
+            eval_start=eval_start,
+        )
+        if not enable_stream:
+            return screener.screen(variants, candidates, args, config)
+
+        work_q: queue.Queue = queue.Queue()
+        abort = threading.Event()
+        last_masks_cache = {}
+        # 对齐 _simulate 批次上限，避免流式过细切片导致 groupbt.run_many 重复构市与削弱 CSE
+        per_expr = (16 if args.full else 10) * math.prod(cut.shape)
+        stream_digests_target = max(1, default_memory_limit() // per_expr)
+        pending_rows = []
+        pending_digests = set()
+
+        if _window_cache is not None:
+            stream_cache = _window_cache.setdefault("shared", groupbt.SharedCache(cut))
+            stream_cache_ctx = nullcontext(stream_cache)
+        else:
+            stream_cache_ctx = groupbt.SharedCache(cut)
+
+        with stream_cache_ctx as groupbt_cache:
+
+            def _stage2_worker():
+                while True:
+                    chunk = work_q.get()
+                    if chunk is None or abort.is_set():
+                        return
+                    _simulate(
+                        panel,
+                        variants,
+                        chunk,
+                        groupbt.IS,
+                        args,
+                        stage2_timing,
+                        prepared=(view, cut, start),
+                        last_masks_cache=last_masks_cache,
+                        shared_cache=groupbt_cache,
+                    )
+
+            def _flush_stream_buf(*, force: bool = False):
+                if not pending_rows or abort.is_set():
+                    return
+                if not force and len(pending_digests) < stream_digests_target:
+                    return
+                chunk = list(pending_rows)
+                pending_rows.clear()
+                pending_digests.clear()
+                for r in chunk:
+                    simulated_ids.add(id(r))
+                work_q.put(chunk)
+
+            def _on_forwarded(rows):
+                for r in rows:
+                    if id(r) not in simulated_ids:
+                        pending_rows.append(r)
+                        pending_digests.add(r["digest"])
+                _flush_stream_buf(force=False)
+
+            with ThreadPoolExecutor(max_workers=1) as stage2_pool:
+                fut = stage2_pool.submit(_stage2_worker)
+                try:
+                    forwarded, summary = screener.screen(
+                        variants,
+                        candidates,
+                        args,
+                        config,
+                        on_forwarded=_on_forwarded,
+                    )
+                    _flush_stream_buf(force=True)
+                except BaseException:
+                    abort.set()
+                    raise
+                finally:
+                    work_q.put(None)
+                fut.result()
+        return forwarded, summary
+    except GpuUnavailable as error:
+        raise CLIError(
+            str(error),
+            2,
+            "gpu_unavailable",
+            "安装可选依赖 uv sync --extra gpu，或去掉 --gpu 使用 CPU",
+        ) from None
+
+
 def run(args):
     started = perf_counter()
     args.workers = parallel_budget() if args.workers is None else args.workers
@@ -243,11 +446,49 @@ def run(args):
     ]
     panel = PanelCache(str(data_root()), include_actions=False)
     timing = dict(evaluate=0.0, backtest=0.0)
+    gpu_summary = None
     previous = panelops.get_num_threads()
     try:
         panelops.set_num_threads(args.threads)
-        calculate(_simulate, panel, variants, candidates, groupbt.IS, args, timing)
-        passed = [r for r in candidates if "is" in r]
+        to_simulate = candidates
+        is_window_cache = {}
+        simulated_ids = set()
+        try:
+            if getattr(args, "gpu", False):
+                to_simulate, gpu_summary = calculate(
+                    _gpu_prefilter,
+                    panel,
+                    variants,
+                    candidates,
+                    args,
+                    _window_cache=is_window_cache,
+                    stage2_timing=timing,
+                    simulated_ids=simulated_ids,
+                )
+                timing["gpu_screen"] = gpu_summary["timing"]["total"]
+            remaining = (
+                [r for r in to_simulate if id(r) not in simulated_ids]
+                if simulated_ids
+                else to_simulate
+            )
+            if remaining:
+                calculate(
+                    _simulate,
+                    panel,
+                    variants,
+                    remaining,
+                    groupbt.IS,
+                    args,
+                    timing,
+                    prepared=is_window_cache.get("is"),
+                    shared_cache=is_window_cache.get("shared"),
+                )
+        finally:
+            is_shared = is_window_cache.pop("shared", None)
+            if is_shared is not None:
+                is_shared.close()
+            is_window_cache.clear()
+        passed = [r for r in to_simulate if "is" in r]
         first, stop = np.searchsorted(panel.dates, groupbt.IS)
         survivors = _select(passed, panel.dates[first:stop], args)
         frozen = survivors[: args.validate_top]
@@ -260,7 +501,7 @@ def run(args):
     for row in survivors:
         del row["digest"]
     timing["total"] = perf_counter() - started
-    return dict(
+    result = dict(
         job=args.job_id,
         timing=timing,
         total_sims=len(candidates),
@@ -270,3 +511,6 @@ def run(args):
         workers=args.workers,
         threads=args.threads,
     )
+    if gpu_summary is not None:
+        result["gpu"] = gpu_summary
+    return result
