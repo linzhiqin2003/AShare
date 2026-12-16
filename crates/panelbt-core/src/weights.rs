@@ -303,12 +303,36 @@ impl Engine {
         let previous = &mut self.previous[book];
         let live = &mut self.live[book];
         let scratch = &mut self.scratch;
+        let ret_row = &market.returns[start..start + market.cols];
+        if !need_held && matches!(plan, RowTarget::Hold) {
+            // A hold cannot change the live set, including frozen positions
+            // outside today's pool. Keep exactly the compact dot operands.
+            if live.is_empty() {
+                return (0.0, 0.0);
+            }
+            scratch.current.resize(live.len(), 0.0);
+            scratch.returns.resize(live.len(), 0.0);
+            let mut finite = true;
+            for ((w, r), &col) in scratch
+                .current
+                .iter_mut()
+                .zip(&mut scratch.returns)
+                .zip(live.iter())
+            {
+                *w = previous[col];
+                *r = clean(ret_row[col]);
+                finite &= w.is_finite();
+            }
+            // Preserve exceptional turnover (e.g. inf - inf) on the general path.
+            if finite {
+                return (dot(&scratch.current, &scratch.returns), 0.0);
+            }
+        }
         scratch.cols.clear();
         scratch.target.clear();
         scratch.previous.clear();
         scratch.returns.clear();
         scratch.huge_target = false;
-        let ret_row = &market.returns[start..start + market.cols];
         let indexed = matches!(plan, RowTarget::Indexed(..));
         let hold = matches!(plan, RowTarget::Hold);
         match plan {
