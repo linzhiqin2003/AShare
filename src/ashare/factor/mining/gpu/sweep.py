@@ -2603,13 +2603,30 @@ class SweepScreener:
             else n
         )
 
-        # 同一族连续排列时多轮会再次访问分散的块。按位打包，只缓存本次选择的掩码。
-        mask_bytes = block * ((n + 7) // 8)
+        # 同一族连续排列时多轮会再次访问分散的块。按位打包，只缓存本次选择的掩码；
+        # 当 block == n（小矩阵或 CUDA 整矩阵路径）直接按行比较，避免对未访问行白做全矩阵 packbits。
+        if block < n:
+            mask_bytes = block * ((n + 7) // 8)
 
-        @lru_cache(maxsize=max(1, _CORR_MASK_BYTES // mask_bytes))
-        def conflicts(start):
-            values = _correlation_block(self.backend, pn, start, block)
-            return np.packbits(values > corr_cap, axis=1)
+            @lru_cache(maxsize=max(1, _CORR_MASK_BYTES // mask_bytes))
+            def conflicts(start):
+                values = _correlation_block(self.backend, pn, start, block)
+                return np.packbits(values > corr_cap, axis=1)
+
+            def row_conflicts(i):
+                # 末块向前补齐，防止仅剩一行时 GEMM 换成规约顺序不同的矩阵向量乘法。
+                start = min(int(i) // block * block, n - block)
+                return np.unpackbits(conflicts(start)[i - start], count=n).view(
+                    np.bool_
+                )
+        else:
+            full_corr = None
+
+            def row_conflicts(i):
+                nonlocal full_corr
+                if full_corr is None:
+                    full_corr = _correlation_block(self.backend, pn, 0, n)
+                return full_corr[i] > corr_cap
 
         # 多轮多样性挑选（向量化掩码）：每轮上限聚焦在 target_top 附近的高夏普族，
         # 避免第 1 轮把名额浪费在低/负夏普长尾族上，同时给每个头部族保留多份低换手/中性化备选。
@@ -2637,11 +2654,7 @@ class SweepScreener:
                 round_count += 1
                 if len(chosen_idx) == keep_top or round_count >= round_cap:
                     break
-                # 末块向前补齐，防止仅剩一行时 GEMM 换成规约顺序不同的矩阵向量乘法。
-                start = min(int(i) // block * block, n - block)
-                blocked |= np.unpackbits(conflicts(start)[i - start], count=n).view(
-                    np.bool_
-                )
+                blocked |= row_conflicts(i)
         kept = [gated[i][0] for i in chosen_idx]
         return kept, len(gated) - len(kept)
 

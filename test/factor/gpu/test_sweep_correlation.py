@@ -124,3 +124,32 @@ def test_matches_dense_gpu_at_actual_width(count, days, monkeypatch):
     for i in (0, block, count - block):
         tile = sweep._correlation_block(be, pn, i, block)
         np.testing.assert_array_equal(tile.view("u4"), full[i : i + block].view("u4"))
+
+
+def test_full_matrix_path_skips_packbits_on_cuda(monkeypatch):
+    """P1 回归：非 Metal（CUDA）整矩阵路径不得对全矩阵执行 np.packbits，且只计算一次全矩阵。"""
+    monkeypatch.setattr(sweep, "_CORR_BLOCK_MIN", 4)
+    monkeypatch.setattr(sweep, "_CORR_BLOCK_ROWS", 4)
+    be = _numpy_backend()
+    be.device = "cuda:mock"
+    sc = _selector(be)
+    calls = []
+
+    def fake(backend, pn, start, rows):
+        calls.append((start, rows))
+        corr = np.zeros((9, 9), dtype=np.float32)
+        corr[0, 1:8] = 1.0
+        corr[1, 2] = 0.5
+        corr[1, 3] = np.nextafter(np.float32(0.5), np.float32(1.0))
+        return corr[start : start + rows]
+
+    monkeypatch.setattr(sweep, "_correlation_block", fake)
+    monkeypatch.setattr(
+        np,
+        "packbits",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no packbits")),
+    )
+    gated = [(i, {"sharpe": 0.0}, np.arange(3)) for i in range(9)]
+    kept, dropped = sweep.SweepScreener._select_top(sc, gated, 5, 0.42)
+    assert (kept, dropped) == ([0, 8, 1, 2, 4], 4)
+    assert calls == [(0, 9)]
