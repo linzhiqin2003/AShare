@@ -2,6 +2,33 @@
 
 每一项优化一条：改了什么、手段、改动前后的配对计时、一致性结论、对应提交。试过放弃的也记。发现不合理时按提交回滚。计时条件写在每条里；忙机上的数字只看相对关系，正式数字等空闲机器上重测。
 
+## GPU 粗筛全链路内核、流水线与 `groupbt.SharedCache` 优化（`mine` & `ashare alpha sweep --gpu`，2026-12-16）
+
+围绕 `ashare.factor.mining.gpu`（`kernels.py`、`backend.py`、`screen.py`、`sweep_kernels.py`、`sweep.py`）、`groupbt.SharedCache` 与 `cli/sweep.py` 完成三轮全链路优化（默认关闭 `--gpu` 时不加载 MLX、纯 CPU 0-ULP 逐位不变；全套 `18 核心 + 19 扫描` 内核保持 Metal/CUDA 单源码双目标及 SM ≥ 7.5 `WARP_SYNC` 安全）：
+
+1. **核心 GPU 内核与 `Screener`（`kernels.py` / `backend.py` / `screen.py`）**：
+   - 将双调排序 + 二分秩替换为展开 4 趟 8-bit WLMS 基数排序（`ash_ret_prep`/`ash_rank_ic`/`ash_cs_rank`，`uint16` 线程束直方图、`s_c16` 阶段一前缀、`s_v16` 单栅栏散射、`k_or ^ k_and` 跳过常量字节、原地线性并列均秩，Metal `rank_group=512` / CUDA `256`）；
+   - 全套滚动窗口升级为 O(1) 均值锚定滑动（`ts_mean`/`ts_sum`/`ts_std`/`ts_zscore`/`ts_slope`/`ts_corr`/`ts_decay_linear`，带相消与离群退出重锚守卫）、无分支 Van Herk O(1) `ts_min`/`ts_max`、打包 `2·lt+eq` `ts_rank`（`BT=8`）、单趟共享内存 `cs_zscore`、4 路 ILP `ash_elem`、运行时 `int32 params` 去模板编译爆炸；
+   - 新增精确 IEEE-754 RNE `ash_f64_upload`/`ash_f32_clean_flag` 与共享 `MLXBackend.upload_panels`/`cs_rank`，`screen.py` 引入 `root_flush=8` + `mx.async_eval` 双缓冲、顶层 `negate` 去重与静态 `range_flag` OOB 短路。
+2. **`ashare alpha sweep --gpu` 融合内核与二级 `groupbt.SharedCache`（`sweep_kernels.py` / `sweep.py` / `groupbt/api.py` / `cli/sweep.py`）**：
+   - 超融合 `neut_pool_norm`（零 `(T, N)` 中性化面板落盘、`logcap_anchor` 单趟偏移 OLS + 自动双趟精确回退、主/嵌套子池同步 L1 归一化与末日覆盖率融合）；
+   - 零栈溢出 `#pragma unroll` `weight_backtest`（`TG_SHARED` 配置、`MAX_NC/MAX_ND` 模板分桶、`uint8 part_act`、`abs_acc` 精确相消守卫）；2 维 `ELEM_MODE` 扩展融合内核；直接复用 `MLXBackend.cs_rank` 与 `upload_panels`/`upload_panel`（冷启动减少 3 个重复着色器编译）；`mx.async_eval` 双缓冲与流式 Stage-1/Stage-2 后台重叠；
+   - 新增上下文管理器 `groupbt.SharedCache`（及 `run_many(..., _shared=...)`），跨 `_simulate` 分批与流式块安全复用只读市场状态与 512 MiB 预算内 `with_prices` 价格/暴露块，不保存单批因子或向量，IS 结束后立即关闭释放且 0-ULP 逐位一致。
+
+在 Apple M5 Pro（24 GB 统一内存，MLX 0.32.4 Metal，峰值带宽 `241.6–258.2 GB/s`）上于真实 `data/cn` 实测（3 轮中位数）：
+
+| 场景 | 基线 | 优化后 | 提速 / 备注 |
+|---|---:|---:|---|
+| `Screener` 256 / 1024 / 4096 表达式（`2430×5929`） | 3.109 / 13.720 / 73.791 s | **1.284 / 4.936 / 19.754 s** | **2.42× / 2.78× / 3.74×**（稳定 `4.82 ms/expr`，LB 效率 `29.7%–33.3%`） |
+| `Screener` 1024 分阶段：`rank_ic` / 求值 / `cs_rank` | 9.45 ms / 9.969 s / 18.7 ms | **3.09 ms / 2.462 s / 2.98 ms** | **3.06× / 4.05× / ~6×**；窗口 `W=120` `ts_corr` **9.92×**、`ts_decay_linear` **8.63×** |
+| `mine(screen="gpu")` 端到端（512 候选 / 2 代） | GPU 段 6.29 s（CPU 99.1 s） | **GPU 段 3.46 s**（E2E **59.9 s**） | GPU 段 **1.82×**，E2E **1.65×**；`same_selection/significant/backtested` 全 `True` |
+| `SweepScreener` 450 组合冷启动 / `warm_full` / `warm_screen` | 6.556 / 3.060 / 1.717 s（前版 R1） | **2.475 / 0.847 / 0.663 s** | **2.65× / 3.61× / 2.59×**（较未融合基线冷启 7.7×、热粗筛 14.1×；峰值 `2.84 GiB`） |
+| `SweepScreener` 1200 / 2400 / 3000 组合 `warm_screen` | 4.719 / 5.165 / 6.478 s（前版 R1） | **1.775 / 2.220 / 2.767 s** | **2.66× / 2.33× / 2.34×**（2400/3000 达 **1,081–1,084 sims/s**，峰值 `3.33–3.99 GiB`） |
+| `sweep` E2E Stage-1 + Stage-2（`--gpu-top 60`，450 / 1200 / 2400 / 3000） | 32.27 / 31.18 / 15.09 / 17.95 s | **13.70 / 12.22 / 11.92 / 11.70 s** | **2.36× / 2.55× / 1.27× / 1.53×**（Stage-2 回测 450/1200 提速 **2.92×/2.99×**，入选全同） |
+| `groupbt.run_many` 4 批 × 24 组合（`4618×5929`，`weights_only=True`） | 6,205.1 ms | **3,029.6 ms**（`SharedCache`） | **2.05×**（每复用批省 ~1.06 s，96 组合 + `TOP800` 子池 0-ULP 逐位一致） |
+
+实测放弃项（均经 M5 Pro 配对计时确认退化而保留更优实现）：WLMS Pass-0 与压缩融合（`cs_rank` `3.05 → 3.81 ms`，额外 `simd_ballot` 得不偿失）；`TS_RANK_WIDE_BODY` `BT=16`（寄存器溢出使 `W=60` `2.70 → 4.90 ms`）；`_group_means` `G_CAP=32`（`2.20 → 2.80 ms`，10.5 KB SHM 降占用率）；跨表达式 `mx.concatenate` 批量 `weight_bt(B=8)`（`9.36 → 10.79 ms`，224 MB 拷贝贵于重读 28 MB `r_exec`）；SHM 环形 `TS_COV`（`1.00 → 2.41 ms`）；`score_flush >= 8`（统一内存峰值抬升）。回归验证：`pytest -q test/factor/gpu test/cli/test_sweep_gpu.py test/cli/test_sweep.py test/factor/test_groupbt*.py` **1,024 项全过、0 失败**，`ruff check` 全绿，详见 `docs/GPU_MINING.md`。
+
 ## P-103 原生模拟器恢复（2026-12-13）
 
 `Stepper::decode` 在所有可失败检查结束后提交状态，绑定层去掉重复的整机状态副本。密集持仓恢复 RSS 131.19 → 113.95 MB，错误快照仍可重试。[原子性测试、计时与内存记录](perf_log.d/P-103-restore.md)。
