@@ -4,14 +4,17 @@
 
 ## 用法
 
-```python
-import ashare.data, ashare.report
+先运行 [README 的三日回测](../README.md#快速开始)，其中 `Config(record_trades=True)` 保留成交记录。下例可在同一会话中运行。`save_png` 输出净值与收益图，现金流策略会自动切换为现金流多联图。
 
-result = panelbt.run(market, targets, costs, panelbt.Config(..., record_trades=True))
-ashare.report.tearsheet(result, market, targets, dates, symbols,
-                        data=ashare.data.open(), benchmark="000300.SH",
-                        benchmark_kind="price", title="……", description="……",
-                        rules="……", costs=costs, config=config).save("report.html")
+```python
+import ashare.report
+
+# 沿用 README 快速开始中带成交记录的 result、行情、目标和标签
+ts = ashare.report.tearsheet(result, market, targets, dates, symbols,
+                             costs=costs, config=config)
+ts.save("report.html")
+ts.save_json("report.json")
+ts.save_png("report.png")
 ```
 
 - `dates`、`symbols` 是回测面板的行、列标签（`YYYYMMDD` 或 `YYYY-MM-DD`）。
@@ -25,13 +28,11 @@ ashare.report.tearsheet(result, market, targets, dates, symbols,
 给在终端里工作的人和 AI 代理看：跑完回测存一份报告数据，之后随时在终端里看，不用翻 JSON。
 
 ```python
-ts = ashare.report.tearsheet(result, market, targets, dates, symbols, data=ashare.data.open(),
-                             benchmark="000300.SH", benchmark_kind="price")
 print(ts)                                    # 默认摘要，40 行以内
 print(ts.text(["yearly", "warnings"]))       # 按小节取
 print(ts.text("all", fmt="markdown"))        # 全部小节，Markdown 表格
 ts.text("summary", fmt="json", lang="en")    # 所选小节的原始数值
-ts.text(start="2020-01-01", end="2023-12-31")  # 只看一段，指标按页面公式重算
+ts.text(start="2024-01-02", end="2024-01-03")  # 只看一段，指标按页面公式重算
 ts.save_json("report.json")                  # 存一次；Tearsheet.load("report.json") 读回
 ```
 
@@ -39,7 +40,7 @@ ts.save_json("report.json")                  # 存一次；Tearsheet.load("repor
 python -m ashare.report show report.json                         # 默认摘要
 python -m ashare.report show report.json -s yearly -s warnings   # 也可写 -s yearly,warnings
 python -m ashare.report show report.json -s all -f markdown
-python -m ashare.report show report.json --from 2020-01-01 --to 2023-12-31
+python -m ashare.report show report.json --from 2024-01-02 --to 2024-01-03
 python -m ashare.report show report.json -f json --lang en
 python -m ashare.report html report.json -o report.html          # 与 Tearsheet.save 写出的页面相同
 ```

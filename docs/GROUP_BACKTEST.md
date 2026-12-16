@@ -148,6 +148,8 @@ IS、VALIDATION 和显式传入的其他窗口各自重新起算，不继承前�
 
 ## 批量扫描连续权重
 
+`groupbt` 本身在 CPU 上计算。要先对模板做 GPU 粗筛，使用[命令行](CLI.md#选择精算范围)的 `alpha sweep --gpu`。只有送来复核的组合会在这里按交易限制重新回测。
+
 仅比较全池权重组合时，可在 `run`、`run_many` 或单条配置中设 `weights_only=True`。
 `run_many` 的开关是各配置的默认值，配置可单独覆盖。不必再开 `weights_portfolio`。
 同一因子的各配置传同一个数组对象，便于识别可以合并的计算。
@@ -243,8 +245,7 @@ results = groupbt.run_many(
 离池后冻结的旧仓继续参与换手与收益。
 组合序列和持仓数值数组独立。可选 `on_result(index, result)` 在调用线程按完成顺序通知，
 供平台将统计与剩余回测重叠执行；也可传入由调用方管理的 `executor` 共用线程预算，
-最终列表仍按输入顺序排列。所有缓存只活到本次任务结束，不跨任务
-复用可变输入。自建线程池遇到至少 100 万个单元的活动面板时最多同时调度 4 批，
+最终列表仍按输入顺序排列。默认缓存只活到本次调用结束。自建线程池遇到至少 100 万个单元的活动面板时最多同时调度 4 批，
 避免与 Rust 内部并行争用；`workers=1` 和调用方提供的线程池仍沿用指定预算。
 
 IS 和 VALIDATION 各自保持历史截止边界。同一窗口、成交价、股票池和模式有多批使用时，
@@ -253,6 +254,22 @@ IS 和 VALIDATION 各自保持历史截止边界。同一窗口、成交价、�
 均值和工作区。池较小时只保留池内四项已去均值的风险值及列号，求和前恢复到原列位置；
 池较大时保留三张收盘风险面板和每日均值。暴露仍按全宽归约，压缩零项会改变浮点结果。
 实测与复跑方式见 [P-068](perf_log.d/P-068-groupbt-batch.md)。
+
+### 跨批复用市场数据
+
+`alpha sweep` 会为同一窗口的多批 CPU 计算管理 `groupbt.SharedCache`。直接使用 Python、已经把因子分成多批时，也可以显式限定缓存的生命周期。下面沿用前文的 `panel`、`factor` 和 `configs`，按两批处理同一信号的六种配置。
+
+```python
+with groupbt.SharedCache(panel) as cache:
+    for batch in (configs[:3], configs[3:]):
+        results = groupbt.run_many(
+            [factor] * len(batch), panel, batch,
+            weights_only=True, workers=4, _shared=cache,
+        )
+        print(len(results))
+```
+
+多次调用须传入同一个面板对象，期间不得通过任何别名修改底层数组。缓存复用市值、股票池、交易权限、价格和暴露等市场数据，不保留每批因子或中性化向量。`price_budget` 默认 512 MiB，只限制价格和暴露块。退出 `with` 后释放缓存和只读借用。
 
 `bench/groupbt/check.py` 以冻结的 main 实现为基准，覆盖 384 组参数和所有公开输出；
 合成数据另加 32 组 193 行与 300 行长窗口，共 416 组，跨越多个 64 行工作块。

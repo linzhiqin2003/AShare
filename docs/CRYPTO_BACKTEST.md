@@ -2,6 +2,8 @@
 
 `ashare.backtest.crypto` 把数据层的小时面板接到 `panelbt`。现货现金账户与 U 本位全仓账户可各自运行，也可通过 C4 两钱包同步推进；单腿结果仍是 `panelbt.Result`。规则依据是 [BINANCE.md](markets/BINANCE.md)，数据字段见 [CRYPTO_DATA.md](CRYPTO_DATA.md)，实现选择与验收见 [C3_NOTES.md](C3_NOTES.md)。
 
+分钟级回测使用单独的 `crypto_minute_market` 入口，数据来自[分钟归档](CRYPTO_MINUTE.md)或调用方提供的行情。用法与示例见[五分钟研究指南](CRYPTO_5M_PREDICTION.md)。
+
 ## 最短例子
 
 ```python
@@ -37,7 +39,7 @@ print(m.daily_result(r))
 - `daily(trade_hour=h)` 的日线覆盖 `[d日 h, 次日 h)`，`available_at` 是右端。`daily_targets` 接受 `(days, D×N)`、日期索引的 pandas 宽表，或 `day/instrument/weight` 的 Polars 长表。日期标签可为零时日期或该日 `trade_hour`，不应传入已经错位的 `available_at`。它只移动一次。
 - `DailyTargets` 自动绑定市场小时轴；只有 `trade_hour` 有普通目标，固定 `carry_blocked=False`。成交量受阻的日频目标等下一个调仓日，不会在 01:00、02:00 反复尝试。小时模式直接传 `T×N` 数组或 `panelbt.Targets`，全 NaN 行不调仓；是否顺延由配置决定。
 - `m.signal_prices[t]` 只含上一根已完成小时的成交收盘价；上市前占位、已终止价格不进信号。首行没有前一小时则为 NaN。原始 `m.arrays` 包含本小时完整行情和事后资金费，不能整行直接喂给当小时信号。费率信号用数据层 `last_funding_rate`。
-- 引擎始终小时推进。小时年化因子 8760；`daily_result` 输出完整日区间末值，日频报表用 365，不使用股票的 252。`m.daily()` 使用数据层 `invalid_prices="carry"` 信号视图；异常值另留在 `ds.read()`，不会通过日线重新进入信号。直接调用 `ds.daily()` 遇倒置时间戳默认拒绝。
+- `crypto_market` 创建的市场按小时推进。小时年化因子 8760，`daily_result` 输出完整日区间末值，日频报表用 365，不使用股票的 252。`m.daily()` 使用数据层 `invalid_prices="carry"` 信号视图；异常值另留在 `ds.read()`，不会通过日线重新进入信号。直接调用 `ds.daily()` 遇倒置时间戳默认拒绝。
 - 季度链按币分组，`roll_before="3D"` 用真实时间减三天，再向下落到最近的 `trade_hour`。例如 6 月 28 日 08:00 到期、01:00 调仓，换月落 6 月 25 日 01:00。`run` 默认启用；传 `roll_before=None` 直接交易具体合约、等待交割。链只向更晚到期日切换，新合约须已有完成小时报价。换月独立行维持报价单位数量，旧列平仓、新列开仓；若旧仓受阻，可能短时重叠，诊断单列。正常目标在已经移到更远月的链上路由到新合约，不回买旧合约。
 
 ## 市场档案与数量

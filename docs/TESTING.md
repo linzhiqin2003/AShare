@@ -4,6 +4,14 @@
 
 ## 命令
 
+先在仓库根目录执行 `make dev` 构建原生扩展，修改 Rust 后需重新构建。`make check` 包括 ruff、Rust fmt / clippy、Rust 测试和 pytest。前端在 `web/` 安装依赖后单独运行 `make web-check`。当前 [GitHub Actions](../.github/workflows/ci.yml) 对 PR 和主分支推送运行检查、Rust 测试、Python 测试和前端四项任务。
+
+默认 CI 使用合成数据和夹具，未安装 MLX。核对 GPU 路径时先按 [GPU 指南](GPU_MINING.md) 安装依赖，在能访问设备的环境执行下列命令，并检查跳过原因。仅有 CPU 测试通过不能证明 GPU 内核实际运行。
+
+```sh
+.venv/bin/python -m pytest -q -rs test/cli/test_sweep_gpu.py test/factor/gpu
+```
+
 | 命令 | 做什么 |
 |---|---|
 | `make test` | 全量并行跑（pytest-xdist，默认 6 个进程），记录耗时 |
