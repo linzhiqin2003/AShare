@@ -21,6 +21,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -782,6 +783,36 @@ def _us_scope_codes(factor, securities):
     return out
 
 
+def _flag_panel(problems, dates, symbols, field, problem, mask, limit=200):
+    """计数覆盖全表，样例按原来的行优先顺序取，密集错误也只展开一小块坐标。"""
+    count = np.count_nonzero(mask)
+    if not count:
+        return
+    remaining = min(count, limit)
+    offset = 0
+    for block in np.nditer(
+        mask, flags=["external_loop", "buffered"], order="C", buffersize=4096
+    ):
+        for index in block.nonzero()[0][:remaining]:
+            i, j = divmod(offset + int(index), mask.shape[1])
+            problems.append(
+                dict(
+                    field=field,
+                    problem=problem,
+                    ts_code=symbols[j],
+                    trade_date=dates[i],
+                )
+            )
+            remaining -= 1
+        if not remaining:
+            break
+        offset += block.size
+    if count > limit:
+        problems.append(
+            dict(field=field, problem=f"{problem}（另有 {count - limit} 格）")
+        )
+
+
 def _audit_panel(store, universe, daily, factor, names, securities, days, scope):
     """面板核对（不允许例外）。除了抽查价格成交量，公司行为、上市、港股通字段都按字段定义独立核对，
     不调用构建代码：持有者价值不变式、因子账目、字段之间的约束、上市退市规则、名单与持股。"""
@@ -813,20 +844,7 @@ def _audit_panel(store, universe, daily, factor, names, securities, days, scope)
     def load(name):
         return np.asarray(np.load(path / f"{name}.npy", mmap_mode="r"))
 
-    def flag(field, problem, mask, limit=200):
-        for i, j in np.argwhere(mask)[:limit]:
-            problems.append(
-                dict(
-                    field=field,
-                    problem=problem,
-                    ts_code=symbols[j],
-                    trade_date=dates[i],
-                )
-            )
-        extra = int(mask.sum()) - limit
-        if extra > 0:
-            problems.append(dict(field=field, problem=f"{problem}（另有 {extra} 格）"))
-
+    flag = partial(_flag_panel, problems, dates, symbols)
     T, N = len(dates), len(symbols)
     jumps, confirmed = [], []
     source_daily, source_factor = daily, factor
@@ -836,13 +854,14 @@ def _audit_panel(store, universe, daily, factor, names, securities, days, scope)
         if market == "us" and len(source_factor):
             source_factor = source_factor.filter(pl.col("exchange").is_in(US_MAJOR))
     base = [s.split("#")[0] for s in symbols]
-    open_days = set(days)
-    stray = sorted(set(dates) - open_days)
+    panel_days = set(dates)
+    stray = sorted(panel_days - set(days))
     if stray:
         problems.append(dict(field="dates", problem=f"面板日期不是开市日 {stray[:5]}"))
     missing_days = [
-        d for d in days if dates[0] <= d <= dates[-1] and d not in set(dates)
+        d for d in days if dates[0] <= d <= dates[-1] and d not in panel_days
     ]
+    del panel_days
     if missing_days:
         problems.append(
             dict(field="dates", problem=f"开市日不在面板里 {missing_days[:5]}")
