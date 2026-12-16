@@ -86,6 +86,20 @@ def _grid(args):
     if args.no_sub_universes and args.min_sub_sharpe is not None:
         raise CLIError("禁用子池时不能要求子池夏普")
     gpu_enabled = bool(getattr(args, "gpu", False))
+    gpu_full = getattr(args, "gpu_full", False)
+    verify = getattr(args, "cpu_verify", None)
+    if gpu_full and (gpu_enabled or args.full):
+        raise CLIError("--gpu-full 不能与 --gpu 或 --full 同用")
+    if verify is not None:
+        if not gpu_full:
+            raise CLIError("--cpu-verify 仅在开启 --gpu-full 时有效")
+        if verify != "all":
+            try:
+                valid = verify.isascii() and verify.isdecimal() and int(verify) > 0
+            except ValueError:
+                valid = False
+            if not valid:
+                raise CLIError("--cpu-verify 须为正整数或 all")
     gpu_top = getattr(args, "gpu_top", None)
     gpu_margin = getattr(args, "gpu_margin", None)
     if not gpu_enabled and (gpu_top is not None or gpu_margin is not None):
@@ -176,6 +190,7 @@ def _simulate(
     prepared=None,
     last_masks_cache=None,
     shared_cache=None,
+    audit=None,
 ):
     # 共享同一个数据版本。截断字段加载边界（含基准、行业等派生列），不让验证使用 IS 的短缓存。
     if not candidates:
@@ -268,6 +283,8 @@ def _simulate(
                 )
                 values = _metrics(result, start, coverage[key], years=row_years)
                 if window == groupbt.IS:
+                    if audit is not None:
+                        audit(row, values, result, start)
                     if _passes(values, args):
                         row["is"] = values
                         row["pnl"] = result.pnl["weights"][start:].copy()
@@ -431,6 +448,141 @@ def _gpu_prefilter(
         ) from None
 
 
+def _gpu_full(panel, variants, candidates, grid, args, timing):
+    """对整张网格执行 IS 权重回测。复核时丢弃 GPU 指标，保证两次过滤互相独立。"""
+    from ashare.factor.mining.gpu import GpuUnavailable
+    from ashare.factor.mining.gpu.full import FullSweep
+
+    tick = perf_counter()
+    nodes = {key: v.expression for key, v in variants.items()}
+    prepared = _prepare_window(panel, nodes, groupbt.IS)
+    _, cut, start = prepared
+    try:
+        engine = FullSweep(
+            cut,
+            start,
+            grid,
+            trade_at=args.trade_at,
+            sub_universes=not args.no_sub_universes,
+            eval_start=_eval_start(nodes, start),
+        )
+        pnl = engine.run_full(variants, candidates)
+        passed = [i for i, r in enumerate(candidates) if _passes(r["is"], args)]
+        verify = getattr(args, "cpu_verify", None)
+        limit = args.top if verify in (None, "all") else int(verify)
+        selected = engine.select(
+            candidates, pnl, passed, top=limit, max_corr=args.max_corr
+        )
+        timing["gpu_full"] = perf_counter() - tick
+        summary = engine.summary(len(candidates), timing["gpu_full"])
+        summary["gpu_passed"] = len(passed)
+        del pnl, engine
+    except GpuUnavailable as error:
+        raise CLIError(
+            str(error),
+            2,
+            "gpu_unavailable",
+            "安装可选依赖 uv sync --extra gpu，或去掉 --gpu-full 和 --cpu-verify 使用 CPU",
+        ) from None
+    if verify is None:
+        return selected, len(passed), summary
+    # 保持原始网格顺序以稳定处理同分项。all 必须包含 GPU 门槛外的组合。
+    chosen = {id(r) for r in selected}
+    scope = [r for r in candidates if verify == "all" or id(r) in chosen]
+    reviewed = [
+        {k: v for k, v in r.items() if k not in ("is", "max_self_corr")} for r in scope
+    ]
+    original = {id(row): src for row, src in zip(reviewed, scope, strict=True)}
+    differences = dict(
+        cpu_only_passed=0,
+        gpu_only_passed=0,
+        missing_mismatches=0,
+        max_abs_sharpe=None,
+        max_abs_sub_sharpe=None,
+    )
+
+    def compare(row, values, _result, _start):
+        gpu = original[id(row)]["is"]
+        cpu_ok, gpu_ok = _passes(values, args), _passes(gpu, args)
+        differences["cpu_only_passed"] += int(cpu_ok and not gpu_ok)
+        differences["gpu_only_passed"] += int(gpu_ok and not cpu_ok)
+        for k in ("sharpe", "sub_sharpe"):
+            a, b = finite(values[k]), finite(gpu[k])
+            if a is None or b is None:
+                differences["missing_mismatches"] += int(a != b)
+            else:
+                key = "max_abs_" + k
+                differences[key] = max(differences[key] or 0.0, abs(a - b))
+
+    summary.update(
+        cpu_rechecked=len(reviewed), cpu_verify=verify, verification=differences
+    )
+    _simulate(
+        panel,
+        variants,
+        reviewed,
+        groupbt.IS,
+        args,
+        timing,
+        prepared=prepared,
+        audit=compare,
+    )
+    cpu_passed = [r for r in reviewed if "is" in r]
+    survivors = _select(cpu_passed, cut.dates[start:], args)
+    gpu_ids = [id(r) for r in selected[: args.top]]
+    cpu_ids = [id(original[id(r)]) for r in survivors]
+    differences.update(
+        selected_overlap=len(set(gpu_ids) & set(cpu_ids)), same_order=gpu_ids == cpu_ids
+    )
+    return survivors, len(cpu_passed), summary
+
+
+def _cpu_selection(panel, variants, candidates, args, timing):
+    gpu_summary = None
+    to_simulate = candidates
+    is_window_cache = {}
+    simulated_ids = set()
+    try:
+        if getattr(args, "gpu", False):
+            to_simulate, gpu_summary = calculate(
+                _gpu_prefilter,
+                panel,
+                variants,
+                candidates,
+                args,
+                _window_cache=is_window_cache,
+                stage2_timing=timing,
+                simulated_ids=simulated_ids,
+            )
+            timing["gpu_screen"] = gpu_summary["timing"]["total"]
+        remaining = (
+            [r for r in to_simulate if id(r) not in simulated_ids]
+            if simulated_ids
+            else to_simulate
+        )
+        if remaining:
+            calculate(
+                _simulate,
+                panel,
+                variants,
+                remaining,
+                groupbt.IS,
+                args,
+                timing,
+                prepared=is_window_cache.get("is"),
+                shared_cache=is_window_cache.get("shared"),
+            )
+    finally:
+        is_shared = is_window_cache.pop("shared", None)
+        if is_shared is not None:
+            is_shared.close()
+        is_window_cache.clear()
+    passed = [r for r in to_simulate if "is" in r]
+    first, stop = np.searchsorted(panel.dates, groupbt.IS)
+    survivors = _select(passed, panel.dates[first:stop], args)
+    return survivors, len(passed), gpu_summary
+
+
 def run(args):
     started = perf_counter()
     args.workers = parallel_budget() if args.workers is None else args.workers
@@ -446,51 +598,17 @@ def run(args):
     ]
     panel = PanelCache(str(data_root()), include_actions=False)
     timing = dict(evaluate=0.0, backtest=0.0)
-    gpu_summary = None
     previous = panelops.get_num_threads()
     try:
         panelops.set_num_threads(args.threads)
-        to_simulate = candidates
-        is_window_cache = {}
-        simulated_ids = set()
-        try:
-            if getattr(args, "gpu", False):
-                to_simulate, gpu_summary = calculate(
-                    _gpu_prefilter,
-                    panel,
-                    variants,
-                    candidates,
-                    args,
-                    _window_cache=is_window_cache,
-                    stage2_timing=timing,
-                    simulated_ids=simulated_ids,
-                )
-                timing["gpu_screen"] = gpu_summary["timing"]["total"]
-            remaining = (
-                [r for r in to_simulate if id(r) not in simulated_ids]
-                if simulated_ids
-                else to_simulate
+        if getattr(args, "gpu_full", False):
+            survivors, passed_count, gpu_summary = calculate(
+                _gpu_full, panel, variants, candidates, grid, args, timing
             )
-            if remaining:
-                calculate(
-                    _simulate,
-                    panel,
-                    variants,
-                    remaining,
-                    groupbt.IS,
-                    args,
-                    timing,
-                    prepared=is_window_cache.get("is"),
-                    shared_cache=is_window_cache.get("shared"),
-                )
-        finally:
-            is_shared = is_window_cache.pop("shared", None)
-            if is_shared is not None:
-                is_shared.close()
-            is_window_cache.clear()
-        passed = [r for r in to_simulate if "is" in r]
-        first, stop = np.searchsorted(panel.dates, groupbt.IS)
-        survivors = _select(passed, panel.dates[first:stop], args)
+        else:
+            survivors, passed_count, gpu_summary = _cpu_selection(
+                panel, variants, candidates, args, timing
+            )
         frozen = survivors[: args.validate_top]
         if frozen:
             calculate(
@@ -505,7 +623,7 @@ def run(args):
         job=args.job_id,
         timing=timing,
         total_sims=len(candidates),
-        passed_count=len(passed),
+        passed_count=passed_count,
         survivors=survivors,
         weights_only=not args.full,
         workers=args.workers,

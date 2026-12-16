@@ -12,7 +12,7 @@
 | `guide` | 研究纪律和常用口径 |
 | `status` | 快速数据、位置、任务和因子库总览 |
 | `alpha check` | 检查表达式和等价改写 |
-| `alpha sweep` | IS 模板批量筛选、可选 GPU 粗筛、CPU 精算、相关去重和冻结验证 |
+| `alpha sweep` | IS 模板批量筛选、可选 GPU 全量回测或粗筛、CPU 精算、相关去重和冻结验证 |
 | `alpha run` | 平台样本内和验证期回测，默认入库 |
 | `alpha test` | 完整面板的测试期，只许一次 |
 | `alpha import-views` | 导入既有测试期查看记录 |
@@ -108,6 +108,9 @@
 ```sh
 ashare alpha sweep --expr '-ts_std_dev(turnover,[5,20,60])' --expr 'ts_ir(returns,20)' --json
 ashare alpha sweep --file templates.txt --neutralize industry,cap+industry --decay 0,6,12 --max-corr 0.70 --json
+ashare alpha sweep --file templates.txt --gpu-full --json
+ashare alpha sweep --file templates.txt --gpu-full --cpu-verify 100 --top 20 --json
+ashare alpha sweep --file templates.txt --gpu-full --cpu-verify all --json
 printf '%s\n' 'rank(turnover)' | ashare alpha sweep --file - --workers 2 --threads 2 --json
 ```
 
@@ -122,18 +125,22 @@ printf '%s\n' 'rank(turnover)' | ashare alpha sweep --file - --workers 2 --threa
 | `--min-sharpe`、`--min-fitness`、`--min-sub-sharpe`、`--min-coverage` | 默认不设下限。子池取所有嵌套小池夏普的最小值，无子池为 null。覆盖率为窗口末日池内信号有限值占比。要求的指标缺失则不能通过 |
 | `--max-turnover`、`--max-corr`、`--top` | 日均换手上限默认 0.70。按 IS 夏普降序，同分保留输入顺序。可限制与已选各项的日盈亏绝对相关，按共同有效日计算，相关不可估时不入选。默认保留前 20 名 |
 | `--gpu` | 默认关闭。开启后用 MLX 做样本内粗筛，入围和需要复核的组合交给 CPU。设备不可用时退出 2，错误码 `gpu_unavailable` |
+| `--gpu-full` | 所有 IS 配置均使用 GPU 连续权重账本，包含停牌和买卖方向限制。默认不复核。与 `--gpu`、`--full` 和粗筛参数互斥 |
+| `--cpu-verify N`、`--cpu-verify all` | 仅用于 `--gpu-full`。用 CPU 对 GPU 过线且去相关后的前 N 组，或全部原始组合重新求值、回测并选拔 |
 | `--gpu-top K` | 限制 GPU 正常入围的组合数，K 为正整数。强制复核的组合另计。与最终输出数量 `--top` 分开设置 |
 | `--gpu-margin M` | 非负有限数，默认 0.25。只放宽粗筛门槛，CPU 仍按原阈值判断。此项和 `--gpu-top` 均要求 `--gpu` |
 | `--validate-top K` | 默认 0。冻结后才显式指定，最多追加前 K 名的验证期指标，不改变名单和次序 |
 | `--workers`、`--threads` | 回测并发上限 1–8，panelops 线程数 1–64，默认取平台 `parallel_budget()` 和 `ops_threads()`。大面板由引擎将并发进一步限制到 4 |
 
-先将字段和求值面板截到 IS 结束日前，再由 `Evaluator.evaluate_many` 复用子式。按面板大小分批，同一信号的所有配置共享同一数组，交给 `groupbt.run_many` 合并衰减和调仓变体、复用行情。所有批次合并筛选。IS 为 2016–2024，验证期为 2025，边界含起不含止。验证时只重新求值冻结名单，保留历史预热，独立起算。sweep 无 TEST 入口，不入因子库。
+CPU 路径将字段和求值面板截到 IS 结束日前，再由 `Evaluator.evaluate_many` 复用子式。按面板大小分批，同一信号的所有配置共享同一数组，交给 `groupbt.run_many` 合并衰减和调仓变体、复用行情。所有批次合并筛选。IS 为 2016–2024，验证期为 2025，边界含起不含止。验证时只重新求值冻结名单，保留历史预热，独立起算。sweep 无 TEST 入口，不入因子库。
 
 结果 `data.timing` 按秒报告求值、回测与总耗时，含显式验证。`total_sims` 是 IS 组合数，`passed_count` 是过门槛且夏普有效的数量，尚未相关去重和截取前 K 名。`survivors` 每行含展开后的 expr、配置、is、max_self_corr（首名为 null）和按需追加的 validation。指标含年化 return、sharpe、fitness（夏普乘以年化收益绝对值除以 max(换手, 0.125) 后的平方根）、turnover、maxdrawdown、margin（bp）、正收益年数 pos_years、有效年数 n_years、sub_sharpe、coverage。未扣交易成本，margin 低于 15 bp 时尤其需要检查真实成本。
 
 ### 选择精算范围
 
-不带 `--gpu` 时，CPU 精算所有去重后的表达式与配置组合。大批量探索可按[GPU 安装与测量说明](GPU_MINING.md)加装可选依赖。以下两个例子都要求本地已有 A 股面板。
+全量 GPU 安装方式及算子范围见 [GPU 说明](GPU_MINING.md)。`data.gpu.gpu_backtested` 是 GPU 实际回测数，`gpu_passed` 是 GPU 过线数，`cpu_rechecked` 是 CPU 复核数。开启复核后，`passed_count` 和 `survivors` 以 CPU 复核范围为准，`gpu.verification` 对照过线差异、主池和子池最大夏普误差、最终名单重合数与顺序。N 小于 `--top` 时最多输出 N 组。只复核 N 组无法找回 GPU 已淘汰的组合。验证期只对显式冻结的前 K 组使用 CPU。
+
+不带 `--gpu` 或 `--gpu-full` 时，CPU 精算所有去重后的表达式与配置组合。大批量探索可按[GPU 安装与测量说明](GPU_MINING.md)加装可选依赖。以下两个例子都要求本地已有 A 股面板。
 
 ```sh
 # 只按门槛初筛，通过放宽门槛的组合全部复核

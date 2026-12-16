@@ -97,6 +97,10 @@ This example evaluates 36 combinations across three windows, two neutralisation 
 
 By default `sweep` screens in-sample data only (2016–2024), using continuous-weight returns before costs. It leaves the factor library unchanged. Once the shortlist is frozen, `--validate-top K` adds 2025 validation results. The separate `alpha test` command reserves the test period (2026 onwards) once per canonical expression. See [portfolio backtesting](docs/PLATFORM.md#策略回测) for execution and costs.
 
+### Full GPU weight backtests
+
+After installing the optional dependencies below, run `.venv/bin/ashare alpha sweep --file templates.txt --gpu-full --json` to backtest every in-sample configuration in float32, including trade restrictions and nested universes. CPU verification is optional. Add `--cpu-verify 100` to recompute the first 100 GPU selections or `--cpu-verify all` to recompute every configuration. When enabled, CPU results determine the final list and metrics. See [accuracy and timings](docs/perf_log.d/gpu-full-sweep.md).
+
 ### Optional GPU screening
 
 Prepare a UTF-8 file called `templates.txt` with one template per line. The sync command adds GPU support to the development environment and retains installed extras.
@@ -108,7 +112,7 @@ uv sync --all-packages --group dev --group ml --extra platform --extra gpu --ine
   --gpu --gpu-top 60 --top 20 --json
 ```
 
-The GPU estimates returns in float32 using ideal weights without price limits or suspensions. `--gpu-top` caps the regular shortlist. Unsupported expressions and numerical exceptions go to the CPU in addition to that cap. The CPU recomputes final metrics in float64 with trading constraints. `--top` caps the returned list. **Screening can miss candidates.** Omit `--gpu` and all `--gpu-*` options to evaluate every combination on the CPU.
+The GPU estimates returns in float32 using ideal weights without price limits or suspensions. `--gpu-top` caps the regular shortlist. Unsupported expressions and numerical exceptions go to the CPU in addition to that cap. The CPU recomputes final metrics in float64 with trading constraints. `--top` caps the returned list. **Screening can miss candidates.** Omit `--gpu`, all `--gpu-*` options and `--cpu-verify` to evaluate every combination on the CPU.
 
 ### Measured performance
 
