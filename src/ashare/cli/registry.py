@@ -168,6 +168,20 @@ COMMANDS = [
                 help="批量回测并发上限 1–8，默认 parallel_budget()",
             ),
             arg("--threads", type=int, help="panelops 线程数 1–64，默认 ops_threads()"),
+            flag(
+                "--gpu",
+                "启用 GPU（MLX）一级粗筛再由 CPU/Rust 精确复核，默认关闭",
+            ),
+            arg(
+                "--gpu-top",
+                type=int,
+                help="GPU 一级最多放行给精算的候选数（仅 --gpu 时生效）",
+            ),
+            arg(
+                "--gpu-margin",
+                type=float,
+                help="GPU 一级夏普安全边际，默认 0.25（仅 --gpu 时生效）",
+            ),
         ),
         heavy=True,
     ),

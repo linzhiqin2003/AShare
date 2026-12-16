@@ -43,6 +43,25 @@ tab 身份由浏览器保存并幂等恢复，数量不受进程预算限制；�
 相邻快照续持不增加区间数，最后一段只统计到窗口末尾。内核只返回累计天数和区间个数，
 均值仍由平台以整数相除得到。
 
+`ashare alpha sweep` 增加可选的 GPU 两级漏斗（`--gpu`，默认关闭；详见 `docs/GPU_MINING.md`）：
+
+- 默认关闭 `--gpu` 且不加载 MLX，计算路径、结果逐位口径与 JSON 契约快照保持不变；CPU 精算
+  仍从完整截断面板求值，避免滚动累加器（如 `ts_std`、`ts_decay_linear`）因起始行变化产生
+  1-ULP 漂移。
+- 显式启用 `--gpu` 时复用 `ashare.factor.mining.gpu` 的 `MLXBackend`（Metal / CUDA，无 GPU
+  时报错不静默退回 CPU；共享 WLMS 基数排序 `cs_rank`、`upload_panels` 与 O(1) 滑动窗口内核）。
+  一级仅在 IS 窗口及本批表达式所需最大 `lookback` 预热行上以 float32 批量求值（并扩展比较、
+  逻辑、`where`、`is_nan`、`fill_nan`、`sqrt`、`power`、`signed_power`、`cs_scale`、变长
+  `ts_sum`、`ts_count`、`ts_sumif`、`ts_cov`），经超融合 `neut_pool_norm` 与零栈溢出展开
+  `weight_backtest` 执行与 `groupbt` 同口径的全市场中性化、抽池归一化、固定分母线性衰减与调仓
+  步长，按无交易限制理想权重书计算粗筛指标与日盈亏相关预筛，按安全边际 `--gpu-margin`（默认
+  0.25）与上限 `--gpu-top` 放行候选；GPU 不支持、超出 float32 安全范围或给出非有限指标的候选
+  一律放行。二级仅对放行候选跑现有 Rust float64 `groupbt`（含 A 股涨跌停与停牌冻结），并通过
+  上下文管理器 `groupbt.SharedCache`（`run_many(..., _shared=...)`）跨分批与流式块安全复用只读
+  市场状态及 512 MiB 预算内 `with_prices` 价格/暴露块（不保留单批因子或向量，IS 结束后立即释放，
+  0-ULP 逐位一致）；所有最终指标、排序、相关性去重与验证期检验全部来自 Rust 精算，与纯 CPU 路径
+  逐位一致，不混入任何 float32 数字。
+
 ## 1. 目标
 
 个人做 A 股日频/周频、纯多头的选股研究：因子挖掘与检验、多因子合成、组合回测，之后接模拟盘和实盘。
