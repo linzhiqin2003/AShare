@@ -1,4 +1,4 @@
-"""让最后一个检查点写失败，缓存关闭后继续持有对象，检查异常与快照副本。"""
+"""让检查点发布或前缀索引写入和关闭失败，缓存关闭后检查异常与数组。"""
 
 import errno
 import gc
@@ -14,6 +14,8 @@ import tracemalloc
 import weakref
 from pathlib import Path
 from unittest.mock import patch
+
+import numpy as np
 
 from ashare.risk import cache as storage
 from ashare.risk.cache import ModelCache
@@ -55,8 +57,64 @@ def failed(cache, panel, refs, expected):
     assert not list(cache.directory.glob("*.tmp"))
 
 
-def measure(folder, fail):
-    panel = source(8, 5500)
+def nested(cache, refs, expected, digest):
+    """前缀索引写到中途报错，ZIP 收尾继续失败，底层流关闭时再报错。"""
+    original = Path.open
+
+    class Full:
+        def __init__(self, file):
+            self.file = file
+
+        def __getattr__(self, key):
+            return getattr(self.file, key)
+
+        def write(self, data):
+            if self.file.tell() > 256:
+                raise OSError(errno.ENOSPC, "write")
+            return self.file.write(data)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+            raise expected
+
+    def open_file(path, *args, **kwargs):
+        stream = original(path, *args, **kwargs)
+        if path.parent == cache.directory and path.suffix == ".tmp":
+            return Full(stream)
+        return stream
+
+    rows, prefixes = (np.full((65_536, 32), n, np.uint8) for n in (1, 2))
+    refs.extend((a.nbytes, weakref.ref(a)) for a in (rows, prefixes))
+    with patch.object(Path, "open", open_file):
+        cache.save_index(rows, prefixes)
+        del rows, prefixes
+        for action in (cache.flush, cache.close, cache.flush):
+            try:
+                action()
+            except RuntimeError as exc:
+                assert exc.__cause__ is expected
+                assert str(exc) == "风险模型缓存写入失败"
+            else:
+                raise AssertionError("索引写入故障未传递给调用方")
+    assert not list(cache.directory.iterdir())
+    assert cache._writer is None
+    error = expected
+    messages = []
+    while error is not None:
+        assert isinstance(error, OSError) and error.errno == errno.ENOSPC
+        messages.append(error.strerror)
+        error = error.__context__
+    assert (
+        messages[0] == "disk full" and messages[1:] and set(messages[1:]) == {"write"}
+    )
+    digest.update(json.dumps(messages).encode())
+
+
+def measure(folder, mode):
+    panel = None if mode == "nested" else source(8, 5500)
     digest = hashlib.sha256()
     held = []
     for traced in (False, True):
@@ -67,7 +125,10 @@ def measure(folder, fail):
         if traced:
             tracemalloc.start()
         start, cpu = time.perf_counter_ns(), time.process_time_ns()
-        if fail:
+        if mode == "nested":
+            nested(cache, refs, error, digest)
+            models = []
+        elif mode == "disk_full":
             failed(cache, panel, refs, error)
             models = []
         else:
@@ -94,7 +155,7 @@ def measure(folder, fail):
     assert held[0] == held[1]
     n, live, size = held[0]
     return dict(
-        name="disk_full" if fail else "normal",
+        name=mode,
         cpu_ms=cpu_ms,
         ms=ms,
         rss_bytes=rss if sys.platform == "darwin" else rss * 1024,
@@ -110,4 +171,5 @@ def measure(folder, fail):
 if __name__ == "__main__":
     Path("tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir="tmp") as tmp:
-        print(json.dumps([measure(Path(tmp) / str(v), v) for v in (True, False)]))
+        cases = ("disk_full", "normal", "nested")
+        print(json.dumps([measure(Path(tmp) / mode, mode) for mode in cases]))

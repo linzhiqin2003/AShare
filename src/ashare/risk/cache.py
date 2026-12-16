@@ -91,17 +91,23 @@ def _write_index(stream, payload):
 
 
 def _release_write_frames():
-    # 保留原异常和栈位置，只清理这次写入中已返回的调用。
-    # 重用异常可能附有之前的回溯，不能跨过本次调用边界。
-    tb = sys.exc_info()[2]
-    # 等待线程可能已经拿到并重新抛出了这个异常。
-    if tb is None or tb.tb_frame is not sys._getframe(1):
-        return
-    while (child := tb.tb_next) is not None:
-        if child.tb_frame.f_back is not tb.tb_frame:
+    # 只清理本次后台写入的已返回帧。出错后关闭流或清理临时文件也可能失败，
+    # 此时内层异常只从共同的调用帧开始记录。保留调用者重用的旧回溯。
+    frames = {sys._getframe(1)}
+    seen = set()
+    error = sys.exception()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        tb = error.__traceback__
+        if tb is None or tb.tb_frame not in frames:
             break
-        child.tb_frame.clear()
-        tb = child
+        while (child := tb.tb_next) is not None:
+            if child.tb_frame.f_back is not tb.tb_frame:
+                break
+            frames.add(child.tb_frame)
+            child.tb_frame.clear()
+            tb = child
+        error = error.__context__
 
 
 class _Writer:

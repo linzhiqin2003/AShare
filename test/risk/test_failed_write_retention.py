@@ -141,3 +141,36 @@ def test_restricted_frame_access_preserves_the_write_error(
     assert caught.value.__cause__ is failure
     assert attempted == [True]
     assert cache._writer is None
+
+
+def test_index_write_and_cleanup_failures_release_nested_inputs(tmp_path, monkeypatch):
+    cache = ModelCache(tmp_path)
+    member_error, write_error, cleanup_error = (_prior_failure() for _ in range(3))
+    origins = [err.__traceback__ for err in (member_error, write_error, cleanup_error)]
+    unlink = type(tmp_path).unlink
+
+    def member(array):
+        raise member_error
+
+    def write(stream, **arrays):
+        try:
+            member(arrays["rows"])
+        finally:
+            raise write_error
+
+    def fail(path, *, missing_ok=False):
+        unlink(path, missing_ok=missing_ok)
+        if path.parent == tmp_path and path.suffix == ".tmp":
+            raise cleanup_error
+
+    monkeypatch.setattr(cache_module.np, "savez", write)
+    monkeypatch.setattr(type(tmp_path), "unlink", fail)
+    rows, prefixes = (np.full((256, 32), n, np.uint8) for n in (1, 2))
+    references = [weakref.ref(rows), weakref.ref(prefixes)]
+    cache.save_index(rows, prefixes)
+    del rows, prefixes
+    _check_failure(cache, cleanup_error, references, origins[-1])
+    assert cleanup_error.__context__ is write_error
+    assert write_error.__context__ is member_error
+    assert all(tb.tb_frame.f_locals["note"] == "保留原异常的已有回溯" for tb in origins)
+    assert not list(tmp_path.iterdir())
