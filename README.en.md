@@ -1,180 +1,169 @@
 # AShare
 
-A research framework for China A-share equities. Backtesting, factor operators, risk models, portfolio optimisation and paper trading run on Rust kernels behind plain NumPy arrays, with the exchange rules (T+1, price limits, suspensions, board lots, dividends and splits, delisting) built in.
+[中文](README.md) · [CLI](docs/CLI.md) · [Research platform](docs/PLATFORM.md) · [Performance log](docs/PERF_LOG.md) · [Changelog](CHANGELOG.md)
 
-The research layer runs from data to report: a data store for stocks, funds, convertible bonds and domestic futures; factor expressions and factor mining; machine learning; event studies; a risk model and portfolio optimisation; asset allocation; attribution and capacity. The backtest engine also ships Hong Kong and US rule profiles and a standalone futures backtest.
+AShare is a quantitative research framework for Chinese A-shares. Define factors and strategies in Python, then use Rust kernels for panel operations, portfolio backtests and paper trading. Start with a single expression, screen variations locally, inspect group returns and test a portfolio under trading constraints and costs.
 
-[中文](README.md)
+- **Factor research.** Built-in implementations of Alpha158, Alpha101 and GTJA 191 support research with rank IC, long–short groups, continuous weights, rolling model training and multiple testing.
+- **Execution.** A-share rules cover T+1, price limits, suspensions, board lots, minimum commissions, dividends, splits, dividend tax, delistings and unfilled orders. Backtesting and paper trading share fee and order-size rules in [`tradecore`](crates/tradecore/).
+- **Batch screening.** By default, the CPU evaluates every combination. An optional first pass uses MLX on Apple Metal or NVIDIA CUDA to select candidates for CPU evaluation.
 
-Every number below comes from a record in this repository and can be re-run. The machine is an Apple M5 Pro laptop.
-
-## Why this one
-
-### A full-market backtest in milliseconds
-
-![Backtest wall time by engine](docs/assets/backtest-engines.en.svg)
-
-4,000 trading days × 5,500 stocks, about 100 holdings, proportional commission. Each engine receives the same inputs; daily NAV agrees within 1e-9 unless marked.
-
-| Engine | Monthly rebalance | With board lots and cash scaling | Daily rebalance |
-|---|---:|---:|---:|
-| **panelbt** (this repo) | **2.7 ms** | **2.5 ms** | **27.6 ms** |
-| NumPy, hand-written day loop, sparse holdings | 9.0 ms | 8.0 ms | 80.7 ms |
-| NumPy, hand-written day loop, full cross-section | 14.5 ms | 14.2 ms | 191 ms |
-| vectorbt (Numba) | 1.20 s | 0.99 s | 2.82 s |
-| vectorbt (Rust engine) | 1.29 s | — | 1.70 s |
-| bt | 7.4 s ¹ | 3.6 s | 44.8 s ¹ |
-| backtrader | 331 s | 278 s | 336 s |
-
-¹ fees approximated by the engine's allocation model. — means the engine could not run that scenario.
-
-- `panelbt` checks every input cell by default (non-finite prices, inconsistent masks, bad targets). The hand-written NumPy loops above check nothing. With the same checks on both sides, a full run is 8.0 ms against 14.8 ms.
-- Peak memory in the first scenario, including about 0.45 GB of input panels: `panelbt` 0.46 GB, bt 2.6 GB, backtrader 2.9 GB, vectorbt 6.6–8.2 GB.
-- The complete A-share rule set (price limits, suspensions, T+1, minimum commission, dividends and splits with tax, delisting, unfilled orders carried forward) runs in about 1.7 ms on the same panel, or 3.5 ms with an index-futures hedge leg. The third-party engines above cannot express that rule set, so there is no like-for-like number for it.
-
-### Factor operators faster than bottleneck, single-threaded
-
-68 time-series, cross-sectional and element-wise operators on a 4,000 × 5,500 panel (window 20, 5% missing). Milliseconds, lower is better; bold marks the fastest single-threaded result and the fastest overall.
-
-| Operator | panelops, 1 thread | panelops, all cores | bottleneck | NumPy | Polars, all cores | pandas |
-|---|---:|---:|---:|---:|---:|---:|
-| `ts_rank` | **119** | **19** | 1,221 | 906 | 320 | 2,472 |
-| `ts_min` | **80** | **15** | 174 | 415 | 116 | 353 |
-| `ts_std` | 80 | **16** | **76** | 457 | 113 | 307 |
-| `ts_corr` | **339** | **40** | 524 | 703 | 298 | 456 |
-| `ts_median` | **467** | **61** | 558 | 2,930 | 297 | 2,456 |
-| `cs_rank` | **265** | **27** | 891 | 1,135 | 296 | 1,250 |
-| `cs_neutralize` | **312** | **46** | — | 3,396 | — | — |
-| `rank_ic` | **517** | **56** | 1,846 | 2,381 | 645 | 2,878 |
-
-- On one thread `panelops` is the fastest of NumPy, bottleneck and single-threaded Polars for 67 of the 68 operators, and within 10% for the last one.
-- With default threads it beats every library's default configuration on all 68.
-- Rolling sums, means and variances are checked against an exact rational-arithmetic reference; the precision safeguards cost a few percent and are not removed for speed.
-
-### A whole research run in about a minute
-
-![End-to-end research run before and after the optimisation round](docs/assets/research-run.en.svg)
-
-One run on real data (4,824 trading days × 5,923 stocks): evaluate 95 factors and their rank ICs, test the best one, rebuild a full-history fundamental risk model, optimise 61 month-end portfolios against it, and backtest the result under the full A-share rules.
-
-| | Total | 95 factors | Rank IC | Risk model | 61 optimisations |
-|---|---:|---:|---:|---:|---:|
-| Before the optimisation round | 189.6 s | 8.3 | 2.9 | 168.1 | 7.0 |
-| After, same calls | 75.9 s | 5.2 | 3.0 | 59.3 | 6.9 |
-| After, batch and parallel entry points | 66.5 s | 3.9 | 2.1 | 58.3 | 1.1 |
-
-The round changed 13 things, one commit each, and none of them was allowed to change results:
-
-- 10 are bitwise identical to the code they replace. With the risk model's incremental specific-risk update switched off, the whole run reproduces the earlier output bit for bit.
-- The incremental specific-risk update is the one change with a tolerance: 1e-12 relative to the from-scratch computation, measured at 1.5e-14 and checked against a 50-digit reference.
-- Solving independent periods in parallel reaches equally optimal but not bitwise-equal weights, so it is opt-in and the default stays serial. That is the only difference between the last two rows' results.
-- One attempt brought no measurable gain and was withdrawn; it is recorded next to the ones that worked.
-
-### Where it is not faster
-
-- 1,000 small backtests (1,000 days × 100 stocks, 15 threads): `panelbt` 56 ms, a whole-block NumPy approximation 53 ms. The Rust kernel pays off at full-market size and with real trading rules, not on small panels.
-- A simplified futures-hedge task: hand-written NumPy 0.56 ms, `panelbt` 1.0 ms.
-- `ts_std` on one thread is 6% behind bottleneck.
-- Risk-model cross-sectional regression on one thread: a NumPy Gram solve takes 3.0 s, the Rust kernel 5.0 s. Rust wins with threads (0.64 s on 15).
-- A single portfolio solve is the same Clarabel solver whichever way it is called; the kernel adds nothing there.
-
-### How the numbers are kept honest
-
-- The backtest kernel is cross-checked against a structurally independent pure-Python reference and an independent ledger on tens of thousands of random scenarios.
-- Corporate actions in the data layer are reconciled against exchange adjustment factors over the whole history: 53,487 events, 0 failures.
-- Each piece of work was reviewed by an independent pass that tried to break it (copies, adversarial inputs, mutation checks), and the findings were fixed before merging.
-
-## What is inside
-
-| Package | What it does |
-|---|---|
-| [`panelbt`](packages/panelbt/) | Daily portfolio backtest kernel: target weights or shares in, NAV, trades and diagnostics out. Market-agnostic, with rule profiles for A-shares, Hong Kong (direct and Stock Connect) and the US, and a standalone futures backtest (per-contract fees, margin, price limits and rolls). |
-| [`panelops`](packages/panelops/) | Panel operators for factor research and factor tests (IC, group returns, turnover). The rolling-sum family can sum each window exactly (`exact=True`). |
-| [`portopt`](packages/portopt/) | Risk-model kernels and conic solver bindings. |
-| [`paperbroker`](packages/paperbroker/) | Deterministic paper-trading engine: orders, matching, accounts, settlement. |
-| [`src/ashare`](src/ashare/) | The research layer, see the next table. |
-
-The four packages depend only on NumPy and do not import `ashare`. Design notes are in [docs/DESIGN.md](docs/DESIGN.md) (Chinese).
-
-Modules of the research layer (the linked notes are in Chinese):
-
-| Module | What it does | Notes |
-|---|---|---|
-| `ashare.data` | Tushare data store and point-in-time panels: A-shares (corporate actions reconciled against adjustment factors), domestic futures (contract tables, settlement parameters, continuous contracts), funds and convertible bonds; Databento and Bloomberg adapters for foreign futures (not verified with a live account) | [data](docs/DATA_NOTES.md) · [futures](docs/FUTURES_DATA.md) · [funds and convertibles](docs/FUND_CB_DATA.md) · [foreign futures](docs/FOREIGN_FUTURES.md) · [bring your own data](docs/DATA_SPEC.md) (Chinese) |
-| `ashare.factor` | Factor expressions, evaluation and cache, factor registration and loading; single-factor evaluation; expression search (enumeration, random, evolutionary) with a trial ledger, a hold-out segment and multiple-testing corrections (deflated Sharpe, Holm, BH, probability of backtest overfitting) | [mining](docs/MINING_NOTES.md) |
-| `ashare.ml` | Sample construction without look-ahead, rolling training, linear models and LightGBM (optional dependency), predictions as factors, trial records | [ML](docs/ML_NOTES.md) |
-| `ashare.events` | Event tables to target holdings; event studies (cumulative abnormal returns around announcements) | [events](docs/EVENTS_NOTES.md) |
-| `ashare.risk`, `ashare.portfolio` | Fundamental risk model (style and industry factors, factor covariance, specific risk); conic portfolio optimisation | [risk](docs/RISK_NOTES.md) |
-| `ashare.allocation` | Asset allocation: risk parity, volatility targeting | [allocation](docs/ALLOCATION_NOTES.md) |
-| `ashare.backtest` | Signal-day to execution-day shift, markets built from panels, historical fee schedules; entry point for futures backtests | [futures backtest](docs/FUTURES_BACKTEST.md) |
-| `ashare.analysis` | Return and risk attribution (size, industry, style, selection), Brinson attribution, capacity estimates from an impact-cost model | [attribution](docs/ANALYSIS_NOTES.md) |
-| `ashare.report` | Backtest reports: self-contained HTML, plus text and command-line output for terminals and AI agents | [report](docs/REPORT_NOTES.md) |
-| `ashare.paper` | Paper trading: live quote recording, scheduling, strategy hookup | [paper](docs/PAPER_NOTES.md) |
-
-The factor formula library is not in this repository: it holds the mechanism (expressions, operators, registration and loading) and a few example factors.
+![AShare architecture and results](docs/assets/architecture.png)
 
 ## Quick start
 
-Requirements: Python 3.13, [uv](https://docs.astral.sh/uv/), a stable Rust toolchain.
+Use Python 3.13, [uv](https://docs.astral.sh/uv/) and the [pinned Rust toolchain](rust-toolchain.toml). Run these commands from the repository root. No market data or credentials are needed.
 
 ```bash
-make dev      # build the Rust extensions into the workspace environment
-make check    # lint and the full test suite
+make dev
+.venv/bin/ashare help --json
+.venv/bin/ashare alpha check '-ts_std(turnover,[5,20,60])' --json
 ```
 
-Run `.venv/bin/ashare help --json` to explore the [research CLI](docs/CLI.md). Use `alpha sweep` for in-sample template screening, then validate a frozen shortlist. Run `make install-cli` to install the user-level launcher.
-
-A backtest:
+`alpha check` lists the expressions, fields and history needed for each of the three windows. Run this three-day backtest with `.venv/bin/python` to produce a self-contained HTML report.
 
 ```python
 import numpy as np
 import panelbt as bt
+from ashare.report import tearsheet
 
-prices = np.array([[10.0, 20.0], [11.0, 19.0], [12.0, 21.0]])
+prices = np.array([[10., 20.], [11., 19.], [12., 21.]])
 market = bt.Market(prices, prices, prices > 0, prices > 0)
-targets = bt.Targets.from_dense([[0.5, 0.5], [np.nan, np.nan], [0, 0]])
+targets = bt.Targets.from_dense([[0.5, 0.5], [np.nan, np.nan], [0., 0.]])
 costs = bt.Costs(commission_rate=0, commission_min=0,
                  fee_rate_buy=0, fee_rate_sell=0, slippage=0)
-config = bt.Config(initial_cash=1000, min_qty=0, qty_step=0)
-bt.run(market, targets, costs, config).nav      # [1.0, 1.025, 1.125]
+config = bt.Config(initial_cash=1000, min_qty=0, qty_step=0, record_trades=True)
+result = bt.run(market, targets, costs, config)
+print(result.nav)  # [1.    1.025 1.125]
+
+dates = ["20240102", "20240103", "20240104"]
+symbols = ["A", "B"]
+report = tearsheet(result, market, targets, dates, symbols)
+report.save("report.html")
 ```
 
-A factor and its rank IC:
+This example allows fractional shares and charges no fees. Buy equal weights on the first row, hold on the all-`NaN` row and liquidate on the last. `panelbt` executes targets on the supplied row. When a closing signal should trade the next day, align it once with `ashare.backtest.execution_targets`.
+
+### Load public factors
+
+```python
+from ashare.factor.formula import load_registry
+
+for name in ("alpha158", "alpha101", "gtja191"):
+    registry = load_registry(name)
+    print(name, len(registry), registry.names()[0])
+```
+
+| Factor set | Registered | Verification |
+|---|---:|---|
+| Qlib Alpha158 | 158 | [Conversion and checks](docs/factors/ALPHA158_VERIFY.md) |
+| WorldQuant Alpha101 | 101 | [Formula checks](docs/factors/VERIFY_alpha101.md) |
+| GTJA 191 | 186 | [Checks](docs/factors/VERIFY_gtja191.md) · [Five exclusions](docs/factors/CONVENTIONS.md) |
+
+See [implementation conventions](docs/factors/CONVENTIONS.md), [sources and licences](docs/factors/sources/README.md) and the [single-factor notebook](docs/notebooks/single_factor_check.ipynb). Locally mined factors and experiment ledgers stay outside version control. Most detailed guides are in Chinese.
+
+<details>
+<summary>Compute momentum and next-day rank IC on synthetic prices</summary>
+
+Rows are trading days and columns are securities. The 20-day mean uses returns available by the end of each day. Next-day returns are used only as evaluation labels.
 
 ```python
 import numpy as np
 import panelops
 
 rng = np.random.default_rng(0)
-close = 10 * np.exp(np.cumsum(rng.normal(0, 0.02, (500, 300)), axis=0))  # days × stocks
+close = 10 * np.exp(np.cumsum(rng.normal(0, 0.02, (500, 300)), axis=0))
 ret = close[1:] / close[:-1] - 1
 momentum = panelops.cs_rank(panelops.ts_mean(ret, window=20))
-forward = np.vstack([ret[1:], np.full((1, 300), np.nan)])                # next-day return
-ic = panelops.rank_ic(momentum, forward)                                 # one value per day
+forward = np.vstack([ret[1:], np.full((1, 300), np.nan)])
+ic = panelops.rank_ic(momentum, forward)
+print(np.isfinite(ic).sum())  # 479
 ```
 
-A report after a backtest (a self-contained HTML file that opens offline and prints to A4; needs `Config(record_trades=True)`; the page is in Chinese):
+</details>
 
-```python
-import ashare.data, ashare.report
+## Screen templates on your data
 
-ashare.report.tearsheet(result, market, targets, dates, symbols,
-                        data=ashare.data.open(), benchmark="000300.SH",
-                        benchmark_kind="price").save("report.html")
+Market data is distributed separately by its providers. The default data root is `data/`. Set `ASHARE_DATA_DIR` to use an existing root. To build an A-share panel from [Tushare](https://tushare.pro), set `TUSHARE_TOKEN` in the environment, run `.venv/bin/ashare data sync`, then `.venv/bin/ashare data build-panel`. See [data locations](docs/DATA_LOCATIONS.md) and the [data package specification](docs/DATA_SPEC.md).
+
+This example evaluates 36 combinations across three windows, two neutralisation methods, three decay settings and two rebalance intervals. TOP1800 includes a nested TOP800 check, which does not double the count.
+
+```bash
+.venv/bin/ashare status --json
+.venv/bin/ashare alpha sweep --expr '-ts_std(turnover,[5,20,60])' \
+  --universe TOP1800 --neutralize industry,cap+industry \
+  --decay 0,6,12 --rebalance 1,5 --max-corr 0.70 --json
 ```
 
-For terminals and AI agents, `print(ts)` prints a one-screen plain-text summary; after `ts.save_json("report.json")`, `python -m ashare.report show report.json --section yearly --lang en` shows any section with JSON-key headers. Metric definitions are in [docs/REPORT_NOTES.md](docs/REPORT_NOTES.md) (Chinese).
+By default `sweep` screens in-sample data only (2016–2024), using continuous-weight returns before costs. It leaves the factor library unchanged. Once the shortlist is frozen, `--validate-top K` adds 2025 validation results. The separate `alpha test` command reserves the test period (2026 onwards) once per canonical expression. See [portfolio backtesting](docs/PLATFORM.md#策略回测) for execution and costs.
 
-Targets execute on the row they are given: the engine never shifts signals. Aligning signal dates with execution dates is done once, in `ashare` (`ashare.backtest.execution_targets`).
+### Optional GPU screening
 
-## Data
+Prepare a UTF-8 file called `templates.txt` with one template per line. The sync command adds GPU support to the development environment and retains installed extras.
 
-No market data is included. The data layer downloads from [Tushare](https://tushare.pro) with your own token, read from the `TUSHARE_TOKEN` environment variable, and stores everything under `data/`, which is not tracked. Tushare data is subject to Tushare's terms and is not redistributed here. Foreign futures (WTI, Brent and others) are not available from Tushare and need your own Databento or Bloomberg account.
+```bash
+uv sync --all-packages --group dev --group ml --extra platform --extra gpu --inexact
+.venv/bin/ashare alpha sweep --file templates.txt --rebalance 1,5 \
+  --min-sharpe 0.5 --max-turnover 0.5 --min-coverage 0.8 --max-corr 0.70 \
+  --gpu --gpu-top 60 --top 20 --json
+```
 
-## Status
+The GPU estimates returns in float32 using ideal weights without price limits or suspensions. `--gpu-top` caps the regular shortlist. Unsupported expressions and numerical exceptions go to the CPU in addition to that cap. The CPU recomputes final metrics in float64 with trading constraints. `--top` caps the returned list. **Screening can miss candidates.** Omit `--gpu` and all `--gpu-*` options to evaluate every combination on the CPU.
 
-Early and moving fast: interfaces may change, and nothing has been published to PyPI yet. Daily frequency only; nothing below the minute level. This is research software. It does not place real orders, and nothing in it is investment advice. The roadmap is in [docs/ROADMAP.md](docs/ROADMAP.md) (Chinese).
+### Measured performance
 
-## License
+Apple M5 Pro, 24 GiB unified memory, MLX 0.32.4. The A-share sample covers 2,187 trading days and 5,929 securities. The runs used the thresholds above and `--gpu-top 60`. Total wall time includes startup, screening, CPU evaluation, deduplication and output.
 
-[Apache-2.0](LICENSE).
+| Templates | Expressions | Input combinations | GPU stage | CPU evaluations | Total wall time |
+|---:|---:|---:|---:|---:|---:|
+| 32 | 250 | 3,000 | 5.07 s | 60 | 17.77 s |
+| 125 | 1,000 | 12,000 | 13.97 s | 132 | 35.87 s |
+| 1,000 | 2,000 | 24,000 | 24.39 s | 84 | 47.55 s |
+
+The first two rows are medians of three runs each. The last row is a single run. Numerical range checks sent an additional 72 combinations to the CPU in the 12,000 case and 24 in the 24,000 case. See [GPU measurements and recall](docs/GPU_MINING.md#批量模板测速).
+
+A separate `panelbt` benchmark used 4,000 days, 5,500 stocks, about 100 holdings and proportional commission only. Rebalancing every 21 days took 2.70 ms and daily rebalancing took 27.60 ms, excluding input preparation. See [engine comparisons](docs/BENCHMARKS.md), [operator benchmarks](docs/PANELOPS_BENCHMARKS.md) and [RQAlpha reconciliation](docs/RECON_RQALPHA.md).
+
+![Historical benchmark for rebalancing every 21 days, log time scale](docs/assets/backtest-engines.en.svg)
+
+| Engine | Monthly rebalance | With board lots & cash scaling | Daily rebalance |
+|---|---:|---:|---:|
+| **panelbt** (this repo) | **2.7 ms** | **2.5 ms** | **27.6 ms** |
+| Hand-written NumPy, sparse holdings | 9.0 ms | 8.0 ms | 80.7 ms |
+| vectorbt (Numba / Rust) | 1.20 s / 1.29 s | 0.99 s / — | 2.82 s / 1.70 s |
+| bt / backtrader | 7.4 s / 331 s | 3.6 s / 278 s | 44.8 s / 336 s |
+
+- The complete A-share rule set (price limits, suspensions, T+1, minimum commission, dividends/splits with tax, delisting, unfilled order carry-forward) runs in ~**1.7 ms** on the same panel (~**3.5 ms** with an index-futures hedge); peak memory is `0.46 GB` vs `2.6 GB` (bt), `2.9 GB` (backtrader) and `6.6–8.2 GB` (vectorbt).
+- **Factor operators (`panelops`)**: across 68 operators on a 4,000 × 5,500 panel (window 20, 5% missing), single-threaded `panelops` beats NumPy, bottleneck and single-threaded Polars on 67/68 ops, and default multi-threaded beats all libraries on all 68 (`ts_rank` 19 ms, `cs_rank` 27 ms, `rank_ic` 56 ms vs Polars 320 / 296 / 645 ms).
+- **End-to-end research & verification**: evaluating 95 factors + rank IC + full-history fundamental risk model + 61 month-end portfolio solves + full A-share backtest on 4,824 × 5,923 real data runs in **`66.5 s`** (down from `189.6 s`); corporate actions reconcile against exchange adjustment factors across **53,487 events with 0 failures**.
+
+![End-to-end research run before and after the optimisation round](docs/assets/research-run.en.svg)
+
+## Guides by task
+
+| Task | Where to start |
+|---|---|
+| Work in a browser | With Node.js 22.12+ and npm, run `make web` and `.venv/bin/ashare platform serve`. Open [127.0.0.1:8765](http://127.0.0.1:8765). See the [platform guide](docs/PLATFORM.md) |
+| Test and discover factors | [Group backtests](docs/GROUP_BACKTEST.md) · [Mining](docs/MINING_NOTES.md) · [LLM search](docs/LLM_MINING.md) · [Machine learning](docs/ML_NOTES.md) |
+| Build and analyse portfolios | [Risk and optimisation](docs/RISK_NOTES.md) · [Allocation](docs/ALLOCATION_NOTES.md) · [Events](docs/EVENTS_NOTES.md) · [Attribution and capacity](docs/ANALYSIS_NOTES.md) · [Reports](docs/REPORT_NOTES.md) |
+| Use other markets | [Hong Kong and US equities](docs/HKUS_DATA.md) · [Funds and convertible bonds](docs/FUND_CB_DATA.md) · [Convertible backtests](docs/CB_BACKTEST.md) · [Futures](docs/FUTURES_BACKTEST.md) · [Overseas futures](docs/FOREIGN_FUTURES.md) |
+| Study crypto markets | [Spot and perpetuals](docs/CRYPTO_BACKTEST.md) · [Minute bars](docs/CRYPTO_MINUTE.md) · [Five-minute BTC research](docs/CRYPTO_5M_PREDICTION.md) |
+| Connect and sync data | [Futures data](docs/FUTURES_DATA.md) · [Shared data sync](docs/OSS_SYNC.md) · [Data verification](docs/DATA_NOTES.md) |
+| Run paper trading | [Daily operations and reconciliation](docs/PAPER_OPS.md) · [Broker, feed and hook plugins](docs/BROKER_PLUGINS.md). The built-in broker simulates trades. External adapters default to `dry_run=True` |
+
+## Development and testing
+
+The [research layer](src/ashare/) calls four independent native extension packages. NumPy is their only Python runtime dependency.
+
+| Package | Purpose |
+|---|---|
+| [panelbt](packages/panelbt/) | Portfolio, futures and event-driven backtests, batch summaries and step-by-step simulation |
+| [panelops](packages/panelops/) | Time-series and cross-sectional operators, IC and turnover |
+| [portopt](packages/portopt/) | Risk model calculations and conic optimisation |
+| [paperbroker](packages/paperbroker/) | Simulated orders, matching, accounts and settlement |
+
+Rerun `make dev` after editing Rust. `make check` runs Python and Rust checks and tests. Run `make web-check` separately for the frontend. `make install-cli` installs the launcher in your user directory.
+
+[Design](docs/DESIGN.md) · [Testing](docs/TESTING.md) · [Roadmap](docs/ROADMAP.md) · [Apache-2.0](LICENSE)
+
+Interfaces may change as the project evolves. The research examples do not constitute investment advice.

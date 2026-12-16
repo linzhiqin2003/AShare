@@ -2,6 +2,10 @@
 
 每一项优化一条：改了什么、手段、改动前后的配对计时、一致性结论、对应提交。试过放弃的也记。发现不合理时按提交回滚。计时条件写在每条里；忙机上的数字只看相对关系，正式数字等空闲机器上重测。
 
+## 批量模板复测（2026-12-16）
+
+在 `85bc6bb0` 上独立测量完整命令。M5 Pro Metal，2,187 日 × 5,929 股，`--gpu-top 60`。3,000 与 12,000 组的三轮墙钟中位数分别为 17.77、35.87 秒。24,000 组单次 47.55 秒，其中 GPU 阶段 24.39 秒，CPU 复核 84 组（含 24 组范围保护）。完整墙钟包含新进程启动、解析和结果输出。与下方优化轮次的内核计时分开记录，不能据此计算新旧版本的加速比。见[测量配置、逐轮耗时和 450 组 CPU 对照](GPU_MINING.md#批量模板测速)。
+
 ## GPU 粗筛全链路内核、流水线与 `groupbt.SharedCache` 优化（`mine` & `ashare alpha sweep --gpu`，2026-12-16）
 
 围绕 `ashare.factor.mining.gpu`（`kernels.py`、`backend.py`、`screen.py`、`sweep_kernels.py`、`sweep.py`）、`groupbt.SharedCache` 与 `cli/sweep.py` 完成三轮全链路优化（默认关闭 `--gpu` 时不加载 MLX、纯 CPU 0-ULP 逐位不变；全套 `18 核心 + 19 扫描` 内核保持 Metal/CUDA 单源码双目标及 SM ≥ 7.5 `WARP_SYNC` 安全）：
