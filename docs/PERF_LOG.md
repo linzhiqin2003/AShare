@@ -29,6 +29,10 @@
 
 实测放弃项（均经 M5 Pro 配对计时确认退化而保留更优实现）：WLMS Pass-0 与压缩融合（`cs_rank` `3.05 → 3.81 ms`，额外 `simd_ballot` 得不偿失）；`TS_RANK_WIDE_BODY` `BT=16`（寄存器溢出使 `W=60` `2.70 → 4.90 ms`）；`_group_means` `G_CAP=32`（`2.20 → 2.80 ms`，10.5 KB SHM 降占用率）；跨表达式 `mx.concatenate` 批量 `weight_bt(B=8)`（`9.36 → 10.79 ms`，224 MB 拷贝贵于重读 28 MB `r_exec`）；SHM 环形 `TS_COV`（`1.00 → 2.41 ms`）；`score_flush >= 8`（统一内存峰值抬升）。回归验证：`pytest -q test/factor/gpu test/cli/test_sweep_gpu.py test/cli/test_sweep.py test/factor/test_groupbt*.py` **1,024 项全过、0 失败**，`ruff check` 全绿，详见 `docs/GPU_MINING.md`。
 
+## 非调仓日的实际持仓计价（2026-12-16）
+
+非调仓日直接用非零实际持仓和清洗后的收益做原顺序点积，跳过不变持仓的重复写入和换手归约。离池冻结持仓继续计价，非有限权重和稠密持仓输出沿用完整路径。36 组连续权重回测，5 日调仓中位耗时 0.651 → 0.594 秒，20 日调仓 0.582 → 0.489 秒。见[调仓频率对照与边界验证](perf_log.d/hold-day-pnl.md)。
+
 ## P-103 原生模拟器恢复（2026-12-13）
 
 `Stepper::decode` 在所有可失败检查结束后提交状态，绑定层去掉重复的整机状态副本。密集持仓恢复 RSS 131.19 → 113.95 MB，错误快照仍可重试。[原子性测试、计时与内存记录](perf_log.d/P-103-restore.md)。
