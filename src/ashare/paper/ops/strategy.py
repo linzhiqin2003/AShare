@@ -35,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ashare._industry import industry_l1
 from ashare.platform.backtest import settings as contract
 
 PLUGIN_FIELDS = ("broker", "broker_options", "feed", "feed_options", "hooks", "risk")
@@ -295,8 +296,7 @@ class LivePanel:
             panel = self.data.panel(sorted(raw))
             self.arrays.update({name: panel[name] for name in raw})
         if "industry_l1" in wanted:
-            a = self.arrays["industry"].astype(np.int64)
-            self.arrays["industry_l1"] = np.where(a > 0, a, -1)
+            self.arrays["industry_l1"] = industry_l1(self.arrays["industry"])
         benchmark = wanted & {"benchmark_open", "benchmark_close"}
         if benchmark:
             import polars as pl
