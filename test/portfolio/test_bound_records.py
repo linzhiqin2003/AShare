@@ -1,6 +1,7 @@
 """建模与核验只需边界数值。返回给用户的放宽明细仍须完整且有序。"""
 
 import tracemalloc
+import warnings
 
 import numpy as np
 import pytest
@@ -108,3 +109,38 @@ def test_invalid_trade_shape_fails_before_box_relaxation():
     with pytest.raises(IndexError) as error:
         violations(p, p.current)
     assert error.value.args == original.value.args
+
+
+def test_replaced_risk_keeps_symbol_lookup_failure():
+    p = _frozen(4)
+    p.risk = problem(2).risk
+    with pytest.raises(IndexError) as original:
+        box_limits(p)
+    for query, args in ((weight_bounds, (p,)), (violations, (p, p.alpha))):
+        with pytest.raises(IndexError) as error:
+            query(*args)
+        assert error.value.args == original.value.args
+
+
+@pytest.mark.parametrize("field", ["current", "benchmark", "active_bound"])
+def test_complex_inputs_keep_all_conversion_warnings(field):
+    p = problem(4)
+    p.current[:] = [0, 0, 0, 1]
+    p.can_buy[:] = p.can_sell[:] = False
+    bound = np.full(4, 0.1 + 0j) if field == "active_bound" else 0.1
+    p.constraints = Constraints(max_weight=0.2, active_bound=bound)
+    if field != "active_bound":
+        setattr(p, field, getattr(p, field).astype(complex))
+
+    def collect(fn, *args):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fn(p, *args)
+        return [w.category for w in caught]
+
+    # 原版逐条生成诊断。核验两种约束时，两次都要保留这些转换警告。
+    records, bounds, check = (8, 10, 18) if field == "current" else (4, 4, 10)
+    warning = np.exceptions.ComplexWarning
+    assert collect(box_limits) == [warning] * records
+    assert collect(weight_bounds) == [warning] * bounds
+    assert collect(violations, p.alpha) == [warning] * check

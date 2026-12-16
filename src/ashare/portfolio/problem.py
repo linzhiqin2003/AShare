@@ -198,19 +198,36 @@ def _box_arrays(p, records=None):
         np.full(n, np.inf) if c.active_bound is None else p.benchmark + c.active_bound
     )
     cannot_sell = ~p.can_sell
+    reuse_sell = type(p.can_sell) is np.ndarray and p.can_sell.dtype == np.bool_
+    if records is None and not (
+        type(getattr(p, "risk", None)) is RiskModel
+        and len(p.risk.symbols) == n
+        and type(p.current) is np.ndarray
+        and p.current.shape == (n,)
+        and p.current.dtype == np.float64
+    ):
+        # 模型可能在构造后被更换。原逻辑会逐列查证券名并转换持仓。
+        records = []
     for name, side, values, blocked in (
         ("max_weight", "upper", upper, cannot_sell),
-        ("active_bound", "upper", active_upper, cannot_sell),
+        (
+            "active_bound",
+            "upper",
+            active_upper,
+            cannot_sell if reuse_sell else ~p.can_sell,
+        ),
         ("active_bound", "lower", active_lower, ~p.can_buy),
     ):
         conflict = blocked & (
             (values < p.current) if side == "upper" else (values > p.current)
         )
-        # 问题构造后仍可能被修改。广播出错时保持原来的逐列检查顺序。
+        # 非标准数组仍逐条转换，保留原有的广播错误与复数转换警告。
         if records is None and not (
-            type(p.current) is np.ndarray
-            and type(values) is np.ndarray
-            and p.current.shape == values.shape == conflict.shape == (n,)
+            type(values) is np.ndarray
+            and values.dtype == np.float64
+            and type(conflict) is np.ndarray
+            and conflict.dtype == np.bool_
+            and values.shape == conflict.shape == (n,)
         ):
             records = []
         if records is not None:
