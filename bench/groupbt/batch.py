@@ -177,12 +177,19 @@ def main():
     parser.add_argument("--count", type=int, default=52)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument(
+        "--rebalance", type=int, default=1, help="计时场景的调仓间隔（交易日）"
+    )
+    parser.add_argument(
         "--stream", action="store_true", help="仅共享均值，逐批重算收益和风险"
     )
     parser.add_argument(
         "--external", action="store_true", help="使用调用方的线程池，按给定并发数调度"
     )
     args = parser.parse_args()
+    if args.rebalance < 1:
+        parser.error("--rebalance 必须为正整数")
+    if args.rebalance != 1 and args.case in ("synthetic", "verify", "prepare"):
+        parser.error("--rebalance 只用于计时场景")
     if args.case == "synthetic":
         from bench.groupbt.common import synthetic
 
@@ -214,6 +221,7 @@ def main():
         trade_at="open",
         sub_universes=True,
         weights_portfolio=case != "plain",
+        rebalance=args.rebalance,
     )
     if fast:
         base["weights_only"] = True
@@ -264,6 +272,7 @@ def main():
         json.dumps(
             dict(
                 case=case,
+                rebalance=args.rebalance,
                 workers=args.workers,
                 stream=args.stream,
                 external=args.external,
