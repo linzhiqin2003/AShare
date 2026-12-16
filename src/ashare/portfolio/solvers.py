@@ -231,30 +231,35 @@ class SolverSession:
                     and np.array_equal(new.indptr, old.indptr)
                     and np.array_equal(new.indices, old.indices)
                 )
-        if reusable:
-            self.solver.update_settings(eps_abs=tolerance, eps_rel=tolerance)
-            changes = {"q": data.q, "l": lower, "u": data.b}
-            if not np.array_equal(data.P.data, self.previous.P.data):
-                changes["Px"] = data.P.data
-            if not np.array_equal(data.A.data, self.previous.A.data):
-                changes["Ax"] = data.A.data
-            self.solver.update(**changes)
-        else:
-            self.solver = osqp.OSQP()
-            self.solver.setup(
-                P=data.P,
-                q=data.q,
-                A=data.A,
-                l=lower,
-                u=data.b,
-                verbose=False,
-                eps_abs=tolerance,
-                eps_rel=tolerance,
-                max_iter=100000,
-                polishing=True,
-            )
-        self.previous = data
-        sol = self.solver.solve(raise_error=False)
+        try:
+            if reusable:
+                self.solver.update_settings(eps_abs=tolerance, eps_rel=tolerance)
+                changes = {"q": data.q, "l": lower, "u": data.b}
+                if not np.array_equal(data.P.data, self.previous.P.data):
+                    changes["Px"] = data.P.data
+                if not np.array_equal(data.A.data, self.previous.A.data):
+                    changes["Ax"] = data.A.data
+                self.solver.update(**changes)
+            else:
+                self.solver = osqp.OSQP()
+                self.solver.setup(
+                    P=data.P,
+                    q=data.q,
+                    A=data.A,
+                    l=lower,
+                    u=data.b,
+                    verbose=False,
+                    eps_abs=tolerance,
+                    eps_rel=tolerance,
+                    max_iter=100000,
+                    polishing=True,
+                )
+            self.previous = data
+            sol = self.solver.solve(raise_error=False)
+        except BaseException:
+            # 配置和矩阵更新会就地修改原生状态。中断后不能再拿旧系数判断可复用。
+            self.previous = self.solver = None
+            raise
         status = sol.info.status
         return (
             data.reconstruct(sol.x, p) if status == "solved" else None,

@@ -1,0 +1,18 @@
+{"pair":1,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":1,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":2,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":2,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":3,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":3,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":4,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":4,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":5,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":5,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":6,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":6,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":7,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":7,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":8,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}
+{"pair":8,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":9,"version":"A","interpreter":"unavailable","venv":false,"network":false,"uv":"0.13.15"}
+{"pair":9,"version":"B","interpreter":"3.13.18 cpython-313-x86_64-linux-gnu","venv":true,"network":false,"uv":"0.13.15"}

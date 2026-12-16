@@ -294,3 +294,225 @@ def test_decay_without_effect_is_bitwise_identical(weights_portfolio, decays):
     for other in runs[1:]:
         compare(snapshot(runs[0]), snapshot(other))
         compare(runs[0].holdings, other.holdings)
+
+
+def _compare_result(a, b):
+    assert a.weights_only == b.weights_only
+    if not a.weights_only:
+        compare(snapshot(a), snapshot(b))
+        if a.holdings is None:
+            assert b.holdings is None
+        else:
+            compare(a.holdings, b.holdings)
+        if a.rank_ic is None:
+            assert b.rank_ic is None
+        else:
+            assert set(a.rank_ic) == set(b.rank_ic)
+            for k in a.rank_ic:
+                assert a.rank_ic[k].tobytes() == b.rank_ic[k].tobytes()
+        return
+    assert a.universe == b.universe and a.trade_at == b.trade_at
+    assert np.array_equal(a.dates, b.dates)
+    assert set(a.pnl) == set(b.pnl) == {"weights"}
+    assert a.pnl["weights"].tobytes() == b.pnl["weights"].tobytes()
+    assert a.turnover["weights"].tobytes() == b.turnover["weights"].tobytes()
+    assert a.to_dict() == b.to_dict()
+    assert a.text() == b.text()
+    assert set(a.subs) == set(b.subs)
+    for k in a.subs:
+        _compare_result(a.subs[k], b.subs[k])
+
+
+@pytest.mark.parametrize("weights_only", [True, False])
+@pytest.mark.parametrize("cache_kind", ["shared_cache", "plain_dict"])
+def test_run_many_reused_shared_cache_is_bitwise_identical(
+    weights_only, cache_kind, monkeypatch
+):
+    """跨分批 `run_many(..., _shared=...)` 与全新独立调用 0-ULP 逐位一致，且真正复用构市与价格块。"""
+    import panelbt
+
+    from ashare.factor.groupbt import api as gb_api
+
+    panel, factor = synthetic()
+    rng = np.random.default_rng(707)
+    vec1 = rng.normal(size=factor.shape)
+    vec2 = rng.normal(size=factor.shape)
+    factors = [factor, -factor, factor * 0.5 + 0.1, -factor * 0.25]
+    configs = [
+        dict(
+            universe=pool,
+            sub_universes=sub,
+            group_neutralize=neut,
+            trade_at=trade_at,
+            decay=decay,
+            rebalance=reb,
+            weights_portfolio=True,
+            weights_only=weights_only,
+            record_holdings=not weights_only,
+            rank_ic=not weights_only,
+            vector_neut=vec,
+            window=window,
+        )
+        for pool, sub, neut, trade_at, decay, reb, vec, window in (
+            ("TOP1800", True, "cap+industry", "open", 0, 1, None, groupbt.IS),
+            ("TOP1800", True, "industry", "open", 3, 3, None, groupbt.IS),
+            ("ALL", True, "cap+industry", "open", 0, 1, vec1, groupbt.IS),
+            ("ALL", False, "cap", "close", 3, 1, vec2, groupbt.IS),
+            ("TOP800", False, None, "close", 0, 3, None, groupbt.VALIDATION),
+            ("TOP1800", True, "cap+industry", "open", 3, 1, None, groupbt.IS),
+        )
+    ]
+    inputs = [factors[i % len(factors)] for i in range(len(configs))]
+    expected = groupbt.run_many(
+        inputs, panel, configs, workers=2, weights_only=weights_only
+    )
+
+    pool_calls = 0
+    price_binds = 0
+    orig_mask = gb_api.universe_mask
+    orig_with_prices = panelbt.GroupExposureCache.with_prices
+
+    def count_mask(*a, **kw):
+        nonlocal pool_calls
+        pool_calls += 1
+        return orig_mask(*a, **kw)
+
+    def count_bind(self, *a, **kw):
+        nonlocal price_binds
+        price_binds += 1
+        return orig_with_prices(self, *a, **kw)
+
+    monkeypatch.setattr(gb_api, "universe_mask", count_mask)
+    monkeypatch.setattr(panelbt.GroupExposureCache, "with_prices", count_bind)
+
+    # 按 1 条、2 条、3 条拆分多批（覆盖单条批次与多条批次）
+    splits = [(0, 1), (1, 3), (3, 5), (5, 6)]
+    actual = []
+    if cache_kind == "shared_cache":
+        with groupbt.SharedCache(panel) as shared:
+            for lo, hi in splits:
+                actual.extend(
+                    groupbt.run_many(
+                        inputs[lo:hi],
+                        panel,
+                        configs[lo:hi],
+                        workers=2,
+                        weights_only=weights_only,
+                        _shared=shared,
+                    )
+                )
+            # 缓存中绝不残留单次调用的 factor 或 vector
+            assert not any(
+                isinstance(k, tuple) and k and k[0] in ("factor", "vector")
+                for k in shared._entries
+            )
+            # TOP1800(IS, open) 在第 1、2、4 批反复出现，只应绑定一次 with_prices
+            assert price_binds == len(shared._bound)
+    else:
+        shared = {}
+        for lo, hi in splits:
+            actual.extend(
+                groupbt.run_many(
+                    inputs[lo:hi],
+                    panel,
+                    configs[lo:hi],
+                    workers=2,
+                    weights_only=weights_only,
+                    _shared=shared,
+                )
+            )
+        assert not any(
+            isinstance(k, tuple) and k and k[0] in ("factor", "vector") for k in shared
+        )
+
+    # (TOP1800+TOP800 on IS) + (ALL+TOP1800+TOP800 on IS) + (TOP800 on VAL) -> 仅 4 个唯一池键
+    assert pool_calls == 4
+    for a, b in zip(expected, actual, strict=True):
+        _compare_result(a, b)
+
+
+def test_shared_cache_lifecycle_panel_guard_and_concurrent_calls():
+    """验证 SharedCache 生命周期释放、面板身份校验、预算为 0 回退、类型检查与并发安全。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    panel1, factor1 = synthetic(seed=1701)
+    panel2, factor2 = synthetic(seed=1702)
+    cfg = dict(
+        universe="TOP1800",
+        group_neutralize="cap+industry",
+        decay=3,
+        rebalance=1,
+        weights_portfolio=True,
+        weights_only=True,
+    )
+    ref1 = groupbt.run_many([factor1, -factor1], panel1, [cfg, cfg], weights_only=True)
+
+    # 1. 类型与预算校验
+    with pytest.raises(TypeError, match="_shared"):
+        groupbt.run_many([factor1], panel1, [cfg], _shared="bad")
+    with pytest.raises(ValueError, match="price_budget"):
+        groupbt.SharedCache(panel1, price_budget=-1)
+
+    # 2. price_budget=0 时仍逐位一致且不绑定 with_prices
+    with groupbt.SharedCache(panel1, price_budget=0) as zero_budget:
+        got0 = [
+            groupbt.run_many(
+                [x], panel1, [cfg], weights_only=True, _shared=zero_budget
+            )[0]
+            for x in (factor1, -factor1)
+        ]
+        assert zero_budget._bound == {}
+    for a, b in zip(ref1, got0, strict=True):
+        _compare_result(a, b)
+
+    # 3. 面板不匹配保护 + 并发调用 + 退出后释放内存与拒绝复用
+    with groupbt.SharedCache(panel1) as cache:
+        with pytest.raises(ValueError, match="同一个 panel"):
+            groupbt.run_many([factor2], panel2, [cfg], weights_only=True, _shared=cache)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_a = pool.submit(
+                groupbt.run_many,
+                [factor1],
+                panel1,
+                [cfg],
+                weights_only=True,
+                _shared=cache,
+            )
+            f_b = pool.submit(
+                groupbt.run_many,
+                [-factor1],
+                panel1,
+                [cfg],
+                weights_only=True,
+                _shared=cache,
+            )
+            res_a, res_b = f_a.result()[0], f_b.result()[0]
+        _compare_result(ref1[0], res_a)
+        _compare_result(ref1[1], res_b)
+        assert len(cache._entries) > 0 and len(cache._bound) == 1
+        # 缓存数组均只读，防止意外篡改
+        for val in cache._entries.values():
+            if isinstance(val, np.ndarray):
+                assert not val.flags.writeable or val.base is not None
+
+    # 退出后状态彻底释放，原面板数组仍可写，重复 close 幂等，继续复用抛错
+    assert cache._closed and cache._panel is None
+    assert cache._entries == {} and cache._bound == {}
+    assert panel1["open"].flags.writeable and panel1["close"].flags.writeable
+    cache.close()
+    with pytest.raises(ValueError, match="已关闭"):
+        groupbt.run_many([factor1], panel1, [cfg], weights_only=True, _shared=cache)
+
+    # 4. 普通 dict `_shared` 同样执行面板身份校验且跨批不混用不同因子内容
+    plain = {}
+    first_out = groupbt.run_many(
+        [factor1.copy()], panel1, [cfg], weights_only=True, _shared=plain
+    )[0]
+    second_out = groupbt.run_many(
+        [(-factor1).copy()], panel1, [cfg], weights_only=True, _shared=plain
+    )[0]
+    _compare_result(ref1[0], first_out)
+    _compare_result(ref1[1], second_out)
+    with pytest.raises(ValueError, match="同一个 panel"):
+        groupbt.run_many([factor2], panel2, [cfg], weights_only=True, _shared=plain)

@@ -7,7 +7,7 @@ import numpy as np
 import polars as pl
 
 from ashare.data.crypto.events import asof
-from ashare.data.crypto.timeutil import DAY, HOUR, millis
+from ashare.data.crypto.timeutil import DAY, HOUR, millis, millis_array
 
 
 def duration(value):
@@ -76,7 +76,7 @@ def daily_targets(w_daily, trade_hour=0):
         w = w_daily.to_numpy()
     else:
         raise ValueError("w_daily 需要带日期标签；用 (days, weights)")
-    days = np.array([millis(d) for d in days], dtype=np.int64)
+    days = millis_array(days)
     if np.any((days % DAY != 0) & (days % DAY != offset)):
         raise ValueError("日线标签必须为日期或该日 trade_hour")
     w = np.asarray(w, dtype=float)
