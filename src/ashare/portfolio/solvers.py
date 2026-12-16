@@ -28,12 +28,25 @@ class SolverSession:
         self.canonical = None
         self.canonical_key = None
         self.clarabel_solvers = {}
+        self._initial_config = None
+        self._shared_configs = None
         self.fallback = None
         self.reference = (
             CvxpySession(backend.removeprefix("cvxpy_").upper())
             if backend.startswith("cvxpy_")
             else None
         )
+
+    def _update_and_compare(self, p):
+        # 只对紧邻的两次新容差求解比较初始化向量，不在会话中另存数组。
+        data = self.canonical
+        q, b = data.q, data.b
+        data.update_vectors(p)
+        if not (q.dtype == b.dtype == data.q.dtype == data.b.dtype == np.float64):
+            return False
+        return np.array_equal(
+            q.view(np.uint64), data.q.view(np.uint64)
+        ) and np.array_equal(b.view(np.uint64), data.b.view(np.uint64))
 
     def solve(self, p, tolerance=1e-9):
         if self.backend == "auto":
@@ -65,13 +78,25 @@ class SolverSession:
             return self.reference.solve(p, tolerance)
         key = structure_key(p)
         vectors_only = self.canonical is not None and key == self.canonical_key
+        previous = self._initial_config
+        self._initial_config = None
+        same_start = False
         if vectors_only:
-            self.canonical.update_vectors(p)
+            if (
+                previous is not None
+                # 非浮点输入仍先由求解器验证，提前散列会改变报错。
+                and isinstance(tolerance, (float, np.floating))
+                and (*previous[:2], tolerance) not in self.clarabel_solvers
+            ):
+                same_start = self._update_and_compare(p)
+            else:
+                self.canonical.update_vectors(p)
         else:
             self.canonical = canonicalize(p)
             self.canonical_risk = p.risk
             self.canonical_key = key
             self.clarabel_solvers.clear()
+            self._shared_configs = None
         data = self.canonical
         if data.nf == 0:
             lower_abs, _ = weight_bounds(p)
@@ -128,16 +153,7 @@ class SolverSession:
                 },
             )
         if self.backend == "clarabel":
-            cones = [
-                (
-                    (
-                        clarabel.ZeroConeT,
-                        clarabel.NonnegativeConeT,
-                        clarabel.SecondOrderConeT,
-                    )[kind]
-                )(size)
-                for kind, size in data.cones
-            ]
+            cones = None
             statuses = []
             for equilibrate, regularization in (
                 (True, 1e-10),
@@ -156,15 +172,35 @@ class SolverSession:
                 settings.equilibrate_enable = equilibrate
                 config = (equilibrate, regularization, tolerance)
                 solver = self.clarabel_solvers.get(config)
-                if solver is None:
+                fresh = solver is None
+                if fresh:
+                    if cones is None:
+                        kinds = (
+                            clarabel.ZeroConeT,
+                            clarabel.NonnegativeConeT,
+                            clarabel.SecondOrderConeT,
+                        )
+                        cones = [kinds[kind](size) for kind, size in data.cones]
                     solver = clarabel.DefaultSolver(
                         data.P, data.q, data.A, data.b, cones, settings
                     )
                     self.clarabel_solvers[config] = solver
+                elif (
+                    self._shared_configs is not None and config in self._shared_configs
+                ):
+                    solver.update(q=data.q, b=data.b, settings=settings)
                 else:
                     solver.update(q=data.q, b=data.b)
                 sol = solver.solve()
                 status = str(sol.status)
+                if fresh and not statuses and status == "Solved":
+                    # 首次求解与更新时的缩放顺序不同，必须先独立求解再共享。
+                    if same_start:
+                        if self._shared_configs is None:
+                            self._shared_configs = set()
+                        self._shared_configs.update((previous, config))
+                        self.clarabel_solvers[config] = self.clarabel_solvers[previous]
+                    self._initial_config = config
                 statuses.append(status)
                 if status in ("Solved", "PrimalInfeasible", "DualInfeasible"):
                     break
