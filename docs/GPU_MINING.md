@@ -169,7 +169,7 @@ ashare alpha sweep --file templates.txt --max-corr 0.70 --top 20 --gpu --gpu-top
      - **零栈溢出展开权重回测（`weight_backtest`）**：配置数组常驻 `TG_SHARED`，按 `MAX_NC ∈ {4,8,16}`、`MAX_ND ∈ {2,4,8,16}` 模板分桶 `#pragma unroll`，单遍流式推进全部 `(decay, rebalance)` 组合（含 `abs_acc` 精确相消守卫、块边界连续性及 `uint8` `part_act`），零 `(T, M)` 衰减/持仓中间矩阵。
      - **单趟扩展算子与 2 维逐元素融合**：28 算子 6 输入扩展融合解释器（2 维 `(CHECK_RANGE, ELEM_MODE)` 模板减少冷编译变体）、单趟 `cs_scale`、带 `peak_xy` 离群退出重锚的 `ts_cov`、O(1) `ts_count`、二维列分块 `ts_sum(min_periods <= w)` 与 `ts_sumif`。
      - **流式双缓冲与 Stage-1/Stage-2 重叠**：`_MarketState` 4 线程并发准备，求值/评分以 `score_flush = 4`（回退 `1`）配合 `mx.async_eval` 双缓冲重叠执行；仅门槛模式（`--gpu-top` 未设）将一级放行块通过后台线程流式喂给二级 Rust 复核。
-   - 放宽门槛（`sharpe >= min_sharpe - margin`、`fitness >= min_fitness - margin * 0.5`、`turnover <= max_turnover + 0.05`、`sub_sharpe >= min_sub_sharpe - margin`、`coverage >= min_coverage - 0.02`，默认 `margin=0.25`）过滤明显不达标候选；当指定 `--gpu-top`（或未给质量门槛而按默认预算截断）且带 `--max-corr` 时，使用 GPU `P @ P.T` 相关性矩阵按聚焦 `top` 的多轮多样性上限优先保留高夏普头部族及其低换手/中性化备选。
+   - 放宽门槛（`sharpe >= min_sharpe - margin`、`fitness >= min_fitness - margin * 0.5`、`turnover <= max_turnover + 0.05`、`sub_sharpe >= min_sub_sharpe - margin`、`coverage >= min_coverage - 0.02`，默认 `margin=0.25`）过滤明显不达标候选；当指定 `--gpu-top`（或未给质量门槛而按默认预算截断）且带 `--max-corr` 时，按聚焦 `top` 的多轮多样性上限优先保留高夏普头部族及其低换手/中性化备选。Metal 上过线数达到 2,048 时按需计算 `P @ P.T` 行块，小批量和 CUDA 使用整矩阵。见[相关性预筛的分块、边界与实测](perf_log.d/gpu-sweep-correlation.md)。
    - **一律放行至二级复算**：GPU 不支持的算子/字段、上传前/幂运算/算子超出 float32 安全范围（`RANGE_HIGH`/`RANGE_LOW`）、`r_exec` 溢出、GPU 运行异常或任一主指标/已启门槛次级指标非有限的候选，绝不静默丢弃。
 2. **二级 Rust 精确复核（float64，含 A 股交易限制）**：
    - 仅对一级放行候选运行现有 `Evaluator` + `groupbt.run_many`（含开/收盘涨跌停与停牌冻结）及后续 `--validate-top`。
