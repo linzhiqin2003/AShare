@@ -26,7 +26,7 @@ import numpy as np
 
 from ...engine import _schedule, _split
 from .backend import supported_node
-from .kernels import ELEM_INPUTS, ELEM_OPS, ELEM_STACK
+from .kernels import ELEM_INPUTS, ELEM_OPS, ELEM_STACK, RANK_IC_MAX_N
 
 _ELEM = frozenset(ELEM_OPS) - {"load", "const"}  # 能并进逐元素程序的算子
 
@@ -37,19 +37,19 @@ _ELEM = frozenset(ELEM_OPS) - {"load", "const"}  # 能并进逐元素程序的�
 GPU_SCREEN_T_MARGIN = 0.3
 
 # 舍入并列比例（`Backend.rank_ic`）超过它的表达式交给 CPU。排序主要由舍入决定时，float32 与
-# float64 的 t 值可以差得远超边际。实测：两块合成小面板、1800 个随机表达式里，数学上恒为常数
-# 的 ts_corr(low, -low) 比例 1.0、t 差 1.24（小截面上噪声排序的 t 值很不稳），ts_std(ts_rank(x))
-# 这类大量数学上相等的值比例 0.03–0.19、t 差最大 0.09；真实面板一代 256 个里比例 1.0 的两个
-# 退化表达式 t 差 0.06、0.04，其余比例 ≤ 0.2 的 t 差最大 0.015。取 0.2：真实面板只多送 CPU
-# 5 个（2%），留下来的 t 差都远小于边际（test_gpu_screen.py 守住）。
+# float64 的 t 值可以差得远超边际。
 DEGENERATE_FRACTION = 0.2
 
 # 每块表达式个数：GPU 粗筛第 k+1 块的同时 CPU 复算第 k 块（docs/GPU_PROBE.md 第六节）。
 DEFAULT_CHUNK = 64
 
-# 设备上除中间面板以外常驻的面板数（字段另计）：收益与其排序状态约 5 张、一次 Rank IC 的
-# 临时面板约 9 张、范围检查 2 张。
+# 设备上除中间面板以外常驻的面板数（字段另计）：宽截面（N > 8192）argsort 路径约 16 张；
+# N <= 8192 单线程组基数排序路径无 Rank IC 中间面板，实际常驻约 4 张。
 RESERVED_PANELS = 16
+_RESERVED_PANELS_RADIX = 4
+
+# 根 Rank IC 延迟批量同步大小：消除每根一次 CPU-GPU 流水线排空，同时将未落盘的根面板数控制在上限内。
+_DEFAULT_ROOT_FLUSH = 8
 
 
 @dataclass(frozen=True)
@@ -86,7 +86,7 @@ def gate_threshold(screen_t, alpha, margin):
 
     取 min(screen_t, z_{1−α}) − margin：screen_t 决定谁过粗筛；z_{1−α} 保证训练段 IC 单侧
     p ≤ α 的候选也全部复算——粗筛掉的候选的 p 值照样进多重检验的计数（`_summarize`），
-    Student t 的单侧 p 不小于正态的，所以 t < z_{1−α} 的 p 一定大于 α，不复算不改变任何计数。
+    Student t 的单侧 p 不小于正态的，t < z_{1−α} 的 p 一定大于 α，不复算不改变任何计数。
     α ≥ 0.5 时 t 为负也可能显著，全部复算（返回 −∞）。"""
     if not (0 < alpha < 0.5):
         return -math.inf
@@ -103,6 +103,23 @@ class Outcome:
 
 
 _FAILED = object()
+
+
+def _unwrap_root(expr):
+    """剥离根部连续 negate：RankIC(-X) = -RankIC(X)，noise 与安全范围逐位不变。"""
+    sign = 1
+    cur = expr
+    while cur.op == "negate" and len(cur.args) == 1:
+        sign = -sign
+        cur = cur.args[0]
+    return cur, sign
+
+
+def _flip_outcome(oc: Outcome) -> Outcome:
+    if oc.ic is None:
+        return oc
+    flipped = np.where(np.isfinite(oc.ic), -oc.ic, np.nan)
+    return Outcome(ic=flipped, reason=oc.reason, noise=oc.noise)
 
 
 class Screener:
@@ -134,7 +151,8 @@ class Screener:
         )
         self.backend.evaluate(self.universe, self.returns)
         self.memory_limit = memory_limit or self.backend.memory_budget()
-        self._fields = {}  # 字段名 → (设备数组, 范围标记) 或 _FAILED
+        # 字段名 → (设备数组, None | True) 或 _FAILED（None 表示已证实安全，True 表示已超范围）
+        self._fields = {}
         self.seconds = Counter(upload=time.perf_counter() - t0)
         self.counts = Counter()
         self.peak_memory = 0
@@ -152,11 +170,11 @@ class Screener:
 
     # -- 支持判定 --
 
-    def unsupported(self, expr):
-        """GPU 算不了的原因（None = 能算）。"""
-        stack, seen = [expr], set()
+    def _check_syntax(self, expr):
+        """只检查算子、参数与常量操作数，收集所需字段名（不触发字段上传）。"""
         if expr.op == "constant":
-            return "constant root"
+            return "constant root", ()
+        stack, seen, fields = [expr], set(), []
         while stack:
             node = stack.pop()
             if node.digest in seen:
@@ -165,42 +183,93 @@ class Screener:
             params = dict(node.params)
             if node.op == "field":
                 if params.get("dtype") != "float64" or params.get("broadcast"):
-                    return f"field {params.get('value')}: dtype/broadcast"
-                if self._field(params["value"]) is _FAILED:
-                    return f"field {params['value']}: unavailable"
+                    return f"field {params.get('value')}: dtype/broadcast", ()
+                fields.append(params["value"])
                 continue
             if node.op == "constant":
                 continue
             if not supported_node(node.op, params):
-                return f"op {node.op}"
+                return f"op {node.op}", ()
             if all(a.op == "constant" for a in node.args):
-                return f"op {node.op}: constant operands"
+                return f"op {node.op}: constant operands", ()
             if (
                 node.op.startswith(("ts_", "cs_")) and node.args[0].op == "constant"
             ) or (node.op == "ts_corr" and node.args[1].op == "constant"):
-                return f"op {node.op}: constant operand"
+                return f"op {node.op}: constant operand", ()
             stack.extend(node.args)
+        return None, tuple(dict.fromkeys(fields))
+
+    def unsupported(self, expr):
+        """GPU 算不了的原因（None = 能算）。"""
+        reason, fields = self._check_syntax(expr)
+        if reason is not None:
+            return reason
+        self._preload_fields(fields)
+        for name in fields:
+            if self._fields.get(name) is _FAILED:
+                return f"field {name}: unavailable"
         return None
+
+    def _preload_fields(self, names):
+        """批量上传缺失字段（Metal 统一内存走 4 线程 GPU float64 位转换 + 范围预检）。"""
+        missing = [n for n in dict.fromkeys(names) if n not in self._fields]
+        if not missing:
+            return
+        t0 = time.perf_counter()
+        valid_names = []
+        valid_arrays = []
+        expected = (self.total_rows, self.shape[1])
+        for name in missing:
+            try:
+                raw = np.asarray(self.source[name])
+                if raw.shape != expected or raw.dtype.kind not in "biuf":
+                    raise ValueError(name)
+                sliced = raw[: self.rows]
+                if sliced.dtype.kind in "biu":
+                    # 整型 / 布尔转 float64 以统一范围与精度语义（int64 > 1e15 由上传检查捕获）
+                    if sliced.dtype.itemsize < 8:
+                        sliced = np.asarray(sliced, dtype=np.float32)
+                valid_names.append(name)
+                valid_arrays.append(sliced)
+            except Exception:  # noqa: BLE001 —— 取不到的字段：表达式交给 CPU，由 CPU 报错
+                self._fields[name] = _FAILED
+        if valid_names:
+            be = self.backend
+            upload_many = getattr(be, "upload_panels", None)
+            if callable(upload_many):
+                try:
+                    pairs = upload_many(valid_arrays)
+                    for name, (arr, flag) in zip(valid_names, pairs, strict=True):
+                        oob = bool(flag.item())
+                        self._fields[name] = (arr, True if oob else None)
+                        self.counts["fields"] += 1
+                except Exception:  # noqa: BLE001 —— 逐个重试以隔离异常字段
+                    for name, arr_np in zip(valid_names, valid_arrays, strict=True):
+                        self._upload_one(name, arr_np)
+            else:
+                for name, arr_np in zip(valid_names, valid_arrays, strict=True):
+                    self._upload_one(name, arr_np)
+        self.seconds["upload"] += time.perf_counter() - t0
+
+    def _upload_one(self, name, arr_np):
+        be = self.backend
+        try:
+            upload_one = getattr(be, "upload_panel", None)
+            if callable(upload_one):
+                arr, flag = upload_one(arr_np)
+            else:
+                arr = be.upload(np.asarray(arr_np, dtype=np.float64))
+                flag = be.range_flag(arr)
+            be.evaluate(arr, flag)
+            oob = bool(flag.item())
+            self._fields[name] = (arr, True if oob else None)
+            self.counts["fields"] += 1
+        except Exception:  # noqa: BLE001
+            self._fields[name] = _FAILED
 
     def _field(self, name):
         if name not in self._fields:
-            t0 = time.perf_counter()
-            try:
-                raw = np.asarray(self.source[name])
-                if (
-                    raw.shape != (self.total_rows, self.shape[1])
-                    or raw.dtype.kind not in "biuf"
-                ):
-                    raise ValueError(name)
-                raw = raw[: self.rows]
-                arr = self.backend.upload(np.asarray(raw, dtype=np.float64))
-                flag = self.backend.range_flag(arr)
-                self.backend.evaluate(arr, flag)
-                self._fields[name] = (arr, flag)
-                self.counts["fields"] += 1
-            except Exception:  # noqa: BLE001 —— 取不到的字段：表达式交给 CPU，由 CPU 报错
-                self._fields[name] = _FAILED
-            self.seconds["upload"] += time.perf_counter() - t0
+            self._preload_fields((name,))
         return self._fields[name]
 
     # -- 求值 --
@@ -209,21 +278,39 @@ class Screener:
         """每个表达式一个 `Outcome`（与输入同序）。"""
         t0 = time.perf_counter()
         out = [None] * len(exprs)
-        todo = []
+        syntax_ok = []
+        all_fields = []
         for i, e in enumerate(exprs):
-            reason = self.unsupported(e)
+            reason, fields = self._check_syntax(e)
             if reason is None:
-                todo.append(i)
+                syntax_ok.append((i, e, fields))
+                all_fields.extend(fields)
             else:
                 out[i] = Outcome(reason=f"unsupported: {reason}")
                 self.counts["unsupported"] += 1
+        if all_fields:
+            self._preload_fields(all_fields)
+        todo = []
+        for i, _e, fields in syntax_ok:
+            bad_field = next(
+                (f for f in fields if self._fields.get(f) is _FAILED), None
+            )
+            if bad_field is not None:
+                out[i] = Outcome(reason=f"unsupported: field {bad_field}: unavailable")
+                self.counts["unsupported"] += 1
+            else:
+                todo.append(i)
         t, n = self.shape
         panel = 4 * t * n
-        limit = max(1, self.memory_limit // panel - RESERVED_PANELS - len(self._fields))
-        roots = [exprs[i] for i in todo]
+        reserved = _RESERVED_PANELS_RADIX if n <= RANK_IC_MAX_N else RESERVED_PANELS
+        limit = max(1, self.memory_limit // panel - reserved - len(self._fields))
+        unwrapped = [_unwrap_root(exprs[i]) for i in todo]
+        base_roots = [base for base, _ in unwrapped]
+        signs = [sgn for _, sgn in unwrapped]
         start = 0
-        for batch in _split(roots, limit):
-            results = self._batch(batch)
+        for batch in _split(base_roots, limit):
+            batch_signs = signs[start : start + len(batch)]
+            results = self._batch(batch, batch_signs, limit)
             for k, res in enumerate(results):
                 out[todo[start + k]] = res
             start += len(batch)
@@ -306,7 +393,23 @@ class Screener:
         emit(node)
         return prog, consts
 
-    def _batch(self, roots):
+    def _merge_flags(self, flags):
+        """Python 侧传播已知安全(None)与已知超范围(True)，消除无意义的 GPU 标量 logical_or。"""
+        gpu_flags = []
+        for f in flags:
+            if f is True:
+                return True
+            if f is not None:
+                gpu_flags.append(f)
+        if not gpu_flags:
+            return None
+        if len(gpu_flags) == 1:
+            return gpu_flags[0]
+        return self.backend.any_flag(gpu_flags)
+
+    def _batch(self, roots, signs=None, limit=None):
+        if signs is None:
+            signs = [1] * len(roots)
         order, uses = _schedule(roots)
         for r in roots:
             uses[r.digest] += 1
@@ -316,7 +419,52 @@ class Screener:
         for leaves in refs.values():
             for d in leaves:
                 live[d] += 1
+        flush_k = (
+            1
+            if self.profile
+            else min(_DEFAULT_ROOT_FLUSH, max(1, (limit or _DEFAULT_ROOT_FLUSH) // 4))
+        )
         memo, done = {}, {}
+        pending = []
+        inflight = None  # 上一批已 async_eval 的 (items, eval_arrays)
+        mx = getattr(self.backend, "mx", None)
+        can_async = (not self.profile) and mx is not None and hasattr(mx, "async_eval")
+
+        def _drain_inflight():
+            nonlocal inflight
+            if inflight is not None:
+                items, eval_arrs = inflight
+                inflight = None
+                self._finalize_roots(items, eval_arrs, done)
+
+        def _flush_pending():
+            nonlocal inflight
+            if not pending:
+                return
+            items = list(pending)
+            pending.clear()
+            eval_arrs = self._collect_eval_arrays(items)
+            if can_async:
+                if inflight is not None:
+                    prev_items, prev_arrs = inflight
+                    inflight = None
+                    try:
+                        mx.async_eval(*eval_arrs)
+                        inflight = (items, eval_arrs)
+                    except Exception:  # noqa: BLE001
+                        self._finalize_roots(prev_items, prev_arrs, done)
+                        self._finalize_roots(items, eval_arrs, done)
+                        return
+                    self._finalize_roots(prev_items, prev_arrs, done)
+                else:
+                    try:
+                        mx.async_eval(*eval_arrs)
+                        inflight = (items, eval_arrs)
+                    except Exception:  # noqa: BLE001
+                        self._finalize_roots(items, eval_arrs, done)
+            else:
+                self._finalize_roots(items, eval_arrs, done)
+
         for node in order:
             d = node.digest
             if d in inline:
@@ -342,45 +490,134 @@ class Screener:
                         del memo[x]
             memo[d] = val
             if d in want and d not in done:
-                done[d] = self._root(val)
+                if self.profile:
+                    done[d] = self._root(val)
+                else:
+                    queued = self._queue_root(d, val, done)
+                    if queued is not None:
+                        pending.append(queued)
+                        if len(pending) >= flush_k:
+                            _flush_pending()
                 live[d] -= want[d]
                 if live[d] == 0:
                     del memo[d]
-        return [done[r.digest] for r in roots]
+        if pending:
+            _flush_pending()
+        _drain_inflight()
+        return [
+            _flip_outcome(done[r.digest]) if sgn < 0 else done[r.digest]
+            for r, sgn in zip(roots, signs, strict=True)
+        ]
 
     def _compute(self, node, params, inline, leaves, args):
         be = self.backend
         t0 = time.perf_counter()
         if node.op in _ELEM:
             prog, consts = self._program(node, inline, leaves)
-            value, flag = be.fuse(prog, [a[0] for a in args], consts, self.shape)
+            value, raw_flag = be.fuse(prog, [a[0] for a in args], consts, self.shape)
             name = "fused" if len([p for p in prog if p[0] > 1]) > 1 else node.op
-            flag = be.any_flag([flag, *(a[1] for a in args)])
+            has_mul_div = any(op in (4, 5) for op, _ in prog)
+            own_flag = raw_flag if has_mul_div else None
+            flag = self._merge_flags([own_flag, *(a[1] for a in args)])
         else:
             by = {x: a for x, a in zip(leaves, args, strict=True)}
             value = be.compute(node.op, params, [by[a.digest][0] for a in node.args],
                                self.shape)  # fmt: skip
             name = node.op
-            flag = be.any_flag([a[1] for a in args])
+            flag = self._merge_flags([a[1] for a in args])
         if self.profile:
-            be.evaluate(value, flag)
+            if flag is None or flag is True:
+                be.evaluate(value)
+            else:
+                be.evaluate(value, flag)
             self.seconds[f"op:{name}"] += time.perf_counter() - t0
             self.counts[f"op:{name}"] += 1
         return value, flag
+
+    def _queue_root(self, digest, val, done):
+        be = self.backend
+        if val is _FAILED:
+            self.counts["error"] += 1
+            done[digest] = Outcome(reason="gpu error")
+            return None
+        if val[1] is True:
+            self.counts["range"] += 1
+            done[digest] = Outcome(reason="float32 range")
+            return None
+        try:
+            ic, noise = be.rank_ic(val[0], self.universe, self.returns)
+            return (digest, ic, noise, val[1])
+        except Exception:  # noqa: BLE001
+            self.counts["error"] += 1
+            done[digest] = Outcome(reason="gpu error")
+            return None
+
+    @staticmethod
+    def _collect_eval_arrays(items):
+        arrs = []
+        for _d, ic, noise, flag in items:
+            arrs.append(ic)
+            arrs.append(noise)
+            if flag is not None:
+                arrs.append(flag)
+        return arrs
+
+    def _finalize_roots(self, items, eval_arrs, done):
+        be = self.backend
+        try:
+            be.evaluate(*eval_arrs)
+        except Exception:  # noqa: BLE001 —— 整批出错时逐根隔离失败的表达式
+            for d, ic, noise, flag in items:
+                try:
+                    sub = [ic, noise] if flag is None else [ic, noise, flag]
+                    be.evaluate(*sub)
+                    self._unpack_one(d, ic, noise, flag, done)
+                except Exception:  # noqa: BLE001
+                    self.counts["error"] += 1
+                    done[d] = Outcome(reason="gpu error")
+            return
+        self.peak_memory = max(self.peak_memory, be.active_memory())
+        for d, ic, noise, flag in items:
+            try:
+                self._unpack_one(d, ic, noise, flag, done)
+            except Exception:  # noqa: BLE001
+                self.counts["error"] += 1
+                done[d] = Outcome(reason="gpu error")
+
+    def _unpack_one(self, digest, ic, noise, flag, done):
+        if flag is not None and bool(flag.item()):
+            self.counts["range"] += 1
+            done[digest] = Outcome(reason="float32 range")
+            return
+        share = float(noise.item())
+        if share > DEGENERATE_FRACTION:
+            self.counts["degenerate"] += 1
+            done[digest] = Outcome(reason="rounding ties", noise=share)
+            return
+        host = np.array(ic, dtype=np.float64, copy=True)
+        if self.rows < self.total_rows:
+            host = np.concatenate([host, np.full(self.total_rows - self.rows, np.nan)])
+        done[digest] = Outcome(ic=host, noise=share)
 
     def _root(self, val):
         be = self.backend
         if val is _FAILED:
             self.counts["error"] += 1
             return Outcome(reason="gpu error")
+        if val[1] is True:
+            self.counts["range"] += 1
+            return Outcome(reason="float32 range")
         try:
             t0 = time.perf_counter()
             ic, noise = be.rank_ic(val[0], self.universe, self.returns)
-            be.evaluate(ic, noise, val[1])
+            if val[1] is None:
+                be.evaluate(ic, noise)
+            else:
+                be.evaluate(ic, noise, val[1])
             if self.profile:
                 self.seconds["rank_ic"] += time.perf_counter() - t0
             self.peak_memory = max(self.peak_memory, be.active_memory())
-            if bool(val[1].item()):
+            if val[1] is not None and bool(val[1].item()):
                 self.counts["range"] += 1
                 return Outcome(reason="float32 range")
             share = float(noise.item())

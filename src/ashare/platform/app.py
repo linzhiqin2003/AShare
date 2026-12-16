@@ -7,7 +7,7 @@ import asyncio
 import hashlib
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -35,6 +35,7 @@ from .preferences import Preferences
 from .preferences import routes as preference_routes
 from .runner import Manager, configure_logging
 from .storage import EVENT_PAGE, Store, dumps
+from .workers import close_after_failure
 
 LOG = logging.getLogger("ashare.platform")
 STATIC = Path(__file__).parent / "static"
@@ -182,23 +183,46 @@ class TabRequest(BaseModel):
 
 
 def create_app(root=None, *, data_root=None, manager_factory=Manager, access=None):
-    from ashare.paths import DataLocationError
-
     store = Store(root or platform_dir())
-    configure_logging(store.root)
-    manager = manager_factory(store, data_root=data_root)
-    benchmarks = Benchmarks(data_root)
-    holdings = Holdings(store, data_root)
-    preferences = Preferences(store.root)
-    backtests = backtest_router(
-        store.root, data_root, default_benchmark=preferences.benchmark
-    )
+    manager = backtests = None
+    try:
+        configure_logging(store.root)
+        manager = manager_factory(store, data_root=data_root)
+        benchmarks = Benchmarks(data_root)
+        holdings = Holdings(store, data_root)
+        preferences = Preferences(store.root)
+        backtests = backtest_router(
+            store.root, data_root, default_benchmark=preferences.benchmark
+        )
+        return _build_app(
+            store,
+            manager,
+            benchmarks,
+            holdings,
+            preferences,
+            backtests,
+            data_root,
+            access,
+        )
+    except BaseException:
+        # 应用尚未交给服务器，lifespan 和路由的关闭回调都不会执行。
+        close_after_failure(getattr(backtests, "jobs", None), manager, store)
+        raise
+
+
+def _build_app(
+    store, manager, benchmarks, holdings, preferences, backtests, data_root, access
+):
+    from ashare.paths import DataLocationError
 
     @asynccontextmanager
     async def lifespan(app):
-        yield
-        manager.close()
-        store.close()
+        # 回测路由自行关闭其监控。先停研究任务，再等待持仓写完。
+        try:
+            yield
+        finally:
+            with closing(store):
+                manager.close()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.store, app.state.manager = store, manager

@@ -3209,6 +3209,54 @@ pub struct Stepper {
     pub day: usize,
 }
 
+/// A snapshot with borrowed dense panels. Only the other fields, including
+/// the lengths and presence flag, are staged in the intermediate buffer.
+pub struct SnapshotParts<'a> {
+    fields: Vec<u8>,
+    daily_at: usize,
+    positions_at: usize,
+    daily: &'a [f64],
+    positions: &'a [f64],
+}
+
+impl SnapshotParts<'_> {
+    /// Exact destination size, including the trailing CRC.
+    pub fn encoded_len(&self) -> Option<usize> {
+        self.fields
+            .len()
+            .checked_add(std::mem::size_of_val(self.daily))?
+            .checked_add(std::mem::size_of_val(self.positions))?
+            .checked_add(4)
+            .filter(|&len| len <= isize::MAX as usize)
+    }
+
+    /// Write the same bytes as `Stepper::encode` into a caller-owned buffer.
+    pub fn write_to(&self, dest: &mut [u8]) -> Result<(), &'static str> {
+        if self.encoded_len() != Some(dest.len()) {
+            return Err("snapshot: invalid destination size");
+        }
+        let (body, crc) = dest.split_at_mut(dest.len() - 4);
+        let mut rest = &mut *body;
+        let mut start = 0;
+        for (end, values) in [
+            (self.daily_at, self.daily),
+            (self.positions_at, self.positions),
+        ] {
+            let (prefix, after) = rest.split_at_mut(end - start);
+            prefix.copy_from_slice(&self.fields[start..end]);
+            let (panel, after) = after.split_at_mut(std::mem::size_of_val(values));
+            for (chunk, value) in panel.chunks_exact_mut(8).zip(values) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            rest = after;
+            start = end;
+        }
+        rest.copy_from_slice(&self.fields[start..]);
+        crc.copy_from_slice(&codec::crc32(body).to_le_bytes());
+        Ok(())
+    }
+}
+
 /// Format version 2: a CRC-32 of everything before it closes the blob.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"PBTSTEP3";
 
@@ -3472,14 +3520,38 @@ impl Stepper {
     }
     /// Serialize; `header` fingerprints the inputs the snapshot belongs to.
     pub fn encode(&self, header: &[u64], v: &Vectors<'_>) -> Vec<u8> {
+        let (mut w, _, _) = self.snapshot_fields(header, v, true);
+        let crc = codec::crc32(&w);
+        w.extend_from_slice(&crc.to_le_bytes());
+        w
+    }
+    /// Defer the dense panels for an exact-sized destination. Caller-owned
+    /// state vectors are fully encoded before this method returns.
+    pub fn snapshot_parts(&self, header: &[u64], v: &Vectors<'_>) -> SnapshotParts<'_> {
+        let (fields, daily_at, positions_at) = self.snapshot_fields(header, v, false);
+        SnapshotParts {
+            fields,
+            daily_at,
+            positions_at,
+            daily: &self.core.out.daily,
+            positions: self.core.out.positions.as_deref().unwrap_or_default(),
+        }
+    }
+    fn snapshot_fields(
+        &self,
+        header: &[u64],
+        v: &Vectors<'_>,
+        inline: bool,
+    ) -> (Vec<u8>, usize, usize) {
         let c = &self.core;
         let o = &c.out;
-        let est = 4096
-            + o.daily.len() * 8
-            + o.positions.as_ref().map_or(0, |p| p.len() * 8)
+        let mut est = 4096
             + o.trades.as_ref().map_or(0, |t| t.len() * 72)
             + o.contribution.len() * 8
             + v.shares.len() * 48;
+        if inline {
+            est += o.daily.len() * 8 + o.positions.as_ref().map_or(0, |p| p.len() * 8);
+        }
         let mut w = Vec::with_capacity(est);
         w.extend_from_slice(if c.portfolio.is_some() {
             b"PBTSTEP5"
@@ -3489,8 +3561,19 @@ impl Stepper {
             SNAPSHOT_MAGIC
         });
         codec::put_slice(header, &mut w);
-        codec::put_slice(&o.daily, &mut w);
-        codec::put_option_slice(o.positions.as_deref(), &mut w);
+        let (daily_at, positions_at) = if inline {
+            codec::put_slice(&o.daily, &mut w);
+            codec::put_option_slice(o.positions.as_deref(), &mut w);
+            (0, 0)
+        } else {
+            o.daily.len().put(&mut w);
+            let at = w.len();
+            o.positions.is_some().put(&mut w);
+            if let Some(positions) = &o.positions {
+                positions.len().put(&mut w);
+            }
+            (at, w.len())
+        };
         codec::put_option_slice(o.trades.as_deref(), &mut w);
         codec::put_slice(&o.events, &mut w);
         o.counts.put(&mut w);
@@ -3539,9 +3622,7 @@ impl Stepper {
         if let Some(p) = &c.portfolio {
             p.put(&mut w);
         }
-        let crc = codec::crc32(&w);
-        w.extend_from_slice(&crc.to_le_bytes());
-        w
+        (w, daily_at, positions_at)
     }
     /// Restore a snapshot into `self` and `v`; the header must match exactly.
     /// On any error both the stepper and the caller's vectors remain unchanged.
@@ -3826,6 +3907,47 @@ fn step_day<const CLASSIC: bool, const FUT: bool, const C: bool>(
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn split_snapshots_match_contiguous_encoding() {
+        let values = vec![
+            -0.0,
+            f64::from_bits(0x7ff8_1234_0000_0001),
+            f64::from_bits(0xfff0_0000_0000_0001),
+            f64::INFINITY,
+            -17.125,
+        ];
+        let mut sim = Stepper::new_empty();
+        let header = [0, 77, u64::MAX];
+        let vectors = Vectors {
+            shares: &mut [1.0],
+            last: &mut [-0.0],
+            basis: &mut [1.5],
+            cost: &mut [0.0],
+            peak: &mut [2.0],
+            entry: &mut [-1],
+        };
+        for daily in [Vec::new(), values.clone(), values.repeat(30_000)] {
+            sim.core.out.daily = daily;
+            for positions in [None, Some(Vec::new()), Some(values.clone())] {
+                sim.core.out.positions = positions;
+                let expected = sim.encode(&header, &vectors);
+                let parts = sim.snapshot_parts(&header, &vectors);
+                assert_eq!(parts.encoded_len(), Some(expected.len()));
+                assert_eq!(
+                    parts.fields.len() + 4 + 8 * (parts.daily.len() + parts.positions.len()),
+                    expected.len()
+                );
+                let mut buffer = vec![0xa5; expected.len() + 1];
+                assert!(parts.write_to(&mut buffer).is_err());
+                assert!(parts.write_to(&mut buffer[..expected.len() - 1]).is_err());
+                assert!(buffer.iter().all(|&b| b == 0xa5));
+                buffer.pop();
+                parts.write_to(&mut buffer).unwrap();
+                assert_eq!(buffer, expected);
+            }
+        }
+    }
 
     #[test]
     fn auto_batches_share_the_current_rayon_pool() {

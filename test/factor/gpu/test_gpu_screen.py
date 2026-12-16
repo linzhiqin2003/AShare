@@ -188,3 +188,65 @@ def test_rows_prefix_matches_full(setup):
         assert a.ic is not None and len(a.ic) == len(b.ic)
         assert a.ic[:k].tobytes() == b.ic[:k].tobytes()
         assert np.isnan(a.ic[k:]).all()
+
+
+def test_root_negate_stripping_invariance(setup):
+    """根部 negate 剥离：同一批里的 E、-E、--E 共享底层计算，日 IC 精确取反，退化/越界原因一致。"""
+    _, _, sc = setup
+    close, low, amount = field("close"), field("low"), field("amount")
+    e_ok = call("ts_zscore", close, window=20)
+    e_neg = call("negate", e_ok)
+    e_dbl = call("negate", e_neg)
+    e_tie = call("ts_corr", low, call("negate", low), window=10)
+    e_tie_neg = call("negate", e_tie)
+    e_oob = call("cs_rank", amount * amount * amount * amount / (close * close))
+    e_oob_neg = call("negate", e_oob)
+
+    batched = sc.daily_ic([e_ok, e_neg, e_dbl, e_tie, e_tie_neg, e_oob, e_oob_neg])
+    assert (
+        batched[0].ic is not None
+        and batched[1].ic is not None
+        and batched[2].ic is not None
+    )
+    assert np.array_equal(batched[1].ic, -batched[0].ic, equal_nan=True)
+    assert batched[2].ic.tobytes() == batched[0].ic.tobytes()
+    assert batched[1].noise == batched[0].noise == batched[2].noise
+    assert batched[3].reason == batched[4].reason == "rounding ties"
+    assert batched[5].reason == batched[6].reason == "float32 range"
+
+    # 单根分别跑也与同批逐位一致
+    for e, oc in zip((e_ok, e_neg, e_dbl), batched[:3], strict=True):
+        (single,) = sc.daily_ic([e])
+        assert single.ic.tobytes() == oc.ic.tobytes()
+
+
+def test_rows_prefix_matches_full_long_windows(setup):
+    """长窗口（W=60/120）在非分块整数倍 rows=200 上与整段前 200 行逐位一致（验证固定 BT 与 T 无关）。"""
+    view, fe, sc = setup
+    from ashare.factor.mining.gpu import Screener
+
+    close, vol = field("close"), field("volume")
+    exprs = [
+        call("ts_mean", close, window=60),
+        call("ts_std", close, window=60),
+        call("ts_zscore", close, window=120),
+        call("ts_corr", close, vol, window=60),
+        call("ts_corr", close, vol, window=120),
+        call("ts_decay_linear", close, window=120),
+        call("ts_slope", close, window=60),
+        call("ts_max", close, window=60),
+        call("ts_min", close, window=120),
+        call("ts_rank", close, window=60, normalize=True),
+        call("ts_rank", close, window=120, normalize=True),
+        call("ts_argmax", close, window=60),
+        call("ts_skew", close, window=60),
+    ]
+    k = 200
+    part = Screener(view, fe.universe, fe.returns[fe.screen_horizon], rows=k).daily_ic(
+        exprs
+    )
+    full = sc.daily_ic(exprs)
+    for e, a, b in zip(exprs, part, full, strict=True):
+        assert b.ic is not None and a.ic is not None, str(e)
+        assert a.ic[:k].tobytes() == b.ic[:k].tobytes(), str(e)
+        assert np.isnan(a.ic[k:]).all(), str(e)
