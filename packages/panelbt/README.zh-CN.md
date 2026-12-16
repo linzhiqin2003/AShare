@@ -35,8 +35,10 @@ np.testing.assert_allclose(result.nav, [1.0, 1.025, 1.125])
 `GroupWeightTargets(labels, long_group, short_group=-1, long_budget=1,
 short_budget=0)` 让多条组合共享分组标签，不展开每组完整目标矩阵。
 `keep_weights=False` 只保留日序列；批量模式也支持逐组合选择是否保留持仓。
-权重引擎在计算期间释放 GIL，调用 NumPy 点积时重新获取。调用方须保证输入不被并发修改。借用的数组视图临时设为只读，
-最后一个重叠调用结束后恢复原有标志，异常退出也恢复；这不能锁住同一内存的既有别名。
+权重引擎在计算期间释放 GIL，包括调用点积内核时。借用的视图临时设为只读，
+最后一个重叠调用结束后恢复原有标志，异常退出也恢复。对 NumPy 无法恢复可写
+标志的输入（如部分 DLPack 数组），引擎和价格缓存绑定同一内存上的独立只读视图。
+借用期间请勿通过原数组或其他别名修改输入。
 旧 NumPy 实现保存在
 `panelbt.reference_weights`，用于逐位验证。
 

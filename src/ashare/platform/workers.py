@@ -11,6 +11,16 @@ LOG = logging.getLogger("ashare.platform")
 _STOP = object()
 
 
+def close_after_failure(*resources):
+    """初始化失败时按给定顺序释放资源，避免单项清理失败中断回收或覆盖原错。"""
+    for resource in resources:
+        if resource is not None:
+            try:
+                resource.close()
+            except Exception:
+                LOG.exception("平台初始化失败后关闭资源出错")
+
+
 def _forward(pending, writer, ready):
     try:
         with writer, ready:
