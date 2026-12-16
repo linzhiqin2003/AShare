@@ -30,8 +30,16 @@ jobs:
           python-version: "3.13"
       - name: Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install --no-self-update
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.ACT == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
+          version: "0.13.15"
           enable-cache: true
       - name: ruff
         run: |
@@ -53,6 +61,13 @@ jobs:
           python-version: "3.13"
       - name: Rust 工具链（版本见 rust-toolchain.toml）
         run: rustup toolchain install --no-self-update
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.ACT == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: cargo test
         run: cargo test --workspace --locked
 
@@ -62,10 +77,22 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # 让 uv 发现与另外两个任务相同的工具缓存解释器，避免另下同版 Python。
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
       - name: Rust 工具链（构建原生扩展，版本见 rust-toolchain.toml）
         run: rustup toolchain install --no-self-update
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.ACT == 'true'
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
+          version: "0.13.15"
           enable-cache: true
           python-version: "3.13"
       - name: 从锁文件安装（--locked：macOS 生成的锁在 Linux 上也要能用）
