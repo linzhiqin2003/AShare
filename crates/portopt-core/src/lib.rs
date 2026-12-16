@@ -127,6 +127,95 @@ fn column_variance(x: &[f64], n: usize, j: usize, weights: &[f64], lags: usize) 
     variance.max(0.)
 }
 
+const BIAS_WIDTH: usize = 512;
+
+#[derive(Clone, Copy, Default)]
+struct BiasWindow {
+    sum: f64,
+    square: f64,
+    count: usize,
+}
+
+impl BiasWindow {
+    fn update<const ADD: bool>(&mut self, value: f64) {
+        if value.is_finite() {
+            if ADD {
+                self.sum += value;
+                self.square += value * value;
+                self.count += 1;
+            } else {
+                self.sum -= value;
+                self.square -= value * value;
+                self.count -= 1;
+            }
+        }
+    }
+
+    fn deviation(&self, window: usize) -> f64 {
+        if self.count == window {
+            ((self.square - self.sum * self.sum / window as f64) / (window - 1) as f64)
+                .max(0.)
+                .sqrt()
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+fn normalized_return(realized: f64, predicted: f64) -> f64 {
+    if predicted > 0. {
+        realized / predicted
+    } else {
+        f64::NAN
+    }
+}
+
+struct BiasPanel<'a> {
+    r: &'a [f64],
+    p: &'a [f64],
+    n: usize,
+    window: usize,
+    width: usize,
+}
+
+impl BiasPanel<'_> {
+    fn update<const ADD: bool>(&self, start: usize, states: &mut [BiasWindow]) {
+        let range = start..start + states.len();
+        let row = self.r[range.clone()].iter().zip(&self.p[range]);
+        for (state, (&r, &p)) in states.iter_mut().zip(row) {
+            state.update::<ADD>(normalized_return(r, p));
+        }
+    }
+
+    // Each nalgebra column is one output day. Splitting its rows partitions
+    // the assets without a transpose or a second panel of intermediate values.
+    fn fill(&self, first: usize, mut dest: nalgebra::DMatrixViewMut<'_, f64>) {
+        let width = dest.nrows();
+        if width > self.width {
+            let mid = width / 2;
+            let (left, right) = dest.rows_range_pair_mut(0..mid, mid..);
+            rayon::join(|| self.fill(first, left), || self.fill(first + mid, right));
+            return;
+        }
+
+        let mut states = vec![BiasWindow::default(); width];
+        for i in 0..self.window - 1 {
+            self.update::<true>(i * self.n + first, &mut states);
+        }
+        for (i, mut day) in dest.column_iter_mut().enumerate() {
+            // Recompute the same ratio on eviction instead of keeping a ring
+            // of window * width observations per task.
+            if i > 0 {
+                self.update::<false>((i - 1) * self.n + first, &mut states);
+            }
+            self.update::<true>((i + self.window - 1) * self.n + first, &mut states);
+            for (value, state) in day.iter_mut().zip(states.iter()) {
+                *value = state.deviation(self.window);
+            }
+        }
+    }
+}
+
 pub fn rolling_bias(
     r: &[f64],
     p: &[f64],
@@ -135,42 +224,37 @@ pub fn rolling_bias(
     window: usize,
     threads: usize,
 ) -> Result<Vec<f64>, String> {
-    let columns: Vec<Vec<f64>> = pool(threads)?.install(|| {
+    let pool = pool(threads)?;
+    if n >= 512 && t >= 128 && (2..=t).contains(&window) {
+        let rows = t - window + 1;
+        let mut out = vec![0.; rows * n];
+        let panel = BiasPanel {
+            r,
+            p,
+            n,
+            window,
+            width: n.div_ceil(pool.current_num_threads()).clamp(16, BIAS_WIDTH),
+        };
+        pool.install(|| {
+            panel.fill(0, nalgebra::DMatrixViewMut::from_slice(&mut out, n, rows));
+        });
+        return Ok(out);
+    }
+    let columns: Vec<Vec<f64>> = pool.install(|| {
         (0..n)
             .into_par_iter()
             .map(|j| {
-                let mut sum = 0.;
-                let mut square = 0.;
-                let mut count = 0usize;
+                let mut state = BiasWindow::default();
                 let mut ring = vec![f64::NAN; window];
                 let mut out = Vec::with_capacity(t - window + 1);
                 for i in 0..t {
                     let idx = i % window;
-                    let old = ring[idx];
-                    if old.is_finite() {
-                        sum -= old;
-                        square -= old * old;
-                        count -= 1;
-                    }
-                    let v = if p[i * n + j] > 0. {
-                        r[i * n + j] / p[i * n + j]
-                    } else {
-                        f64::NAN
-                    };
+                    state.update::<false>(ring[idx]);
+                    let v = normalized_return(r[i * n + j], p[i * n + j]);
                     ring[idx] = v;
-                    if v.is_finite() {
-                        sum += v;
-                        square += v * v;
-                        count += 1;
-                    }
+                    state.update::<true>(v);
                     if i + 1 >= window {
-                        out.push(if count == window {
-                            ((square - sum * sum / window as f64) / (window - 1) as f64)
-                                .max(0.)
-                                .sqrt()
-                        } else {
-                            f64::NAN
-                        });
+                        out.push(state.deviation(window));
                     }
                 }
                 out
