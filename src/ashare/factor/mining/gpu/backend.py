@@ -216,7 +216,7 @@ def probe():
         import mlx.core as mx
     except ImportError as exc:
         raise GpuUnavailable(
-            "没装 MLX：GPU 粗筛要可选依赖 gpu（uv sync --extra gpu；Linux 上装 mlx[cuda12]）"
+            "没装 MLX：GPU 粗筛要可选依赖 gpu（uv sync --extra gpu；Linux 上 CUDA 12 装 mlx[cuda12]，CUDA 13 装 mlx[cuda13]）"
         ) from exc
     if sys.platform == "darwin":
         platform = "metal"
@@ -232,7 +232,7 @@ def probe():
         raise GpuUnavailable(
             f"MLX {mx.__version__} 在这台机器上看不到 GPU（{platform}）："
             + ("需要 Apple 芯片" if platform == "metal" else
-               "需要 NVIDIA 驱动 >= 550、算力 >= SM 7.5，并安装 mlx[cuda12]")
+               "需要 NVIDIA 驱动 >= 550、算力 >= SM 7.5，并安装 mlx[cuda12]（驱动 >= 580 且系统为 CUDA 13 时安装 mlx[cuda13]）")
         )  # fmt: skip
     try:
         info = mx.device_info()
@@ -252,9 +252,10 @@ class MLXBackend(Backend):
         self.platform = platform
         self.device = f"{platform}:{device_name}"
         self.stream = mx.gpu
-        # 单线程组基数排序内核（Rank IC / cs_rank）线程数上限：Metal 默认 512（NSG=16），
-        # CUDA 默认 256（NSG=8，每块寄存器远低于 SM 上限）。差分测试覆盖 512 / 256 / 64。
-        self.rank_group = 512 if platform == "metal" else 256
+        # 单线程组基数排序内核（Rank IC / cs_rank）线程数上限：Metal 与 CUDA 均默认 512（NSG=16）；
+        # WLMS 基数排序低寄存器占用，Tesla T4（SM 7.5）实测 512 较 256 rank_ic 快 36%、cs_rank 快 27%，
+        # N=8192 误差 0.0。差分测试同时覆盖 512 / 256 / 64。
+        self.rank_group = 512
         make = mx.fast.cuda_kernel if platform == "cuda" else mx.fast.metal_kernel
         header = CUDA_HEADER if platform == "cuda" else METAL_HEADER
         self._kernels = {}
@@ -274,8 +275,22 @@ class MLXBackend(Backend):
         except GpuUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001 —— 编译或首次运行失败
+            msg = str(exc)
+            hint = ""
+            if platform == "cuda" and any(
+                tok in msg
+                for tok in (
+                    "cuda_fp8.hpp",
+                    "cuda_fp4.hpp",
+                    "__NV_SILENCE_DEPRECATION_BEGIN",
+                )
+            ):
+                hint = (
+                    "（检测到系统 CUDA 13 头文件与 mlx[cuda12] NVRTC 不兼容："
+                    "驱动 >= 580 时请改用 mlx[cuda13]，或将 CUDA_PATH 指向 CUDA 12 目录）"
+                )
             raise GpuUnavailable(
-                f"GPU 内核在 {self.device} 上编译或运行失败：{type(exc).__name__}: {exc}"
+                f"GPU 内核在 {self.device} 上编译或运行失败：{type(exc).__name__}: {exc}{hint}"
             ) from exc
         self._ret = None  # (returns 数组, 排序状态)
 

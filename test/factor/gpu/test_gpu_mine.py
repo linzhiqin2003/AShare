@@ -250,3 +250,23 @@ def test_gpu_unable_to_compute_is_rechecked(tmp_path, panel, monkeypatch):
     assert assert_same_selection(cpu, gpu, tmp_path / "cpu", tmp_path / "gpu") == 0
     g = gpu.summary["gpu"]
     assert g["dropped"] == 0 and g["rechecked"] == gpu.summary["evaluated"] > 0
+
+
+def test_cuda13_nvrtc_mismatch_gives_actionable_hint(monkeypatch):
+    """回归：Linux CUDA 13 头文件下装了 mlx[cuda12] 报 cuda_fp8.hpp 错误时，抛出带 mlx[cuda13] 提示的 GpuUnavailable。"""
+    from types import SimpleNamespace
+
+    from ashare.factor.mining.gpu import backend as gpu_backend
+
+    def fake_cuda_kernel(**_kw):
+        raise RuntimeError(
+            "/usr/local/cuda/include/cuda_fp8.hpp(120): error: __NV_SILENCE_DEPRECATION_BEGIN"
+        )
+
+    fake_mx = SimpleNamespace(
+        gpu="gpu",
+        fast=SimpleNamespace(cuda_kernel=fake_cuda_kernel),
+    )
+    monkeypatch.setattr(gpu_backend, "probe", lambda: (fake_mx, "cuda", "Tesla T4"))
+    with pytest.raises(GpuUnavailable, match=r"mlx\[cuda13\]"):
+        gpu_backend.MLXBackend()
