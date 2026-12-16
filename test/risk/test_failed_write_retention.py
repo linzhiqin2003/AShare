@@ -115,17 +115,22 @@ def test_failed_member_releases_array_inside_compression(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.npz"))
 
 
-def test_restricted_frame_access_preserves_the_write_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("denied", [PermissionError, SystemExit])
+def test_restricted_frame_access_preserves_the_write_error(
+    tmp_path, monkeypatch, denied
+):
     cache = ModelCache(tmp_path)
     failure = OSError(28, "disk full")
     attempted = []
+    writers = []
 
     def fail(*args, **kwargs):
+        writers.append(cache._writer)
         raise failure
 
     def deny():
-        attempted.append(True)
-        raise PermissionError("禁止检查帧")
+        attempted.append(writers[0].error is failure)
+        raise denied("禁止检查帧")
 
     monkeypatch.setattr(cache_module.np, "savez", fail)
     monkeypatch.setattr(cache_module, "_release_write_frames", deny)

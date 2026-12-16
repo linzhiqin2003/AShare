@@ -94,7 +94,10 @@ def _release_write_frames():
     # 保留原异常和栈位置，只清理这次写入中已返回的调用。
     # 重用异常可能附有之前的回溯，不能跨过本次调用边界。
     tb = sys.exc_info()[2]
-    while tb is not None and (child := tb.tb_next) is not None:
+    # 等待线程可能已经拿到并重新抛出了这个异常。
+    if tb is None or tb.tb_frame is not sys._getframe(1):
+        return
+    while (child := tb.tb_next) is not None:
         if child.tb_frame.f_back is not tb.tb_frame:
             break
         child.tb_frame.clear()
@@ -168,15 +171,15 @@ class _Writer:
                     partial(self._write_ordered, sequence, write, payload),
                 )
             except BaseException as error:  # noqa: BLE001 - 原样交回调用方线程
-                try:
-                    _release_write_frames()
-                except Exception:
-                    # 审计限制或挂起的帧都不应掩盖写入异常。
-                    pass
                 with self.condition:
                     if self.error is None:
                         self.error = error
                     self.condition.notify_all()
+                # 先通知等待者。清理可能触发审计钩子，不能持锁或让它中断队列。
+                try:
+                    _release_write_frames()
+                except BaseException:  # noqa: BLE001 - 保留首次写入异常
+                    pass
             else:
                 with self.condition:
                     self.finished += 1
