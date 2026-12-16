@@ -3,7 +3,6 @@
 import asyncio
 import json
 import math
-import shutil
 import subprocess
 import sys
 from fractions import Fraction
@@ -1242,14 +1241,23 @@ def hk_fault_template(tmp_path_factory):
         root, manifest = store.data_root, store.manifest_path
         del store
         assert not manifest.with_suffix(".sqlite3-wal").exists()
-        yield root
+        # 只保留不可变内容，临时库在第一个用例恢复之前就释放。
+        return tuple(
+            (path.relative_to(root), None if path.is_dir() else path.read_bytes())
+            for path in sorted(root.rglob("*"))
+        )
 
 
-def _copy_hk_fault_store(hk_fault_template, tmp_path):
-    # 用例会原地写面板和清单，不能使用硬链接。
-    root = shutil.copytree(
-        hk_fault_template, tmp_path / "root", copy_function=shutil.copyfile
-    )
+def _copy_hk_fault_store(template, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    # 路径排序使父目录先于子目录，每个文件都独立写入。
+    for relative, content in template:
+        path = root / relative
+        if content is None:
+            path.mkdir()
+        else:
+            path.write_bytes(content)
     return Store(root, "hk")
 
 
@@ -1264,23 +1272,20 @@ def hk_fault_store(request, tmp_path):
 
 def test_hk_fault_copies_are_independent(hk_fault_template, tmp_path):
     store = _copy_hk_fault_store(hk_fault_template, tmp_path)
-    template = hk_fault_template / "hk"
     current = store.root / "panel_all" / "current.json"
     panel = current.parent / json.loads(current.read_text())["version"] / "close.npy"
     key = f"hk_daily/{DAYS[6]}"
     raw = store.root / store.get(key)["file"]
-    for target in (store.manifest_path, raw, panel):
-        original = template / target.relative_to(store.root)
-        assert not target.samefile(original)
-    before = (template / panel.relative_to(store.root)).read_bytes()
-    assert panel.read_bytes() == before
+    before = panel.read_bytes()
     panel.write_bytes(b"corrupt")
-    assert (template / panel.relative_to(store.root)).read_bytes() == before
     store.mark(key, {"status": "failed"})
     assert store.get(key)["status"] == "failed"
-    assert (
-        Store(hk_fault_template, "hk", readonly=True).get(key)["status"] == "complete"
-    )
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        restored = _copy_hk_fault_store(hk_fault_template, Path(directory))
+        for target in (store.manifest_path, raw, panel):
+            assert not target.samefile(restored.root / target.relative_to(store.root))
+        assert (restored.root / panel.relative_to(store.root)).read_bytes() == before
+        assert restored.get(key)["status"] == "complete"
 
 
 @pytest.mark.parametrize("field", sorted(PANEL_FAULTS))
