@@ -8,6 +8,12 @@ import sys
 from datetime import time, timedelta
 from pathlib import Path
 
+# 模块入口列插件时只需参数解析与注册。直接导入本模块时保留原有运行器接口。
+if __name__ == "__main__" and sys.argv[1:2] == ["plugins"]:
+    from .ops.cli import main as ops_main
+
+    raise SystemExit(ops_main(sys.argv[1:]))
+
 from paperbroker import Broker, replay
 from paperbroker.journal import canonical, durable_write
 
