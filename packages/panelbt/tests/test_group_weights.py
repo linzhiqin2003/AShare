@@ -154,3 +154,24 @@ def test_fast_skips_grouping_errors_and_preserves_book_shapes():
         )
     with pytest.raises(ValueError, match="weights_only"):
         panelbt.run_group_weights(*args, **opts, weights_only="false")
+
+
+def test_price_cache_preserves_external_buffer_identity_and_flags():
+    args, opts = inputs()
+    expected = panelbt.run_group_weights(*args, **opts)
+    signal, price, close, adj, cap, pools = args
+    price = np.lib.stride_tricks.as_strided(price)
+    cap = np.lib.stride_tricks.as_strided(cap)
+    cache = panelbt.GroupExposureCache(cap, pools, close, adj, 21)
+    with cache.with_prices(price, 22) as bound:
+        assert not bound._price.flags.writeable
+        assert not bound._arrays[0].flags.writeable
+        assert np.shares_memory(price, bound._price)
+        assert np.shares_memory(cap, bound._arrays[0])
+        assert not close.flags.writeable
+        result = panelbt.run_group_weights(
+            signal, price, close, adj, cap, pools, **opts, exposure_cache=bound
+        )
+        for a, b in zip(expected, result, strict=True):
+            identical(a, b)
+    assert all(a.flags.writeable for a in (price, close, adj, cap, *pools))
