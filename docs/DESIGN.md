@@ -1399,6 +1399,7 @@ CLI 用 `platform_dir(service=True)` 共享网页结果库，按结果目录以�
 - **`FeedAdapter` 与 `HookPlugin` 契约**：`FeedAdapter` 统一 `connect/close/status/subscribe/poll`；`HookPlugin` 提供 `on_before_order / on_after_order / on_fill / on_day_settled / on_error` 生命周期扩展点。
 - **预交易风控与合规门（`RiskGuard`，位于适配器之前）**：外部券商默认 `dry_run=True`（只记审计日志不发真实委托，必须人工显式关闭）；内置单笔金额、单股权重、单日笔数、每秒速率、价格偏离、可卖数量与禁买名单 7 项检查，以及 `pause()` / `resume()` / `cancel_all()` 人工干预开关。
 - **与 `ashare.paper.ops` 集成**：`strategy.json` 保持 v1 100% 向后兼容（缺省仍走内置 `paper` + `tushare_rt`），可选声明 `broker`、`feed`、`hooks`、`risk`；命令行新增 `python -m ashare.paper plugins list`；任何合规插件产出的标准化日报均可直接走 `daily reconcile` 与 `panelbt` 影子对账。
+- **只读插件清单**：统一命令行和模拟盘模块入口列举插件时仅解析参数并走原有的严格发现流程，不提前加载行情源、报盘运行器和日常调度环境。第三方入口点仍按注册顺序加载自身需要的依赖。
 
 原则：**以查询为准，推送只用来触发查询**。回调线程里只做入队，不做业务处理，不发同步查询（miniQMT 在回调里同步查询会卡死）。
 

@@ -7,8 +7,10 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .context import Context, Exit, StageResult, configure_logging
+if TYPE_CHECKING:
+    from .context import Context, StageResult
 
 
 def _common(p):
@@ -142,6 +144,8 @@ def main(argv: list[str]) -> int:
                 for name, spec in specs.items():
                     print(group, name, spec["description"], spec["origin"], sep="\t")
         return 0
+    from .context import Context, configure_logging
+
     ctx = Context.create(
         getattr(args, "data_dir", None), getattr(args, "paper_dir", None)
     )
@@ -207,6 +211,8 @@ def _daily(ctx: Context, args) -> int:
                 ensure_ascii=False,
             )
         )
+        from .context import Exit
+
         return int(Exit.USAGE)
     return _print(
         run(
@@ -310,5 +316,7 @@ def _account(ctx: Context, args) -> int:
             print(json.dumps(items, ensure_ascii=False, indent=2))
     except (accounts.AccountError, json.JSONDecodeError) as error:
         print(json.dumps(dict(message=str(error)), ensure_ascii=False), file=sys.stderr)
+        from .context import Exit
+
         return int(Exit.USAGE)
     return 0
