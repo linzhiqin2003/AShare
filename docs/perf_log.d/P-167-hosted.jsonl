@@ -1,0 +1,8 @@
+{"pr":80,"run":49503925443,"task":"rust-test","job":152401088032,"archives":100,"index_to_last_crate_s":1.474}
+{"pr":80,"run":49503925443,"task":"lint","job":152401088162,"archives":100,"index_to_last_crate_s":0.73}
+{"pr":81,"run":49509136973,"task":"rust-test","job":152418985590,"archives":100,"index_to_last_crate_s":0.774}
+{"pr":81,"run":49509136973,"task":"lint","job":152418986001,"archives":100,"index_to_last_crate_s":1.002}
+{"pr":82,"run":49513587232,"task":"lint","job":152434380681,"archives":100,"index_to_last_crate_s":0.456}
+{"pr":82,"run":49513587232,"task":"rust-test","job":152434380733,"archives":100,"index_to_last_crate_s":0.89}
+{"pr":83,"run":49526351867,"task":"rust-test","job":152478794151,"archives":100,"index_to_last_crate_s":0.98}
+{"pr":83,"run":49526351867,"task":"lint","job":152478794745,"archives":100,"index_to_last_crate_s":0.485}

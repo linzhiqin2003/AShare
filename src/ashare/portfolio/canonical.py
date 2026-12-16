@@ -151,7 +151,8 @@ def canonicalize(problem, *, factor_constraints=True):
     q = linear_objective(p, free_idx)
     eq = [
         sparse.hstack(
-            (-sparse.csc_matrix(b_free.T), sparse.eye(k), Z(k, 2 * nf)), format="csc"
+            (-sparse.csc_matrix(b_free.T), sparse.eye(k, format="csc"), Z(k, 2 * nf)),
+            format="csc",
         ),
         sparse.hstack((identity, Z(nf, k), -identity, identity), format="csc"),
     ]
@@ -206,7 +207,9 @@ def canonicalize(problem, *, factor_constraints=True):
         lo_orig = free_idx[valid_lo]
         ineq_updates.append(lambda p, lo, hi, af, df, ix=lo_orig: -lo[ix])
     inequalities.append(
-        sparse.hstack((Z(2 * nf, nf + k), -sparse.eye(2 * nf)), format="csc")
+        sparse.hstack(
+            (Z(2 * nf, nf + k), -sparse.eye(2 * nf, format="csc")), format="csc"
+        )
     )
     limits.append(np.zeros(2 * nf))
     ineq_updates.append(lambda p, lo, hi, af, df: np.zeros(2 * nf))
@@ -276,28 +279,32 @@ def canonicalize(problem, *, factor_constraints=True):
             ineq_updates.append(
                 lambda p, lo, hi, af, df: np.full(2, p.constraints.turnover)
             )
-    Aeq, Aineq = (
-        sparse.vstack(eq, format="csc"),
-        sparse.vstack(inequalities, format="csc"),
-    )
+    # 各锥按原行序登记。只在所有块就绪后构造一次完整的 CSC 矩阵。
+    cones = [
+        (0, sum(block.shape[0] for block in eq)),
+        (1, sum(block.shape[0] for block in inequalities)),
+    ]
+    blocks = [*eq, *inequalities]
     b = np.concatenate((*rhs, *limits))
-    A = sparse.vstack((Aeq, Aineq), format="csc")
-    cones = [(0, Aeq.shape[0]), (1, Aineq.shape[0])]
     soc_updates = []
     if c.tracking_error is not None:
         vals, vec = np.linalg.eigh(p.risk.F)
         root = np.sqrt(np.maximum(vals, 0))[:, None] * vec.T
-        risk = sparse.vstack(
+        blocks.extend(
             (
-                sparse.hstack((Z(k, nf), sparse.csc_matrix(root), Z(k, 2 * nf))),
-                sparse.hstack((sparse.diags(np.sqrt(d_free)), Z(nf, k + 2 * nf))),
-            ),
-            format="csc",
+                Z(1, m),
+                sparse.hstack(
+                    (Z(k, nf), -sparse.csc_matrix(root), Z(k, 2 * nf)), format="csc"
+                ),
+                sparse.hstack(
+                    (-sparse.diags(np.sqrt(d_free), format="csc"), Z(nf, k + 2 * nf)),
+                    format="csc",
+                ),
+            )
         )
         if has_fixed:
             s_fix = float(np.sqrt(np.sum(d_fix * (a_fix**2))))
-            soc = sparse.vstack((Z(1, m), -risk, Z(1, m)), format="csc")
-            A = sparse.vstack((A, soc), format="csc")
+            blocks.append(Z(1, m))
             b = np.concatenate((b, [c.tracking_error], np.zeros(k + nf), [s_fix]))
             cones.append((2, k + nf + 2))
             soc_updates.append(
@@ -308,8 +315,6 @@ def canonicalize(problem, *, factor_constraints=True):
                 ]
             )
         else:
-            soc = sparse.vstack((Z(1, m), -risk), format="csc")
-            A = sparse.vstack((A, soc), format="csc")
             b = np.concatenate((b, [c.tracking_error], np.zeros(k + nf)))
             cones.append((2, k + nf + 1))
             soc_updates.append(
@@ -317,6 +322,7 @@ def canonicalize(problem, *, factor_constraints=True):
                     p.constraints.tracking_error, np.zeros(k + nf)
                 ]
             )
+    A = sparse.vstack(blocks, format="csc")
     A.sort_indices()
     P = sparse.triu(P, format="csc")
     return ConicData(
