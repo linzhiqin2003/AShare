@@ -8,6 +8,8 @@ AShare is a quantitative research framework for Chinese A-shares. Define factors
 - **Execution.** A-share rules cover T+1, price limits, suspensions, board lots, minimum commissions, dividends, splits, dividend tax, delistings and unfilled orders. Backtesting and paper trading share fee and order-size rules in [`tradecore`](crates/tradecore/).
 - **Batch screening.** By default, the CPU evaluates every combination. An optional first pass uses MLX on Apple Metal or NVIDIA CUDA to select candidates for CPU evaluation.
 
+![AShare architecture and results](docs/assets/architecture.png)
+
 ## Quick start
 
 Use Python 3.13, [uv](https://docs.astral.sh/uv/) and the [pinned Rust toolchain](rust-toolchain.toml). Run these commands from the repository root. No market data or credentials are needed.
@@ -123,6 +125,19 @@ The first two rows are medians of three runs each. The last row is a single run.
 A separate `panelbt` benchmark used 4,000 days, 5,500 stocks, about 100 holdings and proportional commission only. Rebalancing every 21 days took 2.70 ms and daily rebalancing took 27.60 ms, excluding input preparation. See [engine comparisons](docs/BENCHMARKS.md), [operator benchmarks](docs/PANELOPS_BENCHMARKS.md) and [RQAlpha reconciliation](docs/RECON_RQALPHA.md).
 
 ![Historical benchmark for rebalancing every 21 days, log time scale](docs/assets/backtest-engines.en.svg)
+
+| Engine | Monthly rebalance | With board lots & cash scaling | Daily rebalance |
+|---|---:|---:|---:|
+| **panelbt** (this repo) | **2.7 ms** | **2.5 ms** | **27.6 ms** |
+| Hand-written NumPy, sparse holdings | 9.0 ms | 8.0 ms | 80.7 ms |
+| vectorbt (Numba / Rust) | 1.20 s / 1.29 s | 0.99 s / — | 2.82 s / 1.70 s |
+| bt / backtrader | 7.4 s / 331 s | 3.6 s / 278 s | 44.8 s / 336 s |
+
+- The complete A-share rule set (price limits, suspensions, T+1, minimum commission, dividends/splits with tax, delisting, unfilled order carry-forward) runs in ~**1.7 ms** on the same panel (~**3.5 ms** with an index-futures hedge); peak memory is `0.46 GB` vs `2.6 GB` (bt), `2.9 GB` (backtrader) and `6.6–8.2 GB` (vectorbt).
+- **Factor operators (`panelops`)**: across 68 operators on a 4,000 × 5,500 panel (window 20, 5% missing), single-threaded `panelops` beats NumPy, bottleneck and single-threaded Polars on 67/68 ops, and default multi-threaded beats all libraries on all 68 (`ts_rank` 19 ms, `cs_rank` 27 ms, `rank_ic` 56 ms vs Polars 320 / 296 / 645 ms).
+- **End-to-end research & verification**: evaluating 95 factors + rank IC + full-history fundamental risk model + 61 month-end portfolio solves + full A-share backtest on 4,824 × 5,923 real data runs in **`66.5 s`** (down from `189.6 s`); corporate actions reconcile against exchange adjustment factors across **53,487 events with 0 failures**.
+
+![End-to-end research run before and after the optimisation round](docs/assets/research-run.en.svg)
 
 ## Guides by task
 

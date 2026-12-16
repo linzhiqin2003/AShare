@@ -8,6 +8,8 @@ AShare 是以 A 股为主的量化研究框架。用 Python 定义因子和策�
 - **检验能否成交**。A 股规则覆盖 T+1、涨跌停、停牌、整手、最低佣金、分红送转、红利税、退市和未成交顺延。回测与模拟盘共用 [`tradecore`](crates/tradecore/) 的费用和申报规则。
 - **批量筛选**。默认由 CPU 精算全部组合。可选 MLX 在 Apple Metal 或 NVIDIA CUDA 上做第一轮筛选，再由 CPU 精算候选。
 
+![AShare 的架构与成果](docs/assets/architecture.png)
+
 ## 快速开始
 
 在仓库根目录使用 Python 3.13、[uv](https://docs.astral.sh/uv/) 和 [Rust 工具链](rust-toolchain.toml)。以下步骤不需要行情或数据密钥。
@@ -123,6 +125,19 @@ Apple M5 Pro，24 GiB 统一内存，MLX 0.32.4。A 股样本覆盖 2,187 个交
 单次组合回测另有独立基准。4,000 日 × 5,500 只股票、约 100 只持仓、仅比例佣金，`panelbt` 每 21 日调仓耗时 2.70 ms，每日调仓 27.60 ms，均不含输入准备。见[引擎对比](docs/BENCHMARKS.md)、[算子对比](docs/PANELOPS_BENCHMARKS.md)和 [RQAlpha 逐笔对账](docs/RECON_RQALPHA.md)。
 
 ![每 21 日调仓的历史基准，横轴为对数时间](docs/assets/backtest-engines.svg)
+
+| 引擎 | 每月调仓 | 加整手和现金缩减 | 每日调仓 |
+|---|---:|---:|---:|
+| **panelbt**（本仓库） | **2.7 ms** | **2.5 ms** | **27.6 ms** |
+| 手写 NumPy 逐日循环，稀疏持仓 | 9.0 ms | 8.0 ms | 80.7 ms |
+| vectorbt（Numba / Rust） | 1.20 s / 1.29 s | 0.99 s / — | 2.82 s / 1.70 s |
+| bt / backtrader | 7.4 s / 331 s | 3.6 s / 278 s | 44.8 s / 336 s |
+
+- 完整 A 股规则（涨跌停、停牌、T+1、最低佣金、分红送转及红利税、退市、未成交顺延）在同一面板上约 **1.7 ms**，加股指期货对冲腿约 **3.5 ms**；峰值内存 `0.46 GB`（bt `2.6 GB`、backtrader `2.9 GB`、vectorbt `6.6–8.2 GB`）。
+- **因子算子（`panelops`）**：68 个时序、截面与逐元素算子（4,000 × 5,500 面板、窗口 20、缺失 5%），单线程 67/68 快于 NumPy、bottleneck 与单线程 Polars，默认多线程全部 68 个领先（`ts_rank` 19 ms、`cs_rank` 27 ms、`rank_ic` 56 ms 对 Polars 320 / 296 / 645 ms）。
+- **端到端研究与核验**：真实 4,824 日 × 5,923 股上完成 95 个因子 + 秩 IC + 全历史风险模型 + 61 期组合优化 + A 股规则回测，从 `189.6 s` 降至 **`66.5 s`**；公司行为与交易所复权因子全历史对账 **53,487 个事件，0 个对不上**。
+
+![一次完整研究在优化前后的耗时](docs/assets/research-run.svg)
 
 ## 按任务查文档
 
