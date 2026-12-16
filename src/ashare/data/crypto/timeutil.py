@@ -25,6 +25,14 @@ def millis(value):
     return int(value.timestamp() * 1000)
 
 
+def millis_array(values):
+    """将时间序列转为独立的 UTC 毫秒数组，保留标量解析的错误语义。"""
+    if type(values) is np.ndarray and values.ndim == 1 and values.dtype.kind == "i":
+        return values.astype(np.int64, copy=True)
+    # 无符号整数可能超出 int64，浮点数需要逐项取整，其余类型按原规则解析。
+    return np.asarray([millis(value) for value in values], dtype=np.int64)
+
+
 def iso(value):
     return datetime.fromtimestamp(value / 1000, UTC).isoformat()
 

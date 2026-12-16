@@ -76,13 +76,14 @@ def entry(args):
 
 def weights(args):
     import numpy as np
+    import panelops
 
+    from ashare._targets import weight_arrays
     from ashare.backtest import execution_targets
     from ashare.paths import data_root
     from ashare.platform.backtest import engine
     from ashare.platform.backtest.settings import identity, normalize
     from ashare.platform.runner import PanelCache
-    from ashare.portfolio import to_targets
 
     path = Path(args.path)
     with np.load(path, allow_pickle=False) as file:
@@ -104,7 +105,7 @@ def weights(args):
     if not set(symbols) <= set(panel.symbols):
         raise CLIError("权重包含面板中没有的证券")
     columns = np.array([list(panel.symbols).index(s) for s in symbols], dtype=np.int64)
-    to_targets(
+    weight_arrays(
         np.arange(len(dates)), values, columns
     )  # 所有行先校验，不能因不在窗口而静默跳过坏值。
     engine.ensure_fields(panel, settings)
@@ -122,7 +123,9 @@ def weights(args):
         keep = (dates >= window[0]) & (dates < window[1])
         signal_rows = np.searchsorted(panel.dates, dates[keep]) - first
         targets = execution_targets(
-            to_targets(signal_rows, values[keep], columns), t=stop - first, lag=1
+            panelops.SparseTargets(*weight_arrays(signal_rows, values[keep], columns)),
+            t=stop - first,
+            lag=1,
         )
         result, _, _, report = calculate(
             engine.run_window, panel, None, settings, window, context, targets=targets

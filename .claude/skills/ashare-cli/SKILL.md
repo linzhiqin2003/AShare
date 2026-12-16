@@ -48,9 +48,10 @@ ashare data quote 000001.SZ --adjusted --days 5 --json
 ashare alpha check '-ts_std(turnover,[5,20,60])' --json
 ashare alpha sweep --file templates.txt --neutralize industry,cap+industry --decay 0,6,12 --max-corr 0.70 --json
 ashare alpha sweep --expr '-ts_std(turnover,[5,20,60])' --universe TOP1800 --min-sharpe 1 --min-fitness 0.5 --max-turnover 0.70 --top 10 --workers 2 --threads 2 --json
+ashare alpha sweep --file templates.txt --min-sharpe 1 --min-fitness 0.5 --max-corr 0.70 --gpu --gpu-top 120 --gpu-margin 0.25 --json
 ```
 
-P-068 默认 `weights_only`，按信号合并衰减和调仓变体。仓库基准 312 组仅权重回测约 16 秒，未计求值和读盘。看 total_sims、passed_count 和 survivors。按 IS 夏普降序，相关上限针对与已入选者的 IS 日盈亏绝对相关。粗筛不入因子库。
+P-068 默认 `weights_only`，按信号合并衰减和调仓变体。仓库基准 312 组仅权重回测约 16 秒，未计求值和读盘。看 total_sims、passed_count 和 survivors。按 IS 夏普降序，相关上限针对与已入选者的 IS 日盈亏绝对相关。粗筛不入因子库。可选 `--gpu`（默认关闭，需 `--extra gpu`）先以 MLX float32 无交易限制粗筛再将放行候选送 Rust float64 精确复核，最终结果不含 float32 数字。
 
 - IS（2016–2024）用于调参搜索。只在 IS 确定表达式、配置和名单，保留原始输入文件。
 - VALIDATION（2025）只对冻结候选显式查看。固定筛选命令后追加 `--validate-top K` 验证前 K 名，或用下方深评命令。对比已入库结果时才加 `--validation`。不得据此重新调参。
