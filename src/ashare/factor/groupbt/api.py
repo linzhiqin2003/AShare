@@ -57,6 +57,15 @@ def universe_mask(panel, name, start=None):
     return mask
 
 
+def _aligned_members(listed, parts):
+    return (
+        len(parts) >= 2
+        and listed.ndim == 2
+        and listed.flags.c_contiguous
+        and all(p.shape == listed.shape and p.flags.c_contiguous for p in parts)
+    )
+
+
 def _members(panel, name):
     if name not in UNIVERSES:
         raise ValueError(f"universe 只能是 {tuple(UNIVERSES)}，得到 {name!r}")
@@ -64,6 +73,16 @@ def _members(panel, name):
     if name == "ALL":
         return listed.copy()
     parts = [np.asarray(panel[f], dtype=bool) for f in UNIVERSES[name]]
+    if listed.size >= 64 * 1024 and _aligned_members(listed, parts):
+        # 直接合并到结果，不把所有成分表另堆成三维数组。覆盖取决于原始成分。
+        mask = np.logical_or(parts[0], parts[1])
+        for part in parts[2:]:
+            np.logical_or(mask, part, out=mask)
+        covered = np.logical_and.reduce([p.any(axis=1) for p in parts])
+        mask &= listed
+        mask[~covered] = False
+        return mask
+    # 小表保留归约，其他布局保留原有步长和广播规则。
     mask = np.logical_or.reduce(parts)
     covered = np.logical_and.reduce([p.any(axis=1) for p in parts])
     return mask & listed & covered[:, None]

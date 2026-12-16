@@ -100,7 +100,14 @@ def universe_mask(view, name):
         return groupbt.universe_mask(view, name)
     listed = np.asarray(view["is_listed"], dtype=bool)
     member = np.asarray(view[INDEX_POOLS[name]], dtype=bool)
-    # 成分数据还没开始的日子整行为空，不把全市场当成分。
+    # 没有成分的行与上市状态相交后仍全为假，无需再逐行检查一次。
+    if (
+        member.ndim == 2
+        and member.shape == listed.shape
+        and member.flags.c_contiguous
+        and listed.flags.c_contiguous
+    ):
+        return member & listed
     return member & listed & member.any(axis=1)[:, None]
 
 
@@ -220,6 +227,7 @@ def run_window(panel, alpha, settings, window, context, *, targets=None):
         targets = build_targets(
             np.asarray(alpha)[start:stop], pool, days, settings["top_n"], stop - start
         )
+        del pool, days
     market = window_market(view, settings["trade_at"], context["markets"])
     symbols = np.asarray(panel.symbols)
     window_dates = iso_dates(view.dates)
