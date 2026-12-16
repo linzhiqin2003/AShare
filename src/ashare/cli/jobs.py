@@ -39,13 +39,18 @@ def connect(write=False):
         db.close()
 
 
+def _has_jobs(db):
+    return (
+        db.execute("SELECT 1 FROM sqlite_master WHERE name='cli_jobs'").fetchone()
+        is not None
+    )
+
+
 def read_jobs(limit=50):
     if not (result_root() / "platform.sqlite3").exists():
         return []
     with connect() as db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='cli_jobs'"
-        ).fetchone():
+        if not _has_jobs(db):
             return []
         return [
             dict(r)
@@ -63,12 +68,29 @@ def list_jobs(args):
 
 
 def show(args):
-    if not any(r["id"] == args.job for r in read_jobs(100000)):
+    if not (result_root() / "platform.sqlite3").exists():
         raise CLIError("没有这个 CLI 任务")
     with connect() as db:
-        row = dict(
-            db.execute("SELECT * FROM cli_jobs WHERE id=?", (args.job,)).fetchone()
-        )
+        if not _has_jobs(db):
+            raise CLIError("没有这个 CLI 任务")
+        # 按主键读详情。历史超过原查询上限时才检查最近十万条，保留时间并列时的顺序。
+        limit = 100_000
+        record = db.execute(
+            """
+            SELECT * FROM cli_jobs WHERE id=?1 AND (
+                (SELECT count(*) FROM cli_jobs) <= ?2 OR
+                EXISTS (
+                    SELECT 1 FROM (
+                        SELECT id FROM cli_jobs ORDER BY created DESC LIMIT ?2
+                    ) WHERE id=?1
+                )
+            )
+            """,
+            (args.job, limit),
+        ).fetchone()
+        if record is None or record["id"] != args.job:
+            raise CLIError("没有这个 CLI 任务")
+        row = dict(record)
     row.pop("pid")
     row["result"] = json.loads(row["result"]) if row["result"] else None
     return row
@@ -153,28 +175,29 @@ def execute(args, handler):
             "INSERT INTO cli_jobs (id,command,status,created,updated,pid) VALUES (?,?,?,?,?,?)",
             (key, args.command, "queued", stamp, stamp, os.getpid()),
         )
-    stream = getattr(args, "progress_stream", sys.__stderr__)
-    event = {"schema": SCHEMA, "event": "job", "id": key, "status": "queued"}
-    print(
-        dumps(event) if args.json else f"任务 {key}，等待计算槽位",
-        file=stream,
-        flush=True,
-    )
-    stop = threading.Event()
-
-    def heartbeat():
-        while not stop.wait(0.2):
-            if _cancelled(key):
-                _thread.interrupt_main()
-                return
-            with connect(True) as db:
-                db.execute(
-                    "UPDATE cli_jobs SET updated=? WHERE id=?", (time.time(), key)
-                )
-
-    watcher = threading.Thread(target=heartbeat, daemon=True)
-    watcher.start()
+    watcher = stop = None
     try:
+        print(
+            dumps({"schema": SCHEMA, "event": "job", "id": key, "status": "queued"})
+            if args.json
+            else f"任务 {key}，等待计算槽位",
+            file=getattr(args, "progress_stream", sys.__stderr__),
+            flush=True,
+        )
+        stop = threading.Event()
+
+        def heartbeat():
+            while not stop.wait(0.2):
+                if _cancelled(key):
+                    _thread.interrupt_main()
+                    return
+                with connect(True) as db:
+                    db.execute(
+                        "UPDATE cli_jobs SET updated=? WHERE id=?", (time.time(), key)
+                    )
+
+        watcher = threading.Thread(target=heartbeat, daemon=True)
+        watcher.start()
         with (result_root() / ".cli-compute.lock").open("a") as handle:
             while True:
                 if _cancelled(key):
@@ -205,5 +228,8 @@ def execute(args, handler):
         )
         raise
     finally:
-        stop.set()
-        watcher.join(timeout=2)
+        if stop is not None:
+            stop.set()
+        # 构造或启动失败时没有线程可等待，也不能让 join 覆盖原来的异常。
+        if watcher is not None and watcher.ident is not None:
+            watcher.join(timeout=2)

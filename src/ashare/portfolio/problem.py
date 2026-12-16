@@ -178,6 +178,13 @@ class PortfolioProblem:
 
 def box_limits(p):
     """只放宽与交易方向冲突的个股边界；不放宽预算和组合约束。"""
+    records = []
+    upper, low, high = _box_arrays(p, records)
+    return upper, low, high, records
+
+
+def _box_arrays(p, records=None):
+    """建模与核验只需要数值，生成最终诊断时才逐条记录冲突。"""
     n, c = len(p.alpha), p.constraints
     upper = (
         np.full(n, np.inf)
@@ -190,33 +197,58 @@ def box_limits(p):
     active_upper = (
         np.full(n, np.inf) if c.active_bound is None else p.benchmark + c.active_bound
     )
-    records = []
+    cannot_sell = ~p.can_sell
+    reuse_sell = type(p.can_sell) is np.ndarray and p.can_sell.dtype == np.bool_
+    if records is None and not (
+        type(getattr(p, "risk", None)) is RiskModel
+        and len(p.risk.symbols) == n
+        and type(p.current) is np.ndarray
+        and p.current.shape == (n,)
+        and p.current.dtype == np.float64
+    ):
+        # 模型可能在构造后被更换。原逻辑会逐列查证券名并转换持仓。
+        records = []
     for name, side, values, blocked in (
-        ("max_weight", "upper", upper, ~p.can_sell),
-        ("active_bound", "upper", active_upper, ~p.can_sell),
+        ("max_weight", "upper", upper, cannot_sell),
+        (
+            "active_bound",
+            "upper",
+            active_upper,
+            cannot_sell if reuse_sell else ~p.can_sell,
+        ),
         ("active_bound", "lower", active_lower, ~p.can_buy),
     ):
         conflict = blocked & (
             (values < p.current) if side == "upper" else (values > p.current)
         )
-        for i in np.flatnonzero(conflict):
-            records.append(
-                {
-                    "index": int(i),
-                    "symbol": p.risk.symbols[i],
-                    "constraint": name,
-                    "side": side,
-                    "before": float(values[i]),
-                    "after": float(p.current[i]),
-                    "reason": "cannot_sell" if side == "upper" else "cannot_buy",
-                }
-            )
+        # 非标准数组仍逐条转换，保留原有的广播错误与复数转换警告。
+        if records is None and not (
+            type(values) is np.ndarray
+            and values.dtype == np.float64
+            and type(conflict) is np.ndarray
+            and conflict.dtype == np.bool_
+            and values.shape == conflict.shape == (n,)
+        ):
+            records = []
+        if records is not None:
+            for i in np.flatnonzero(conflict):
+                records.append(
+                    {
+                        "index": int(i),
+                        "symbol": p.risk.symbols[i],
+                        "constraint": name,
+                        "side": side,
+                        "before": float(values[i]),
+                        "after": float(p.current[i]),
+                        "reason": "cannot_sell" if side == "upper" else "cannot_buy",
+                    }
+                )
         values[conflict] = p.current[conflict]
-    return upper, active_lower, active_upper, records
+    return upper, active_lower, active_upper
 
 
 def weight_bounds(p):
-    upper, active_lower, active_upper, _ = box_limits(p)
+    upper, active_lower, active_upper = _box_arrays(p)
     lower = np.maximum(0.0 if p.constraints.long_only else -np.inf, active_lower)
     upper = np.minimum(upper, active_upper)
     lower[~p.can_sell] = np.maximum(lower[~p.can_sell], p.current[~p.can_sell])
@@ -289,9 +321,9 @@ def violations(problem, weights):
     if c.long_only:
         result["long_only"] = over(-w)
     if c.max_weight is not None:
-        result["max_weight"] = over(w - box_limits(p)[0])
+        result["max_weight"] = over(w - _box_arrays(p)[0])
     if c.active_bound is not None:
-        _, low, high, _ = box_limits(p)
+        low, high = _box_arrays(p)[1:]
         result["active_bound"] = max(over(low - w), over(w - high))
     for name, b, limit in (
         ("industry_bound", p.industries, c.industry_bound),

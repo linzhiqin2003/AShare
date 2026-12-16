@@ -27,7 +27,7 @@ import time
 import weakref
 import zipfile
 import zlib
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from uuid import uuid4
 
@@ -85,6 +85,31 @@ def _symbols_digest(symbols):
     ).hexdigest()
 
 
+def _write_index(stream, payload):
+    rows, prefixes, checksum = payload
+    np.savez(stream, rows=rows, prefixes=prefixes, checksum=np.asarray(checksum))
+
+
+def _release_write_frames():
+    # 只清理本次后台写入的已返回帧。出错后关闭流或清理临时文件也可能失败，
+    # 此时内层异常只从共同的调用帧开始记录。保留调用者重用的旧回溯。
+    frames = {sys._getframe(1)}
+    seen = set()
+    error = sys.exception()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        tb = error.__traceback__
+        if tb is None or tb.tb_frame not in frames:
+            break
+        while (child := tb.tb_next) is not None:
+            if child.tb_frame.f_back is not tb.tb_frame:
+                break
+            frames.add(child.tb_frame)
+            child.tb_frame.clear()
+            tb = child
+        error = error.__context__
+
+
 class _Writer:
     """并行压缩并写临时文件，按提交顺序发布；条件变量同时保护路径和首个错误。"""
 
@@ -107,7 +132,7 @@ class _Writer:
             self.close()
             raise
 
-    def submit(self, path, job):
+    def submit(self, directory, path, write, payload):
         with self.condition:
             self.condition.wait_for(
                 lambda: (
@@ -119,7 +144,7 @@ class _Writer:
             sequence = self.submitted
             self.submitted += 1
             self.pending[path] = sequence
-            self.jobs.put((sequence, path, job))
+            self.jobs.put((sequence, directory, path, write, payload))
 
     def check(self):
         if self.error is not None:
@@ -133,33 +158,42 @@ class _Writer:
             )
             self.check()
 
+    def _write_ordered(self, sequence, write, payload, stream):
+        write(stream, payload)
+        with self.condition:
+            self.condition.wait_for(
+                lambda: self.error is not None or self.finished == sequence
+            )
+            self.check()
+
     def _run(self):
         while (item := self.jobs.get()) is not None:
-            sequence, path, job = item
-
-            def ordered(write, stream, sequence=sequence):
-                write(stream)
-                with self.condition:
-                    self.condition.wait_for(
-                        lambda: self.error is not None or self.finished == sequence
-                    )
-                    self.check()
-
+            sequence, directory, path, write, payload = item
             try:
                 self.check()
-                job(ordered)
+                _write_atomic(
+                    directory,
+                    path,
+                    partial(self._write_ordered, sequence, write, payload),
+                )
             except BaseException as error:  # noqa: BLE001 - 原样交回调用方线程
                 with self.condition:
                     if self.error is None:
                         self.error = error
                     self.condition.notify_all()
+                # 先通知等待者。清理可能触发审计钩子，不能持锁或让它中断队列。
+                try:
+                    _release_write_frames()
+                except BaseException:  # noqa: BLE001 - 保留首次写入异常
+                    pass
             else:
                 with self.condition:
                     self.finished += 1
                     if self.pending[path] == sequence:
                         del self.pending[path]
                     self.condition.notify_all()
-            del item, job
+            # 失败对象会保留当前帧，不能一起保留排队数据。
+            del item, write, payload
 
     def owned(self):
         return self.pid == os.getpid()
@@ -268,7 +302,7 @@ class ModelCache:
             self._raised = True
             raise RuntimeError("风险模型缓存写入失败") from self._failure
 
-    def _submit(self, path, write):
+    def _submit(self, path, write, payload):
         self._check()
         with self._lock:
             if self._writer is None:
@@ -281,13 +315,8 @@ class ModelCache:
                     raise
                 self._writer = writer
 
-            directory = self.directory
-
-            def job(ordered):
-                _write_atomic(directory, path, lambda stream: ordered(write, stream))
-
             try:
-                self._writer.submit(path, job)
+                self._writer.submit(self.directory, path, write, payload)
             except RuntimeError:
                 self._check()
                 raise
@@ -530,7 +559,7 @@ class ModelCache:
             **{name: np.array(value) for name, value in state.items()},
         }
 
-        self._submit(path, lambda stream: _savez(stream, arrays))
+        self._submit(path, _savez, arrays)
         if latest:
             values = (
                 {}
@@ -543,7 +572,7 @@ class ModelCache:
             exposure = {"key": np.asarray(key), "B": np.array(model.B), **values}
             target = self.directory / ".checkpoint.cache"
 
-            self._submit(target, lambda stream: _savez(stream, exposure))
+            self._submit(target, _savez, exposure)
         self.entries[day] = key
 
     def _latest(self, key, *, keep=None):
@@ -598,12 +627,7 @@ class ModelCache:
         checksum = hashlib.sha256(rows.tobytes() + prefixes.tobytes()).hexdigest()
         target = self.directory / ".prefix-index"
 
-        self._submit(
-            target,
-            lambda stream: np.savez(
-                stream, rows=rows, prefixes=prefixes, checksum=np.asarray(checksum)
-            ),
-        )
+        self._submit(target, _write_index, (rows, prefixes, checksum))
 
     def checkpoint(self, key):
         latest = self._latest(key, keep=lambda name: name.startswith("rolling_"))
