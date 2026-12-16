@@ -17,21 +17,25 @@ from .holdings import mean_days
 
 
 class CutPanel:
-    """在表达式求值之前截断，TEST 行不进入任何计算。"""
+    """在表达式求值之前截断，TEST 行不进入任何计算；可选跳过窗口前冗余历史行。"""
 
-    def __init__(self, panel, stop):
+    def __init__(self, panel, stop, *, start=0):
         self.panel = panel
         self.stop = int(np.searchsorted(panel.dates, stop))
-        self.dates = np.asarray(panel.dates)[: self.stop]
+        self.start = int(start)
+        if not 0 <= self.start <= self.stop:
+            raise ValueError("CutPanel 的 start 超出有效范围")
+        self.dates = np.asarray(panel.dates)[self.start : self.stop]
         self.symbols = panel.symbols
-        self.version = getattr(panel, "version", "synthetic") + f":{stop}"
+        suffix = f":{self.start}:{stop}" if self.start else f":{stop}"
+        self.version = getattr(panel, "version", "synthetic") + suffix
 
     @property
     def shape(self):
         return len(self.dates), len(self.symbols)
 
     def __getitem__(self, name):
-        return self.panel[name][: self.stop]
+        return self.panel[name][self.start : self.stop]
 
 
 def finite(value):
