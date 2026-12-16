@@ -165,7 +165,10 @@ def discover(*, refresh=False, entry_points=None) -> PluginRegistry:
     hub = PluginHub()
     register(hub)
     if entry_points is None:
-        found = [(g, ep) for g in _GROUPS for ep in metadata.entry_points(group=g)]
+        # 按组调用也会逐个遍历所有发行包。枚举一次，只保留本次要注册的入口。
+        found = [
+            (ep.group, ep) for ep in metadata.entry_points() if ep.group in _GROUPS
+        ]
     elif isinstance(entry_points, Mapping):
         found = [(g, ep) for g, entries in entry_points.items() for ep in entries]
     else:
