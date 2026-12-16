@@ -287,3 +287,46 @@ def test_sweep_does_not_open_whole_history_actions(cli, monkeypatch):
     )
     result = sweep(cli, "--expr", "-ts_std(turnover,20)", "--validate-top", "1")
     assert result["survivors"][0]["validation"]["n_years"] == 1
+
+
+def test_multibatch_simulate_reuses_and_closes_shared_cache(cli, monkeypatch):
+    """分批 `_simulate` 在多批回测间复用同一 `SharedCache`，结束后立即关闭释放且与单批逐位一致。"""
+    from ashare.cli import sweep as sweep_mod
+
+    opts = (
+        "--expr",
+        "-ts_std(turnover,[5,10,20,60])",
+        "--max-turnover",
+        "2",
+        "--top",
+        "20",
+        "--validate-top",
+        "1",
+    )
+    single_batch = sweep(cli, *opts)
+
+    seen_shared = []
+    orig_run = groupbt.run_many
+
+    def spy_run(factors, panel, configs, **kwargs):
+        seen_shared.append((configs[0]["window"], kwargs.get("_shared")))
+        return orig_run(factors, panel, configs, **kwargs)
+
+    # 强制按单表达式分批（4 个表达式 → 4 批 IS 回测），同时保留 VALIDATION 单批隔离
+    monkeypatch.setattr(sweep_mod, "default_memory_limit", lambda: 1)
+    monkeypatch.setattr(groupbt, "run_many", spy_run)
+    multi_batch = sweep(cli, *opts)
+
+    is_caches = [c for win, c in seen_shared if win == groupbt.IS]
+    val_caches = [c for win, c in seen_shared if win == groupbt.VALIDATION]
+    assert len(is_caches) == 4
+    assert all(isinstance(c, groupbt.SharedCache) for c in is_caches)
+    assert len({id(c) for c in is_caches}) == 1
+    # 退出 _simulate 后必须已关闭并释放内部条目与价格缓存
+    is_cache = is_caches[0]
+    assert is_cache._closed and is_cache._panel is None
+    assert is_cache._entries == {} and is_cache._bound == {}
+    # VALIDATION 单独起批（1 个表达式，不复用 IS 缓存）
+    assert len(val_caches) == 1 and val_caches[0] is not is_cache
+    assert multi_batch["passed_count"] == single_batch["passed_count"]
+    assert multi_batch["survivors"] == single_batch["survivors"]
