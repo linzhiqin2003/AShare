@@ -97,6 +97,10 @@ print(np.isfinite(ic).sum())  # 479
 
 `sweep` 默认只看样本内（2016–2024），按连续权重收益筛选，未扣交易成本，不写入因子库。冻结名单后可用 `--validate-top K` 检查 2025 年验证期。测试期从 2026 年开始，只能通过独立的 `alpha test` 按规范表达式预约一次。策略成本和交易细节见[组合回测](docs/PLATFORM.md#策略回测)。
 
+### 全量 GPU 连续权重回测
+
+安装下文的 GPU 依赖后，用 `.venv/bin/ashare alpha sweep --file templates.txt --gpu-full --json` 在 GPU 上逐组计算含涨跌停、停牌和子池的 float32 连续权重账本。默认不做 CPU 复核。可加 `--cpu-verify 100` 精算 GPU 入选的前 100 组，或 `--cpu-verify all` 对照全部配置。复核后指标和名单以 CPU 为准。详见[精度边界和测速](docs/perf_log.d/gpu-full-sweep.md)。
+
 ### 可选 GPU 粗筛
 
 准备 UTF-8 文件 `templates.txt`，每行一条模板。以下命令在开发环境中加装 GPU 依赖，保留现有依赖。
@@ -108,7 +112,7 @@ uv sync --all-packages --group dev --group ml --extra platform --extra gpu --ine
   --gpu --gpu-top 60 --top 20 --json
 ```
 
-GPU 用 float32 计算不含涨跌停和停牌限制的理想权重收益。`--gpu-top` 限制常规入围数，遇到不支持的算子或数值风险会额外交给 CPU。最终指标来自包含交易限制的 float64 复核，`--top` 决定最终返回上限。**初筛可能漏选**，需要逐组精算时去掉 `--gpu` 和所有 `--gpu-*` 参数。
+GPU 用 float32 计算不含涨跌停和停牌限制的理想权重收益。`--gpu-top` 限制常规入围数，遇到不支持的算子或数值风险会额外交给 CPU。最终指标来自包含交易限制的 float64 复核，`--top` 决定最终返回上限。**初筛可能漏选**，需要逐组精算时去掉 `--gpu`、所有 `--gpu-*` 参数和 `--cpu-verify`。
 
 ### 性能实测
 

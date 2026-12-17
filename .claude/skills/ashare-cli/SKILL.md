@@ -51,6 +51,8 @@ ashare alpha sweep --expr '-ts_std(turnover,[5,20,60])' --universe TOP1800 --min
 ashare alpha sweep --file templates.txt --min-sharpe 1 --min-fitness 0.5 --max-corr 0.70 --gpu --gpu-top 120 --gpu-margin 0.25 --json
 ```
 
+全量 GPU 用 `ashare alpha sweep --file templates.txt --gpu-full --json`。所有 IS 配置均按交易限制运行 float32 连续权重回测。可加 `--cpu-verify 100` 精算 GPU 入选的前 100 组，或 `--cpu-verify all` 对照全部。复核后名单以 CPU 为准，有限复核无法找回 GPU 已淘汰的候选。关注 gpu.gpu_backtested、gpu.cpu_rechecked 和 gpu.verification。与 `--gpu`、`--full` 互斥。设备或算子不支持会报错。
+
 P-068 默认 `weights_only`，按信号合并衰减和调仓变体。仓库基准 312 组仅权重回测约 16 秒，未计求值和读盘。看 total_sims、passed_count 和 survivors。按 IS 夏普降序，相关上限针对与已入选者的 IS 日盈亏绝对相关。粗筛不入因子库。可选 `--gpu`（默认关闭，需 `--extra gpu`）先以 MLX float32 无交易限制粗筛再将放行候选送 Rust float64 精确复核，最终结果不含 float32 数字。
 
 - IS（2016–2024）用于调参搜索。只在 IS 确定表达式、配置和名单，保留原始输入文件。

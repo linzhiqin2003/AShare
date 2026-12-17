@@ -238,3 +238,24 @@ def test_both_kernel_templates_expand_without_hardware():
                 assert token not in code
             if name == "cuda":
                 assert "metal::" not in code
+
+
+def test_key_window_ts_rank_treats_signed_zeros_as_ties(backend):
+    # 回归测试（来源：PR #113 独立审计）：KeyWindows 的 ts_rank 必须把 -0.0 与 +0.0 归并为同一秩键。
+    cut = _make_market_cut()
+    cut["turnover"][:, 0] = np.resize([-0.0, 0.0, 0.0, 1.0], len(cut.dates))
+    for name, ref, x in signals(backend, cut, ["ts_rank(ts_delay(turnover, 1), 4)"]):
+        np.testing.assert_allclose(x[:, 0], ref[:, 0], rtol=1e-7, atol=0, err_msg=name)
+
+
+def test_order_keys_add_sub_guards_exponent_bounds(backend):
+    # 回归测试（来源：PR #113 独立审计）：_ARITH 加减法指数上下溢须返回 invalid，不得回绕成正常数位型。
+    invalid = np.uint64(2047 << 52)
+    a = np.array([1e308, -1e308, 2.5e-308], dtype=np.float64)
+    b = np.array([1e308, -1e308, -2.499999999999e-308], dtype=np.float64)
+    keys = OrderKeys(backend, {"close": a.reshape(1, -1)}, 0)
+    mx = backend.mx
+    got = np.asarray(
+        keys.arithmetic("add", mx.array(a.view(np.uint64)), mx.array(b.view(np.uint64)))
+    )
+    np.testing.assert_array_equal(got, np.full(len(a), invalid, dtype=np.uint64))

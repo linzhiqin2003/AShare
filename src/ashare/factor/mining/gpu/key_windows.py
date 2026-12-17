@@ -62,13 +62,13 @@ _WINDOW = """
     if (i<(w-1)*n) {out[i]=NAN_F;return;}
     U64 one=(U64)1<<52;
     if (RANK) {
-        U64 a=key_x[i], sign=(U64)1<<63;
-        U64 pivot=a&sign ? ~a : a|sign;
+        U64 a=key_x[i], sign=(U64)1<<63, mag_mask=sign-1;
+        U64 pivot=(a&mag_mask)==0 ? sign : (a&sign ? ~a : a|sign);
         int less=0, same=0;
         for(int j=0;j<w;++j) {
             if (!IS_FINITE(x[i-j*n])) {out[i]=NAN_F;return;}
             U64 raw=key_x[i-j*n];
-            U64 b=raw&sign ? ~raw : raw|sign;
+            U64 b=(raw&mag_mask)==0 ? sign : (raw&sign ? ~raw : raw|sign);
             less+=b<pivot;
             same+=b==pivot;
         }

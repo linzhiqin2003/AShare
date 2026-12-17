@@ -72,7 +72,7 @@ _ARITH = """
         U64 v=t>>3, tail=t&7;
         if(tail>4 || (tail==4 && (v&one))) ++v;
         if(v==(hidden<<1)){v=hidden;++ea;}
-        result[i]=(a&sign)|((U64)ea<<52)|(v&frac);
+        result[i]=ea<=0 || ea>=2047 ? invalid : (a&sign)|((U64)ea<<52)|(v&frac);
         return;
     }
     if (sa == 0 || sb == 0) {result[i] = 0;return;}

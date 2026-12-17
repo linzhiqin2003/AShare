@@ -172,6 +172,12 @@ COMMANDS = [
                 "--gpu",
                 "启用 GPU（MLX）一级粗筛再由 CPU/Rust 精确复核，默认关闭",
             ),
+            flag("--gpu-full", "所有样本内连续权重配置均在 GPU 回测，默认不复核"),
+            arg(
+                "--cpu-verify",
+                metavar="N|all",
+                help="仅 --gpu-full，对 GPU 入选的前 N 组或全部配置用 CPU 重算和选拔",
+            ),
             arg(
                 "--gpu-top",
                 type=int,

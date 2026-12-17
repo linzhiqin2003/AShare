@@ -1,0 +1,1008 @@
+{
+  "baseline": "009bf27f",
+  "device": "Apple M5 Pro 24 GiB",
+  "mlx": "0.32.4",
+  "measurements": [
+    {
+      "timing": {
+        "count": 450,
+        "sha256": "8a71342730fd9922395166f0d2fbaf340b35947bb1cddd8eedb1cc430b376262",
+        "pairs": [
+          {
+            "cpu": {
+              "seconds": 61.241898540989496,
+              "internal": 60.63517683302052,
+              "passed": 322,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 17.84248158405535,
+              "internal": 17.060225791996345,
+              "passed": 322,
+              "peak_gpu_bytes": 4753180129
+            },
+            "cpu_selected": 17,
+            "gpu_selected": 17,
+            "intersection": 17,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 9.736513499985449,
+              "internal": 9.02614974998869,
+              "passed": 322,
+              "peak_gpu_bytes": 4753180129
+            },
+            "cpu": {
+              "seconds": 59.57125445792917,
+              "internal": 58.88141474989243,
+              "passed": 322,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 17,
+            "gpu_selected": 17,
+            "intersection": 17,
+            "same_order": true
+          },
+          {
+            "cpu": {
+              "seconds": 67.36704062495846,
+              "internal": 67.00685916701332,
+              "passed": 322,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 25.473625125014223,
+              "internal": 24.781727333087474,
+              "passed": 322,
+              "peak_gpu_bytes": 4753180129
+            },
+            "cpu_selected": 17,
+            "gpu_selected": 17,
+            "intersection": 17,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 15.220510958926752,
+              "internal": 13.965868375031278,
+              "passed": 322,
+              "peak_gpu_bytes": 4753180129
+            },
+            "cpu": {
+              "seconds": 71.27508104103617,
+              "internal": 69.74713212496135,
+              "passed": 322,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 17,
+            "gpu_selected": 17,
+            "intersection": 17,
+            "same_order": true
+          },
+          {
+            "cpu": {
+              "seconds": 44.59417204197962,
+              "internal": 43.71586599992588,
+              "passed": 322,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 6.792455791961402,
+              "internal": 5.5755441669607535,
+              "passed": 322,
+              "peak_gpu_bytes": 4753180129
+            },
+            "cpu_selected": 17,
+            "gpu_selected": 17,
+            "intersection": 17,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 6.2627451659645885,
+              "internal": 5.733318875078112,
+              "passed": 322,
+              "peak_gpu_bytes": 4753180143
+            },
+            "cpu": {
+              "seconds": 47.315639833919704,
+              "internal": 46.78387441695668,
+              "passed": 322,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 17,
+            "gpu_selected": 17,
+            "intersection": 17,
+            "same_order": true
+          }
+        ],
+        "wall_medians": {
+          "cpu": 60.406576499459334,
+          "gpu": 12.4785122294561
+        },
+        "speedup": 4.840847641825989,
+        "waves": [
+          {
+            "base": "2618a52f",
+            "pairs": 4,
+            "medians": {
+              "cpu": 64.30446958297398,
+              "gpu": 16.53149627149105
+            }
+          },
+          {
+            "base": "e092b4f9",
+            "pairs": 2,
+            "medians": {
+              "cpu": 45.95490593794966,
+              "gpu": 6.527600478962995
+            },
+            "host_load_1min": [
+              9.93,
+              8.67,
+              8.67,
+              8.61,
+              9.08
+            ]
+          }
+        ]
+      },
+      "accuracy": {
+        "total": 450,
+        "device": "metal:Apple M5 Pro",
+        "quantiles": [
+          50,
+          95,
+          99,
+          100
+        ],
+        "metrics": {
+          "return": {
+            "missing_mismatches": 0,
+            "absolute": [
+              6.6504089180075e-09,
+              1.7375392992249833e-07,
+              8.248043333712933e-07,
+              1.3579861541518357e-06
+            ]
+          },
+          "sharpe": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.760124036520594e-07,
+              3.907071650749438e-06,
+              2.5486131074634558e-05,
+              5.1704146484921054e-05
+            ]
+          },
+          "turnover": {
+            "missing_mismatches": 0,
+            "absolute": [
+              5.896699580010267e-09,
+              4.586593460170746e-08,
+              3.029698125528441e-07,
+              4.696086659261578e-07
+            ]
+          },
+          "maxdrawdown": {
+            "missing_mismatches": 0,
+            "absolute": [
+              2.923037607793777e-08,
+              2.6298021351955897e-07,
+              5.950264781062751e-07,
+              1.0634122676878022e-06
+            ]
+          },
+          "margin": {
+            "missing_mismatches": 0,
+            "absolute": [
+              2.705592916818489e-06,
+              6.498342757623724e-05,
+              0.0002912046953091794,
+              0.0005811704241835969
+            ]
+          },
+          "fitness": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.487402882111022e-07,
+              2.551868605829564e-06,
+              1.7410151486789703e-05,
+              3.774255843314034e-05
+            ]
+          },
+          "n_years": {
+            "missing_mismatches": 0,
+            "absolute": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "pos_years": {
+            "missing_mismatches": 0,
+            "absolute": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "sub_sharpe": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.530011971839773e-07,
+              3.274996466921808e-06,
+              6.579137303197576e-06,
+              4.893244205284031e-05
+            ]
+          },
+          "coverage": {
+            "missing_mismatches": 0,
+            "absolute": [
+              9.536743172944284e-09,
+              2.596113413133594e-08,
+              2.6755862747585013e-08,
+              2.6755862747585013e-08
+            ]
+          }
+        },
+        "order": [
+          "TOP1800",
+          "TOP800"
+        ],
+        "columns": [
+          "pnl",
+          "turnover"
+        ],
+        "daily_missing_mismatches": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            0
+          ]
+        ],
+        "daily_pairs": [
+          [
+            983250,
+            983250
+          ],
+          [
+            983250,
+            983250
+          ]
+        ],
+        "daily_mean_abs": [
+          [
+            4.241857439393798e-09,
+            9.702897228389095e-08
+          ],
+          [
+            6.0108011142185625e-09,
+            1.4295274048560026e-07
+          ]
+        ],
+        "daily_max_abs": [
+          [
+            6.857140429783991e-06,
+            0.00014452062228653695
+          ],
+          [
+            1.1612823810437005e-05,
+            0.00014127117819506818
+          ]
+        ],
+        "daily_over_1bp_pnl_or_0_001_turnover": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            0
+          ]
+        ],
+        "daily_corr_min": [
+          0.9999999793506261,
+          0.9999999624975227
+        ],
+        "daily_corr_unavailable": [
+          0,
+          0
+        ],
+        "top100_overlap": 100,
+        "top100_order": true,
+        "passed_difference": 0,
+        "cpu_passed": 322,
+        "gpu_passed": 322,
+        "cpu_selected": 17,
+        "gpu_selected": 17,
+        "intersection": 17,
+        "same_order": true
+      },
+      "verification": {
+        "count": 450,
+        "verify": "all",
+        "seconds": 61.738028250052594,
+        "reference_count": 17,
+        "actual_count": 17,
+        "gpu": {
+          "mode": "full",
+          "device": "metal:Apple M5 Pro",
+          "kernel": "6c40ee45d8fef361+8d8c2b72b517e80f+e74e0bcc90cf34d4+03cfeaa0648393ba",
+          "order_keys": "uint64",
+          "precision": "float32",
+          "gpu_backtested": 450,
+          "cpu_rechecked": 450,
+          "timing": {
+            "total": 4.607579416013323
+          },
+          "peak_memory_bytes": 4753180129,
+          "gpu_passed": 322,
+          "cpu_verify": "all",
+          "verification": {
+            "cpu_only_passed": 0,
+            "gpu_only_passed": 0,
+            "missing_mismatches": 0,
+            "max_abs_sharpe": 5.1704146484921054e-05,
+            "max_abs_sub_sharpe": 4.893244205284031e-05,
+            "selected_overlap": 17,
+            "same_order": true
+          }
+        },
+        "identical": true,
+        "overlap": 17,
+        "in_common_equal": true
+      }
+    },
+    {
+      "timing": {
+        "count": 3000,
+        "sha256": "95b121700acc6c68aa438d9b8c75b5cdc2d9c330a244499689e3dc66295767ea",
+        "pairs": [
+          {
+            "cpu": {
+              "seconds": 243.69440895901062,
+              "internal": 243.19527270807885,
+              "passed": 1943,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 28.458685416029766,
+              "internal": 27.915697499993257,
+              "passed": 1943,
+              "peak_gpu_bytes": 6028478781
+            },
+            "cpu_selected": 35,
+            "gpu_selected": 35,
+            "intersection": 35,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 19.10082670894917,
+              "internal": 18.48206654097885,
+              "passed": 1943,
+              "peak_gpu_bytes": 6028478781
+            },
+            "cpu": {
+              "seconds": 231.25879587500822,
+              "internal": 230.7304992499994,
+              "passed": 1943,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 35,
+            "gpu_selected": 35,
+            "intersection": 35,
+            "same_order": true
+          },
+          {
+            "cpu": {
+              "seconds": 232.15865862497594,
+              "internal": 231.58162833296228,
+              "passed": 1943,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 27.989421542035416,
+              "internal": 26.46361783298198,
+              "passed": 1943,
+              "peak_gpu_bytes": 6028478781
+            },
+            "cpu_selected": 35,
+            "gpu_selected": 35,
+            "intersection": 35,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 22.101987916976213,
+              "internal": 21.37581841694191,
+              "passed": 1943,
+              "peak_gpu_bytes": 6028478781
+            },
+            "cpu": {
+              "seconds": 220.36998183303513,
+              "internal": 219.65325920900796,
+              "passed": 1943,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 35,
+            "gpu_selected": 35,
+            "intersection": 35,
+            "same_order": true
+          },
+          {
+            "cpu": {
+              "seconds": 189.20587187504862,
+              "internal": 188.82297000009567,
+              "passed": 1943,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 16.499148415983655,
+              "internal": 15.886548125068657,
+              "passed": 1943,
+              "peak_gpu_bytes": 6028478781
+            },
+            "cpu_selected": 35,
+            "gpu_selected": 35,
+            "intersection": 35,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 15.042963417014107,
+              "internal": 14.424175124964677,
+              "passed": 1943,
+              "peak_gpu_bytes": 6028478781
+            },
+            "cpu": {
+              "seconds": 176.268570666085,
+              "internal": 175.6411447910359,
+              "passed": 1943,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 35,
+            "gpu_selected": 35,
+            "intersection": 35,
+            "same_order": true
+          }
+        ],
+        "wall_medians": {
+          "cpu": 225.81438885402167,
+          "gpu": 20.601407312962692
+        },
+        "speedup": 10.96111471530084,
+        "waves": [
+          {
+            "base": "2618a52f",
+            "pairs": 4,
+            "medians": {
+              "cpu": 231.70872724999208,
+              "gpu": 25.045704729505815
+            }
+          },
+          {
+            "base": "e092b4f9",
+            "pairs": 2,
+            "medians": {
+              "cpu": 182.7372212705668,
+              "gpu": 15.77105591649888
+            },
+            "host_load_1min": [
+              9.08,
+              8.88,
+              8.22,
+              7.81,
+              8.18
+            ]
+          }
+        ]
+      },
+      "accuracy": {
+        "total": 3000,
+        "device": "metal:Apple M5 Pro",
+        "quantiles": [
+          50,
+          95,
+          99,
+          100
+        ],
+        "metrics": {
+          "return": {
+            "missing_mismatches": 0,
+            "absolute": [
+              6.147167861542124e-09,
+              1.0844700328322548e-07,
+              4.601192934393305e-07,
+              2.0106450874871062e-06
+            ]
+          },
+          "sharpe": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.6837909766476145e-07,
+              2.864177534001029e-06,
+              1.2160017170982362e-05,
+              7.31969471994276e-05
+            ]
+          },
+          "turnover": {
+            "missing_mismatches": 0,
+            "absolute": [
+              4.071653424142507e-09,
+              3.183057345756966e-08,
+              1.778458819828852e-07,
+              9.049792448201366e-07
+            ]
+          },
+          "maxdrawdown": {
+            "missing_mismatches": 0,
+            "absolute": [
+              2.7199578624126364e-08,
+              2.780620492658089e-07,
+              9.597775453884504e-07,
+              9.672393480264496e-06
+            ]
+          },
+          "margin": {
+            "missing_mismatches": 0,
+            "absolute": [
+              2.9116666144801684e-06,
+              6.194060886688362e-05,
+              0.00025292904954660785,
+              0.0007311040747701725
+            ]
+          },
+          "fitness": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.2356280135183972e-07,
+              1.867209066222506e-06,
+              7.204836675730956e-06,
+              5.3935051149922586e-05
+            ]
+          },
+          "n_years": {
+            "missing_mismatches": 0,
+            "absolute": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "pos_years": {
+            "missing_mismatches": 0,
+            "absolute": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "sub_sharpe": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.5910699464882772e-07,
+              4.2420857857577955e-06,
+              1.6693012200938953e-05,
+              5.945544596785979e-05
+            ]
+          },
+          "coverage": {
+            "missing_mismatches": 0,
+            "absolute": [
+              4.768371586472142e-09,
+              2.596113413133594e-08,
+              2.596113413133594e-08,
+              2.6755862747585013e-08
+            ]
+          }
+        },
+        "order": [
+          "TOP1800",
+          "TOP800"
+        ],
+        "columns": [
+          "pnl",
+          "turnover"
+        ],
+        "daily_missing_mismatches": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            0
+          ]
+        ],
+        "daily_pairs": [
+          [
+            6555000,
+            6555000
+          ],
+          [
+            6555000,
+            6555000
+          ]
+        ],
+        "daily_mean_abs": [
+          [
+            4.766870732800548e-09,
+            9.933752874764375e-08
+          ],
+          [
+            6.6849701643246775e-09,
+            1.4902459538099864e-07
+          ]
+        ],
+        "daily_max_abs": [
+          [
+            1.1185963871231672e-05,
+            0.0004754572177506633
+          ],
+          [
+            1.5420356447028508e-05,
+            0.00042991482294496564
+          ]
+        ],
+        "daily_over_1bp_pnl_or_0_001_turnover": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            0
+          ]
+        ],
+        "daily_corr_min": [
+          0.999999951147583,
+          0.9999999272455025
+        ],
+        "daily_corr_unavailable": [
+          0,
+          0
+        ],
+        "top100_overlap": 100,
+        "top100_order": true,
+        "passed_difference": 0,
+        "cpu_passed": 1943,
+        "gpu_passed": 1943,
+        "cpu_selected": 35,
+        "gpu_selected": 35,
+        "intersection": 35,
+        "same_order": true
+      }
+    },
+    {
+      "timing": {
+        "count": 12000,
+        "sha256": "3d45ca32e4695d58111d8829a2c24391df47c864fcd27f9a06eb161cc222ca23",
+        "pairs": [
+          {
+            "cpu": {
+              "seconds": 834.430403416045,
+              "internal": 833.3909611250274,
+              "passed": 6206,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 59.63032337499317,
+              "internal": 58.28609520802274,
+              "passed": 6206,
+              "peak_gpu_bytes": 7609139803
+            },
+            "cpu_selected": 100,
+            "gpu_selected": 100,
+            "intersection": 100,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 65.05896779196337,
+              "internal": 63.4951382499421,
+              "passed": 6206,
+              "peak_gpu_bytes": 7609139803
+            },
+            "cpu": {
+              "seconds": 759.3287560000317,
+              "internal": 758.5730557499919,
+              "passed": 6206,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 100,
+            "gpu_selected": 100,
+            "intersection": 100,
+            "same_order": true
+          },
+          {
+            "cpu": {
+              "seconds": 761.6743556250585,
+              "internal": 761.1158390409546,
+              "passed": 6206,
+              "peak_gpu_bytes": null
+            },
+            "gpu": {
+              "seconds": 54.06062416697387,
+              "internal": 52.87828174990136,
+              "passed": 6206,
+              "peak_gpu_bytes": 7609139803
+            },
+            "cpu_selected": 100,
+            "gpu_selected": 100,
+            "intersection": 100,
+            "same_order": true
+          },
+          {
+            "gpu": {
+              "seconds": 54.55551099998411,
+              "internal": 53.42511437495705,
+              "passed": 6206,
+              "peak_gpu_bytes": 7609139803
+            },
+            "cpu": {
+              "seconds": 715.4162238340359,
+              "internal": 714.9073555000359,
+              "passed": 6206,
+              "peak_gpu_bytes": null
+            },
+            "cpu_selected": 100,
+            "gpu_selected": 100,
+            "intersection": 100,
+            "same_order": true
+          }
+        ],
+        "wall_medians": {
+          "cpu": 760.5015558125451,
+          "gpu": 57.09291718748864
+        },
+        "speedup": 13.320418596147714,
+        "waves": [
+          {
+            "base": "2618a52f",
+            "pairs": 2,
+            "medians": {
+              "cpu": 796.8795797080384,
+              "gpu": 62.34464558347827
+            }
+          },
+          {
+            "base": "e092b4f9",
+            "pairs": 2,
+            "medians": {
+              "cpu": 738.5452897295472,
+              "gpu": 54.30806758347899
+            },
+            "host_load_1min": [
+              8.18,
+              12.31,
+              10.21,
+              8.24,
+              8.27
+            ]
+          }
+        ]
+      },
+      "accuracy": {
+        "total": 12000,
+        "device": "metal:Apple M5 Pro",
+        "quantiles": [
+          50,
+          95,
+          99,
+          100
+        ],
+        "metrics": {
+          "return": {
+            "missing_mismatches": 0,
+            "absolute": [
+              5.1915567782223615e-09,
+              7.580550103331029e-08,
+              5.978965675453379e-07,
+              1.0921847054218975e-05
+            ]
+          },
+          "sharpe": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.471788620976966e-07,
+              2.1443595946468705e-06,
+              1.5858919645227243e-05,
+              0.0002130953226670007
+            ]
+          },
+          "turnover": {
+            "missing_mismatches": 0,
+            "absolute": [
+              4.035191666917903e-09,
+              3.194566512987327e-08,
+              1.1228650815889312e-07,
+              1.8646322017673578e-06
+            ]
+          },
+          "maxdrawdown": {
+            "missing_mismatches": 0,
+            "absolute": [
+              2.3660002790304446e-08,
+              2.520231065700204e-07,
+              1.6226683404149698e-06,
+              7.627894860642859e-05
+            ]
+          },
+          "margin": {
+            "missing_mismatches": 0,
+            "absolute": [
+              2.088587176984902e-06,
+              5.2092607624842886e-05,
+              0.0003350280945190943,
+              0.00978731773332342
+            ]
+          },
+          "fitness": {
+            "missing_mismatches": 0,
+            "absolute": [
+              9.536903958218268e-08,
+              1.500034937117199e-06,
+              8.019186171002748e-06,
+              0.00012804093778326364
+            ]
+          },
+          "n_years": {
+            "missing_mismatches": 0,
+            "absolute": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "pos_years": {
+            "missing_mismatches": 0,
+            "absolute": [
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "sub_sharpe": {
+            "missing_mismatches": 0,
+            "absolute": [
+              1.3463370146515885e-07,
+              2.9358896452225106e-06,
+              1.6095426632145062e-05,
+              0.0002346960573772483
+            ]
+          },
+          "coverage": {
+            "missing_mismatches": 0,
+            "absolute": [
+              4.768371586472142e-09,
+              2.596113413133594e-08,
+              2.596113413133594e-08,
+              2.7285681825084396e-08
+            ]
+          }
+        },
+        "order": [
+          "TOP1800",
+          "TOP800"
+        ],
+        "columns": [
+          "pnl",
+          "turnover"
+        ],
+        "daily_missing_mismatches": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            0
+          ]
+        ],
+        "daily_pairs": [
+          [
+            26220000,
+            26220000
+          ],
+          [
+            26220000,
+            26220000
+          ]
+        ],
+        "daily_mean_abs": [
+          [
+            4.062435833896623e-09,
+            7.602103042453077e-08
+          ],
+          [
+            4.723952694999447e-09,
+            8.940590026148836e-08
+          ]
+        ],
+        "daily_max_abs": [
+          [
+            3.413237970305142e-05,
+            0.003545452475731792
+          ],
+          [
+            4.1639876175797604e-05,
+            0.003434243294937883
+          ]
+        ],
+        "daily_over_1bp_pnl_or_0_001_turnover": [
+          [
+            0,
+            11
+          ],
+          [
+            0,
+            24
+          ]
+        ],
+        "daily_corr_min": [
+          0.9999997851514013,
+          0.9999998785143042
+        ],
+        "daily_corr_unavailable": [
+          0,
+          0
+        ],
+        "top100_overlap": 100,
+        "top100_order": true,
+        "passed_difference": 0,
+        "cpu_passed": 6206,
+        "gpu_passed": 6206,
+        "cpu_selected": 100,
+        "gpu_selected": 100,
+        "intersection": 100,
+        "same_order": true
+      },
+      "verification": {
+        "count": 12000,
+        "verify": "100",
+        "seconds": 78.08597662497777,
+        "reference_count": 100,
+        "actual_count": 100,
+        "gpu": {
+          "mode": "full",
+          "device": "metal:Apple M5 Pro",
+          "kernel": "6c40ee45d8fef361+8d8c2b72b517e80f+e74e0bcc90cf34d4+03cfeaa0648393ba",
+          "order_keys": "uint64",
+          "precision": "float32",
+          "gpu_backtested": 12000,
+          "cpu_rechecked": 100,
+          "timing": {
+            "total": 44.75574633292854
+          },
+          "peak_memory_bytes": 7609139803,
+          "gpu_passed": 6206,
+          "cpu_verify": "100",
+          "verification": {
+            "cpu_only_passed": 0,
+            "gpu_only_passed": 0,
+            "missing_mismatches": 0,
+            "max_abs_sharpe": 7.4931703728520205e-06,
+            "max_abs_sub_sharpe": 4.309493741339043e-05,
+            "selected_overlap": 100,
+            "same_order": true
+          }
+        },
+        "identical": true,
+        "overlap": 100,
+        "in_common_equal": true
+      }
+    }
+  ]
+}
