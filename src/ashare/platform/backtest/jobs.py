@@ -56,25 +56,46 @@ CREATE TABLE IF NOT EXISTS backtests (
 """
 
 
+def _staging_paths(folder, key, part, pid):
+    # 工作进程逐件保存。CLI 也能写同一结果，临时文件按写进程隔离。
+    stem = f".{key}.{part}.{pid}"
+    return folder / f"{stem}.json.tmp", folder / f"{stem}.tmp.npz"
+
+
+def _discard_staging(paths):
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            LOG.exception("清理回测临时文件失败 file=%s", path.name)
+
+
 def write_part(folder, key, part, output):
     """页面文档 JSON + 调仓记录、成交 NPZ；临时文件写完再改名。"""
     document = dict(output["document"])
     path = folder / f"{key}.{part}.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    )
-    arrays = {f"trade_{k}": v for k, v in output["trades"].items()}
-    arrays["dates"] = np.asarray(output["dates"]).astype("U10")
-    arrays["rebalances"] = np.frombuffer(
-        json.dumps(output["rebalances"], ensure_ascii=False, allow_nan=False).encode(),
-        dtype=np.uint8,
-    )
-    npz = folder / f"{key}.{part}.npz"
-    tmp_npz = folder / f"{key}.{part}.tmp.npz"
-    np.savez(tmp_npz, **arrays)
-    os.replace(tmp_npz, npz)
-    os.replace(tmp, path)
+    tmp, tmp_npz = _staging_paths(folder, key, part, os.getpid())
+    try:
+        tmp.write_text(
+            json.dumps(
+                document, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            )
+        )
+        del document
+        arrays = {f"trade_{k}": v for k, v in output["trades"].items()}
+        arrays["dates"] = np.asarray(output["dates"]).astype("U10")
+        arrays["rebalances"] = np.frombuffer(
+            json.dumps(
+                output["rebalances"], ensure_ascii=False, allow_nan=False
+            ).encode(),
+            dtype=np.uint8,
+        )
+        np.savez(tmp_npz, **arrays)
+        os.replace(tmp_npz, folder / f"{key}.{part}.npz")
+        os.replace(tmp, path)
+    except BaseException:
+        _discard_staging((tmp, tmp_npz))
+        raise
 
 
 def worker_main(incoming, outgoing, data_root, result_root, parent):
@@ -390,6 +411,12 @@ class Backtests:
             except (ProcessLookupError, PermissionError):
                 process.kill()
             process.join(timeout=2)
+        if self.current is not None and not process.is_alive():
+            # 被终止的进程可能来不及执行 write_part 的异常处理。
+            for part in PARTS:
+                _discard_staging(
+                    _staging_paths(self.folder, self.current, part, process.pid)
+                )
         for q in (self.input, self.output):
             q.cancel_join_thread()
             q.close()
