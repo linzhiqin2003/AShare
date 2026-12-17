@@ -4,7 +4,8 @@
 #   bash bench/gpu/verify_cuda.sh          # 仓库根目录；结果写到 bench/gpu/results/verify_cuda.json
 #
 # 前提（docs/GPU_MINING.md「CUDA」）：Linux x86_64 或 aarch64、glibc >= 2.35、NVIDIA 驱动 >= 550
-# （mlx[cuda12]）、算力 >= SM 7.5、C 编译器（build-essential）、Rust stable、uv。没有真实数据也能跑（合成面板，与真实面板
+# （CUDA 12 用 mlx[cuda12]；驱动 >= 580 且系统为 CUDA 13 头文件时脚本自动切换至 mlx[cuda13]）、
+# 算力 >= SM 7.5、C 编译器（build-essential）、Rust stable、uv。没有真实数据也能跑（合成面板，与真实面板
 # 同规模 2430 × 5923）；有数据时设 ASHARE_DATA_DIR 再加 REAL=1 另测真实面板。
 #
 # 依次：记录机器信息；装依赖（含 Rust 扩展）；确认 MLX 在 GPU 上、内核能编译；跑 GPU 测试
@@ -30,8 +31,19 @@ for tool in cc cargo uv nvidia-smi; do
   command -v "$tool" >/dev/null || { echo "缺少 $tool，见脚本开头的前提" >&2; exit 2; }
 done
 
-step machine bash -c 'nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv; ldd --version | head -1; uname -m'
+step machine bash -c 'nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv; ldd --version | sed -n "1p"; uname -m'
+if command -v rustup >/dev/null && [ -f rust-toolchain.toml ]; then
+  step rustup rustup toolchain install --no-self-update
+fi
 step sync uv sync --all-packages --group dev --extra gpu --inexact
+# 系统若预装 CUDA 13 头文件（如 Google Colab / CUDA 13 镜像），mlx[cuda12] 的 NVRTC 会解析失败，自动切换至同版本 mlx[cuda13]
+if [ -f /usr/local/cuda/include/cuda_fp4.hpp ]; then
+  step cuda13_mlx bash -c '
+    ver=$(.venv/bin/python -c "import importlib.metadata as m; print(m.version(\"mlx\"))")
+    uv pip uninstall --python .venv/bin/python mlx-cuda-12 nvidia-cuda-nvrtc-cu12 nvidia-cublas-cu12 nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 nvidia-nccl-cu12 >/dev/null 2>&1 || true
+    uv pip install --python .venv/bin/python "mlx[cuda13]==${ver}"
+  '
+fi
 step probe uv run --no-sync python -c "
 from ashare.factor.mining.gpu import available
 from ashare.factor.mining.gpu.backend import MLXBackend

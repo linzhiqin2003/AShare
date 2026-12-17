@@ -362,6 +362,11 @@ print("returned")
 def test_atexit_registrations_do_not_grow_with_instances(tmp_path):
     p, c = source(30, 40), config()
     model = list(model_series(p, config=c))[-1]
+    # 首次创建 weakref.finalize 时标准库会一次性登记 finalize._exitfunc；先预热一次再验证不随实例数增长。
+    warm = ModelCache(tmp_path / "warm")
+    warm.prepare("g", p.symbols)
+    warm.save("a" * 64, model, {"f": np.zeros(3)}, day=0, latest=False)
+    warm.close()
     before = atexit._ncallbacks()
     for i in range(20):
         cache = ModelCache(tmp_path / str(i))

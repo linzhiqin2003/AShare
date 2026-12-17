@@ -78,7 +78,7 @@ with TemporaryDirectory() as root:
 
 - **O(1) 滑动窗口与极值**：`ts_mean`/`ts_sum`/`ts_decay_linear`/`ts_std`/`ts_zscore`/`ts_slope`/`ts_corr` 使用固定块高（`TS_BLOCK_T=128`，保证 `rows=k` 前缀逐位一致）的 O(1) 滑动更新；方差/协方差类采用均值锚定（`ref = v + mean(x - v)`）并在相消或大离群值滑出窗口时精确重锚，避免 float32 漂移。`ts_min`/`ts_max` 采用无分支 Van Herk O(1) 算法（Metal `W <= 256` / CUDA `W <= 128`）；宽窗 `ts_rank`（`W > 20`）将 `lt`/`eq` 打包为单一 `2·lt+eq` 累加器以 `BT=8` 零共享内存扫描。偏度先除以标准差再立方防溢出。
 - **逐元素链**：预编译 4 路合并访存 ILP 解释器内核（`ash_elem`），后缀指令与常量经运行时数据/共享内存传入，避免按算子链重新编译；中间结果不落显存，并按需融合线程组级范围检查（`CHECK_RANGE=0/1`）。
-- **WLMS 基数排序 Rank IC 与 `cs_rank`**：一天一个线程组（Metal 默认 512 线程，CUDA 默认 256 线程；截面 ≤ 8192 只，超限退回 argsort）。先压缩有效样本并通过 `k_or ^ k_and` 跳过常量字节与全常行；4 趟 8-bit 线程束本地多位分割（WLMS）基数排序使用编译期 `#pragma unroll` 消除栈溢出、`uint16` 线程束直方图、`s_v16` 单栅栏散射/收集与 `WARP_SYNC`（CUDA `__syncwarp()`）防 SM ≥ 7.5 独立线程调度竞争；排完后原地线性并列均秩，零二分查找。收益仅预排一次产出 `uint16 posr` + `uint32 ret_grp`（按股票池缓存掩码），绝大多数非并列股跳过 `ret_grp` 显存读。`ash_cs_rank` 复用同一内核输出原始/归一化/百分位排名。
+- **WLMS 基数排序 Rank IC 与 `cs_rank`**：一天一个线程组（Metal 与 CUDA 均默认 512 线程；截面 ≤ 8192 只，超限退回 argsort）。先压缩有效样本并通过 `k_or ^ k_and` 跳过常量字节与全常行；4 趟 8-bit 线程束本地多位分割（WLMS）基数排序使用编译期 `#pragma unroll` 消除栈溢出、`uint16` 线程束直方图、`s_v16` 单栅栏散射/收集与 `WARP_SYNC`（CUDA `__syncwarp()`）防 SM ≥ 7.5 独立线程调度竞争；排完后原地线性并列均秩，零二分查找。收益仅预排一次产出 `uint16 posr` + `uint32 ret_grp`（按股票池缓存掩码），绝大多数非并列股跳过 `ret_grp` 显存读。`ash_cs_rank` 复用同一内核输出原始/归一化/百分位排名。
 
 ## 测试
 
@@ -158,11 +158,14 @@ GCE 上的准备（第一次实测踩到的）：
   （脚本开头会检查 `cc`、`cargo`、`uv`、`nvidia-smi`）；
 - 实例用 `--max-run-duration 3h --instance-termination-action DELETE` 兜底，测完手动删掉。
 
+- 2026-12-16 在 Google Colab **Tesla T4 High-RAM**（15 GiB GDDR6，SM 7.5，驱动 `580.82.07`，8 vCPU / 50 GiB RAM，CUDA 13 + `mlx[cuda13]==0.32.4`）实测：`test/factor/gpu` + `test/cli/test_sweep_gpu.py` 共 **371 过、4 skip、0 失败**；零均值 `W=120` `ts_mean`/`ts_sum`/`ts_decay_linear` 由 38.6–42.1 ms 降至 **1.61–1.70 ms**，`sweep ts_cov` 降至 **3.51 ms**；CUDA 启用 `rank_group=512` 较 256 使 `rank_ic` 快 35.7%（13.75 → 10.13 ms）、`cs_rank` 快 27.0%（13.74 → 10.82 ms），`N=8192` 误差 `0.0`；合成 2,439 × 5,929 面板下 48,000 组 GPU Stage-1 耗时 **95.07 s**（505 组/秒、峰值显存恒定 **4.88 GiB**，与同机 450 组 CPU 93.77 s 同墙钟），24,000 组 `--gpu-top 60` 真实端到端 **75.13 s**；15 GiB 显存多进程并发上限为 `C=3`（`nvidia-smi` 峰值 14.56 GiB，`C=4` 撞显存墙）。
+- **CUDA 13 头文件主机**：若系统 `/usr/local/cuda/include/cuda_fp4.hpp` 存在且驱动 ≥ 580，`mlx[cuda12]` 的 NVRTC 会报错退出；`bench/gpu/verify_cuda.sh` 自动切换为同版本 `mlx[cuda13]`，`MLXBackend` 启动报错时也会给出明确提示。
+
 可能与 Metal 不同的地方：
 
 - 内核正文一份，占位符换成 CUDA 写法（`blockIdx`/`threadIdx`、`__shared__`、`__syncthreads()`、
-  `__shfl_*_sync`、`__any_sync`、`isfinite`、`sqrtf`、`logf`），假定 warp 为 32；在 L4 上 NVRTC 编译通过。
-- Rank IC / `cs_rank` 单线程组内核每天的线程数：Metal 默认取 512，CUDA 取 256（`MLXBackend.rank_group`），保证 CUDA 每块寄存器远低于 SM 上限且全内核使用 `WARP_SYNC`（`__syncwarp()`）满足 SM ≥ 7.5 独立线程调度安全；差分测试覆盖 `512 / 256 / 64`，静态测试覆盖全部 `18 核心 + 19 扫描` 内核的 CUDA/Metal 展开与共享内存上限（Metal ≤ 32 KB、CUDA ≤ 48 KB）。
+  `__shfl_*_sync`、`__any_sync`、`isfinite`、`sqrtf`、`logf`），假定 warp 为 32；全 warp 掩码 `0xffffffffu` 的 shuffle 严禁放在 `lane` 条件分支内以免 SM ≥ 7.5 死锁（静态回归测试守卫）。
+- Rank IC / `cs_rank` 单线程组内核每天的线程数：Metal 与 CUDA 均默认取 **512**（`MLXBackend.rank_group`），全内核使用 `WARP_SYNC`（`__syncwarp()`）满足 SM ≥ 7.5 独立线程调度安全；差分测试覆盖 `512 / 256 / 64`，静态测试覆盖全部 `18 核心 + 19 扫描` 内核的 CUDA/Metal 展开与共享内存上限（Metal ≤ 32 KB、CUDA ≤ 48 KB）。
 - 若 MLX 的 CUDA 编译开了快速数学（`--use_fast_math`），`isfinite` 可能被优化掉，差分测试的缺失位置会不一致——
   这正是差分测试要抓的。
 - 独立显存：字段经 PCIe 上传一次（8 个 float32 字段约 0.46 GB）；设备内存预算取 `device_info()` 给出的一半。

@@ -111,7 +111,7 @@ TS_MOMENT_BODY = """
     int steps = 0;
     float ref = 0.0f;
     float s1 = 0.0f, s2 = 0.0f, dw = 0.0f;
-    float peak_d = 0.0f, peak_s2 = 0.0f;
+    float abs_s = 0.0f, abs_dw = 0.0f, peak_abs = 0.0f, peak_adw = 0.0f, peak_s2 = 0.0f;
     float fW = (float)W;
     float invW = 1.0f / fW;
 
@@ -158,27 +158,39 @@ TS_MOMENT_BODY = """
         if (!need_reanchor) {
             if (OP == 0 || OP == 1) {
                 float av = v < 0.0f ? -v : v;
-                if (av > peak_d) peak_d = av;
-                s1 = s1 - v_out + v;
+                float av_out = v_out < 0.0f ? -v_out : v_out;
+                abs_s = abs_s + (av - av_out);
+                if (abs_s > peak_abs) peak_abs = abs_s;
+                s1 = s1 + (v - v_out);
                 float a1 = s1 < 0.0f ? -s1 : s1;
-                if (!IS_FINITE(s1) || (peak_d > 0.0f && a1 < 0.03125f * peak_d * fW)) {
+                if (!IS_FINITE(s1) || !IS_FINITE(abs_s) || !(abs_s >= 0.0f)
+                    || (abs_s < 0.125f * peak_abs)
+                    || (peak_abs > 0.0f && a1 < 1e-5f * peak_abs)) {
                     need_reanchor = true;
                 }
             } else if (OP == 7) {
                 float av = v < 0.0f ? -v : v;
-                if (av > peak_d) peak_d = av;
-                dw = dw - s1 + fW * v;
-                s1 = s1 - v_out + v;
+                float av_out = v_out < 0.0f ? -v_out : v_out;
+                abs_dw = abs_dw + (fW * av - abs_s);
+                abs_s = abs_s + (av - av_out);
+                if (abs_s > peak_abs) peak_abs = abs_s;
+                if (abs_dw > peak_adw) peak_adw = abs_dw;
+                dw = dw + (fW * v - s1);
+                s1 = s1 + (v - v_out);
                 float adw = dw < 0.0f ? -dw : dw;
-                if (!IS_FINITE(dw) || !IS_FINITE(s1)
-                    || (peak_d > 0.0f && adw < 0.03125f * peak_d * fW * fW)) {
+                if (!IS_FINITE(dw) || !IS_FINITE(s1) || !IS_FINITE(abs_s)
+                    || !IS_FINITE(abs_dw) || !(abs_s >= 0.0f) || !(abs_dw >= 0.0f)
+                    || (abs_s < 0.125f * peak_abs)
+                    || (abs_dw < 0.125f * peak_adw)
+                    || (peak_adw > 0.0f && adw < 1e-5f * peak_adw)) {
                     need_reanchor = true;
                 }
             } else if (OP == 2 || OP == 3) {
                 float d_in = v - ref;
                 float d_out = v_out - ref;
-                s1 = s1 - d_out + d_in;
-                s2 = s2 - d_out * d_out + d_in * d_in;
+                float dd = d_in - d_out;
+                s1 = s1 + dd;
+                s2 = s2 + dd * (d_in + d_out);
                 if (s2 > peak_s2) peak_s2 = s2;
                 float ss_est = s2 - (s1 * s1) * invW;
                 if (!IS_FINITE(s2) || !(ss_est > 0.0f)
@@ -189,9 +201,10 @@ TS_MOMENT_BODY = """
             } else {
                 float d_in = v - ref;
                 float d_out = v_out - ref;
-                dw = dw - s1 + fW * d_in;
-                s1 = s1 - d_out + d_in;
-                s2 = s2 - d_out * d_out + d_in * d_in;
+                float dd = d_in - d_out;
+                dw = dw + (fW * d_in - s1);
+                s1 = s1 + dd;
+                s2 = s2 + dd * (d_in + d_out);
                 if (s2 > peak_s2) peak_s2 = s2;
                 if (!IS_FINITE(dw) || !IS_FINITE(s1) || !IS_FINITE(s2)
                     || (s1 * s1 > 0.995f * fW * s2)
@@ -204,13 +217,13 @@ TS_MOMENT_BODY = """
 
         if (need_reanchor) {
             s1 = 0.0f; s2 = 0.0f; dw = 0.0f;
-            peak_d = 0.0f;
+            abs_s = 0.0f; abs_dw = 0.0f;
             if (OP == 0 || OP == 1) {
                 for (int k = 0; k < W; ++k) {
                     float vk = (RING > 0) ? ring[((t - k) & rmask) * TG + tid]
                                           : x[(long)(t - k) * n64 + col];
                     float av = vk < 0.0f ? -vk : vk;
-                    if (av > peak_d) peak_d = av;
+                    abs_s += av;
                     s1 += vk;
                 }
             } else if (OP == 7) {
@@ -218,9 +231,11 @@ TS_MOMENT_BODY = """
                     float vk = (RING > 0) ? ring[((t - k) & rmask) * TG + tid]
                                           : x[(long)(t - k) * n64 + col];
                     float av = vk < 0.0f ? -vk : vk;
-                    if (av > peak_d) peak_d = av;
+                    float wt = (float)(W - k);
+                    abs_s += av;
+                    abs_dw += wt * av;
                     s1 += vk;
-                    dw += (float)(W - k) * vk;
+                    dw += wt * vk;
                 }
             } else {
                 // 以精确窗口均值作锚点 ref，使重锚后 s1 ≈ 0，杜绝趋势序列上的频繁相消重算
@@ -240,6 +255,8 @@ TS_MOMENT_BODY = """
                     if (OP == 9) dw += (float)(W - k) * dk;
                 }
             }
+            peak_abs = abs_s;
+            peak_adw = abs_dw;
             peak_s2 = s2;
             steps = 0;
             anchored = true;

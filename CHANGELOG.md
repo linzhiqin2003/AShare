@@ -5,6 +5,7 @@
 - **批量筛选**。`ashare alpha sweep --gpu` 支持 MLX 在 Metal 或 CUDA 上粗筛，再由 CPU 按交易限制精算。默认仍为 CPU 全量模式。`--gpu-margin` 控制初筛边际，`--gpu-top` 控制常规入围数，数值保护和不支持的候选额外复核。见 [CLI](docs/CLI.md#选择精算范围) 和 [GPU 性能与召回](docs/GPU_MINING.md#批量模板测速)。
 - **计算复用**。因子挖掘与模板粗筛共享排序、滚动窗口和字段上传实现。`groupbt.SharedCache` 支持在同一只读面板上跨批复用市场数据，见[分组回测](docs/GROUP_BACKTEST.md#跨批复用市场数据)。
 - **可靠性与资源使用**。本轮还更新了模拟器快照、风险模型滚动计算、组合求解失败后的恢复、平台后台任务清理和面板校验。各项验证与适用范围见[性能记录](docs/PERF_LOG.md)。
+- **GPU 内核与 CUDA 实测修复**。修复真实 NVIDIA SM 7.5 下 `ash_sweep_cs_rank` 因 `lane` 分支调用 `__shfl_sync(0xffffffffu)` 导致的 CUDA 死锁；以滚动 L1 / 加权 L1 守卫和均值重锚修复 `ts_mean`/`ts_sum`/`ts_decay_linear`（零均值提速 15–26×）与 `sweep ts_cov`（提速 6–7×）的误重扫退化；CUDA 统一启用 `rank_group=512`（`rank_ic` +36%、`cs_rank` +27%）；`MLXBackend` 与 `bench/gpu/verify_cuda.sh` 补齐 CUDA 13 头文件自动切换 `mlx[cuda13]` 与报错提示。
 
 ## 2026-12-13
 

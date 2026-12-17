@@ -2118,7 +2118,8 @@ CS_RANK_BODY = """
         int up = (int)SHFL_IDX_U32((unsigned int)wa, (lane >= o) ? (lane - o) : 0);
         if (lane >= o && up > wa) wa = up;
     }
-    int lane_in_a = (lane > 0) ? (int)SHFL_IDX_U32((unsigned int)wa, lane - 1) : -1;
+    int up_a = (int)SHFL_IDX_U32((unsigned int)wa, (lane > 0) ? (lane - 1) : 0);
+    int lane_in_a = (lane > 0) ? up_a : -1;
     int warp_tot_a = (int)SHFL_IDX_U32((unsigned int)wa, 31);
 
     int wb = my_first_b;
@@ -2126,7 +2127,8 @@ CS_RANK_BODY = """
         int dn = (int)SHFL_IDX_U32((unsigned int)wb, (lane + o < 32) ? (lane + o) : 31);
         if (lane + o < 32 && dn < wb) wb = dn;
     }
-    int lane_in_b = (lane < 31) ? (int)SHFL_IDX_U32((unsigned int)wb, lane + 1) : V;
+    int dn_b = (int)SHFL_IDX_U32((unsigned int)wb, (lane < 31) ? (lane + 1) : 31);
+    int lane_in_b = (lane < 31) ? dn_b : V;
     int warp_tot_b = (int)SHFL_IDX_U32((unsigned int)wb, 0);
 
     // 借用 s_buf[0..2*NSG-1] 交换 8 个 SIMD 组边界并原地恢复（0 额外 SHM）
@@ -2676,130 +2678,117 @@ TS_COV_BODY = """
     int seed_start = t0 - W + 1;
     if (seed_start < 0) seed_start = 0;
 
-    float x_ref = 0.0f, y_ref = 0.0f;
-    bool has_ref = false;
     int fin_run = 0, eq_x = 0, eq_y = 0;
     float prev_x = NAN_F, prev_y = NAN_F;
-    float sx = 0.0f, sy = 0.0f, sxy = 0.0f, peak_xy = 0.0f;
-    float inv_w = 1.0f / (float)W;
-    float inv_den = 1.0f / (float)(W - DDOF);
-
     for (int t = seed_start; t < t0; ++t) {
         long at = (long)t * n64 + col;
         float vx = x[at], vy = y[at];
         if (IS_FINITE(vx) && IS_FINITE(vy)) {
-            if (!has_ref) { x_ref = vx; y_ref = vy; has_ref = true; }
             eq_x = (fin_run > 0 && vx == prev_x) ? (eq_x + 1) : 1;
             eq_y = (fin_run > 0 && vy == prev_y) ? (eq_y + 1) : 1;
             prev_x = vx;
             prev_y = vy;
             fin_run += 1;
-            float dx = vx - x_ref;
-            float dy = vy - y_ref;
-            float pxy = dx * dy;
-            sx += dx;
-            sy += dy;
-            sxy += pxy;
-            float apxy = (pxy < 0.0f) ? -pxy : pxy;
-            if (apxy > peak_xy) peak_xy = apxy;
         } else {
             fin_run = 0;
             eq_x = 0;
             eq_y = 0;
-            sx = 0.0f;
-            sy = 0.0f;
-            sxy = 0.0f;
-            peak_xy = 0.0f;
-            has_ref = false;
         }
     }
+
+    bool anchored = false;
+    int steps = 0;
+    float x_ref = 0.0f, y_ref = 0.0f;
+    float sx = 0.0f, sy = 0.0f, sxx = 0.0f, syy = 0.0f, sxy = 0.0f;
+    float peak_xx = 0.0f, peak_yy = 0.0f;
+    float fW = (float)W;
+    float inv_w = 1.0f / fW;
+    float inv_den = 1.0f / (float)(W - DDOF);
 
     for (int t = t0; t < t1; ++t) {
         long at = (long)t * n64 + col;
         float vx = x[at], vy = y[at];
-        float res = NAN_F;
+        float ox = 0.0f, oy = 0.0f;
+        if (fin_run >= W && anchored) {
+            long oat = (long)(t - W) * n64 + col;
+            ox = x[oat];
+            oy = y[oat];
+        }
         if (IS_FINITE(vx) && IS_FINITE(vy)) {
-            if (!has_ref) { x_ref = vx; y_ref = vy; has_ref = true; }
             eq_x = (fin_run > 0 && vx == prev_x) ? (eq_x + 1) : 1;
             eq_y = (fin_run > 0 && vy == prev_y) ? (eq_y + 1) : 1;
             prev_x = vx;
             prev_y = vy;
             fin_run += 1;
-            float dx_in = vx - x_ref;
-            float dy_in = vy - y_ref;
-            float pxy_in = dx_in * dy_in;
-            sx += dx_in;
-            sy += dy_in;
-            sxy += pxy_in;
-            float ap_in = (pxy_in < 0.0f) ? -pxy_in : pxy_in;
-            if (ap_in > peak_xy) peak_xy = ap_in;
-            if (fin_run > W) {
-                long oat = (long)(t - W) * n64 + col;
-                float ox = x[oat] - x_ref;
-                float oy = y[oat] - y_ref;
-                float pxy_out = ox * oy;
-                sx -= ox;
-                sy -= oy;
-                sxy -= pxy_out;
-                float ap_out = (pxy_out < 0.0f) ? -pxy_out : pxy_out;
-                if (ap_out > peak_xy) peak_xy = ap_out;
-            }
-            if (fin_run >= W) {
-                if (eq_x >= W || eq_y >= W) {
-                    res = 0.0f;
-                } else {
-                    float prod = sx * sy * inv_w;
-                    float num = sxy - prod;
-                    float aprod = (prod < 0.0f) ? -prod : prod;
-                    float anum = (num < 0.0f) ? -num : num;
-                    if (!IS_FINITE(num)
-                        || (aprod > 0.0f && anum <= 1e-3f * aprod)
-                        || anum <= 1e-4f * (float)W * peak_xy) {
-                        // 近相消/大漂移/离群值退出后重锚至窗口均值并精确两趟重算，刷新 peak_xy
-                        float rx0 = vx;
-                        float ry0 = vy;
-                        float nsx = 0.0f, nsy = 0.0f;
-                        for (int k = 0; k < W; ++k) {
-                            long kat = (long)(t - k) * n64 + col;
-                            nsx += x[kat] - rx0;
-                            nsy += y[kat] - ry0;
-                        }
-                        float mx_ = rx0 + nsx * inv_w;
-                        float my = ry0 + nsy * inv_w;
-                        float cxy = 0.0f, rsx = 0.0f, rsy = 0.0f, npk = 0.0f;
-                        for (int k = 0; k < W; ++k) {
-                            long kat = (long)(t - k) * n64 + col;
-                            float a = x[kat] - mx_;
-                            float b = y[kat] - my;
-                            float ab = a * b;
-                            rsx += a;
-                            rsy += b;
-                            cxy += ab;
-                            float aab = (ab < 0.0f) ? -ab : ab;
-                            if (aab > npk) npk = aab;
-                        }
-                        x_ref = mx_;
-                        y_ref = my;
-                        sx = rsx;
-                        sy = rsy;
-                        sxy = cxy;
-                        peak_xy = npk;
-                        res = cxy * inv_den;
-                    } else {
-                        res = num * inv_den;
-                    }
-                }
-            }
         } else {
             fin_run = 0;
             eq_x = 0;
             eq_y = 0;
-            sx = 0.0f;
-            sy = 0.0f;
-            sxy = 0.0f;
-            peak_xy = 0.0f;
-            has_ref = false;
+            anchored = false;
+            out[at] = NAN_F;
+            continue;
         }
+        if (fin_run < W) {
+            anchored = false;
+            out[at] = NAN_F;
+            continue;
+        }
+        if (eq_x >= W || eq_y >= W) {
+            anchored = false;
+            out[at] = 0.0f;
+            continue;
+        }
+
+        bool need_reanchor = (!anchored || steps >= 128);
+        if (!need_reanchor) {
+            float dx_in = vx - x_ref, dy_in = vy - y_ref;
+            float dx_out = ox - x_ref, dy_out = oy - y_ref;
+            float ddx = dx_in - dx_out, ddy = dy_in - dy_out;
+            sx = sx + ddx;
+            sy = sy + ddy;
+            sxx = sxx + ddx * (dx_in + dx_out);
+            syy = syy + ddy * (dy_in + dy_out);
+            sxy = sxy - dx_out * dy_out + dx_in * dy_in;
+            if (sxx > peak_xx) peak_xx = sxx;
+            if (syy > peak_yy) peak_yy = syy;
+            if (!IS_FINITE(sxy) || !IS_FINITE(sxx) || !IS_FINITE(syy)
+                || !(sxx >= 0.0f) || !(syy >= 0.0f)
+                || (sx * sx > 0.995f * fW * sxx) || (sy * sy > 0.995f * fW * syy)
+                || (sxx < 0.004f * peak_xx) || (syy < 0.004f * peak_yy)) {
+                need_reanchor = true;
+            }
+            steps += 1;
+        }
+
+        if (need_reanchor) {
+            // 均值重锚 + sxx/syy 漂移/离群退出守卫（与 CORR_BODY 同构，杜绝弱相关零穿越误重扫）
+            float nsx = 0.0f, nsy = 0.0f;
+            for (int k = 0; k < W; ++k) {
+                long kat = (long)(t - k) * n64 + col;
+                nsx += x[kat] - vx;
+                nsy += y[kat] - vy;
+            }
+            x_ref = vx + nsx * inv_w;
+            y_ref = vy + nsy * inv_w;
+            sx = 0.0f; sy = 0.0f; sxx = 0.0f; syy = 0.0f; sxy = 0.0f;
+            for (int k = 0; k < W; ++k) {
+                long kat = (long)(t - k) * n64 + col;
+                float a = x[kat] - x_ref;
+                float b = y[kat] - y_ref;
+                sx += a;
+                sy += b;
+                sxx += a * a;
+                syy += b * b;
+                sxy += a * b;
+            }
+            peak_xx = sxx;
+            peak_yy = syy;
+            steps = 0;
+            anchored = true;
+        }
+
+        float num = sxy - sx * sy * inv_w;
+        float res = num * inv_den;
         out[at] = IS_FINITE(res) ? res : NAN_F;
     }
 """
