@@ -642,3 +642,28 @@ def test_p0_s_c16_wide_n_and_p2_hardening(be, monkeypatch):
         assert [bool(f.item()) for _, f in res] == [True, False, True, False]
         assert np.isnan(np.array(res[0][0])[0, 1])
         assert np.isnan(np.array(res[1][0])[0, 2])
+
+
+def test_zero_mean_and_scale_collapse_ts_moments(be):
+    """回归：零均值随机序列、1e5 阶跃回落与多量级离群退出下 ts_mean/ts_sum/ts_decay_linear 均精确对齐。"""
+    rng = np.random.default_rng(20261216)
+    t, n = 420, 48
+    zm = np.ascontiguousarray(rng.normal(0.0, 1.0, (t, n)))
+    step = rng.normal(0.0, 1.0, (t, n))
+    step[:80, :] = 1e5
+    step = np.ascontiguousarray(step)
+    outl = rng.normal(0.0, 1.0, (t, n))
+    outl[30, :16] = 1e5
+    outl[30, 16:32] = 1e3
+    outl[30, 32:] = 100.0
+    outl = np.ascontiguousarray(outl)
+
+    for label, arr in (("zero_mean", zm), ("step_1e5", step), ("outlier_exit", outl)):
+        ga = be.upload(arr)
+        for w in (60, 120):
+            for op in ("ts_mean", "ts_sum", "ts_decay_linear"):
+                params = {"window": w, "min_periods": w}
+                got = be.to_host(be.compute(op, params, [ga], arr.shape))
+                want = _cpu(op, [arr], params)
+                r = compare(got, want)
+                assert r["missing"] == 0 and r["rel"] <= MEAN_TOL, (label, op, w, r)

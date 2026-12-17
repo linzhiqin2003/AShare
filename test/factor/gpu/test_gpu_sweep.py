@@ -3371,3 +3371,47 @@ def test_gpu_valid_warmup_overflow_batch_split_invariance(gpu_be):
             mem_lim,
             summary,
         )
+
+
+@needs_gpu
+def test_ts_cov_zero_mean_step_collapse_and_single_side_outlier(gpu_be, kernel_suite):
+    """回归：均值重锚 `ts_cov` 在零均值弱相关、单侧 1e5 离群退出、1e5 阶跃回落与常数段切换均对齐 panelops。"""
+    rng = np.random.default_rng(20261216)
+    t, n = 360, 32
+    x = rng.normal(0.0, 1.0, (t, n)).astype(np.float64)
+    y = rng.normal(0.0, 1.0, (t, n)).astype(np.float64)
+    # 第 0..3 列：仅 x 侧含 1e5 离群值退出
+    x[20, :4] = 1e5
+    # 第 4..7 列：1e5 阶跃回落至零均值
+    x[:90, 4:8] = 1e5
+    y[:90, 4:8] = -5e4
+    # 第 8..11 列：中间穿插长常数段（校验 anchored 正确复位）
+    x[100:240, 8:12] = 16777216.0
+    x[240:, 8:12] = 16777216.0 + np.where(
+        np.arange(t - 240)[:, None] % 2 == 0, 0.0, 2.0
+    )
+    y[240:, 8:12] = 16777216.0 + np.where(
+        np.arange(t - 240)[:, None] % 2 == 0, 0.0, 2.0
+    )
+    x, y = np.ascontiguousarray(x), np.ascontiguousarray(y)
+    gx, gy = gpu_be.upload(x), gpu_be.upload(y)
+    for w in (20, 60, 120):
+        for ddof in (0, 1):
+            got = gpu_be.to_host(kernel_suite.ts_cov(gx, gy, w, ddof=ddof))
+            want = panelops.ts_cov(x, y, w, min_periods=w, ddof=ddof)
+            r = _compare(got, want)
+            assert r["missing"] == 0 and r["rel"] <= SPREAD_TOL, (w, ddof, r)
+            # 常数段必须精确为 0.0
+            assert np.all(got[100 + w : 240, 8:12] == 0.0)
+
+
+def test_cuda_warp_shfl_never_lane_divergent():
+    """P0 回归（真实 CUDA SM 7.5 实测捕获）：全 warp 掩码 0xffffffffu 的 shuffle 严禁放在 lane 条件分支内，否则 CUDA 死锁。"""
+    import re
+
+    from ashare.factor.mining.gpu.kernels import BODIES
+    from ashare.factor.mining.gpu.sweep_kernels import SWEEP_BODIES
+
+    bad = re.compile(r"\blane\b[^;\n]*\?[^;\n]*(SHFL_|SIMD_)")
+    for name, (body, _ins, _outs) in {**BODIES, **SWEEP_BODIES}.items():
+        assert not bad.search(body), f"{name} contains lane-divergent warp shuffle/simd"
