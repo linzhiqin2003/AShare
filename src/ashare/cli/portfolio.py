@@ -130,13 +130,13 @@ def combine(args):
 
     signal_path = None
     if args.save_signal:
-        dest = Path(args.save_signal)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            dest,
-            dates=combined.dates,
-            symbols=np.asarray(combined.symbols),
-            alpha=combined.alpha,
+        from ashare.ml.blend import save_alpha_panel
+
+        dest = save_alpha_panel(
+            args.save_signal,
+            combined.dates,
+            combined.symbols,
+            combined.alpha,
         )
         signal_path = str(dest)
 
@@ -247,50 +247,93 @@ def optimize(args):
         None if args.style_bound is None or args.style_bound < 0 else args.style_bound
     )
 
-    items = _resolve_factor_inputs(list(args.entries or []), list(args.expr or []))
+    signal_file = getattr(args, "signal", None)
+    if signal_file and (args.entries or args.expr):
+        raise CLIError("使用 --signal 外部 Alpha 面板时，请勿同时传因子条目或 --expr")
+
     panel = PanelCache(str(data_root()))
     bt_settings = {
         "universe": args.universe,
         "trade_at": args.trade_at,
     }
-    needed = (
+    base_needed = (
         set(groupbt.FIELDS)
         | set(PANEL_FIELDS.values())
         | {"industry"}
         | bt_engine.fields(bt_settings, panel)
-        | set().union(*(it["variant"].expression.fields for it in items))
     )
-    try:
-        panel.ensure(needed)
-    except FileNotFoundError:
-        bt_engine.ensure_fields(panel, bt_settings)
-        panel.ensure(
-            set(groupbt.FIELDS)
-            | set(PANEL_FIELDS.values())
-            | {"industry"}
-            | set().union(*(it["variant"].expression.fields for it in items))
-        )
 
-    signals = [
-        calculate(evaluate_signal, it["variant"].expression, panel) for it in items
-    ]
-    neutral = None if args.neutralize == "none" else args.neutralize
-    combined = calculate(
-        combine_factors,
-        signals,
-        items,
-        panel,
-        universe=args.universe
-        if args.universe in ("TOP800", "TOP1800", "ALL")
-        else "ALL",
-        neutralize=neutral,
-        rebalance=1,
-        trade_at=args.trade_at,
-        method=args.method,
-        standardize=args.standardize,
-        max_corr=args.max_corr,
-        include_validation=False,
-    )
+    if signal_file:
+        from ashare.ml.blend import load_alpha_panel
+
+        try:
+            panel.ensure(base_needed)
+        except FileNotFoundError:
+            bt_engine.ensure_fields(panel, bt_settings)
+            panel.ensure(
+                set(groupbt.FIELDS) | set(PANEL_FIELDS.values()) | {"industry"}
+            )
+        _, _, alpha_panel, sig_meta = calculate(
+            load_alpha_panel,
+            signal_file,
+            target_dates=panel.dates,
+            target_symbols=panel.symbols,
+        )
+        factors_info = [
+            {
+                "id": None,
+                "name": str(sig_meta.get("title") or Path(signal_file).stem),
+                "source": str(sig_meta.get("source") or "alpha_panel"),
+                "weight": 1.0,
+                "is_sharpe": None,
+                "is_ic": None,
+            }
+        ]
+        dropped_info: list[dict[str, Any]] = []
+        used_method = str(sig_meta.get("blend") or sig_meta.get("method") or "signal")
+        default_title = (
+            str(sig_meta.get("title"))
+            if sig_meta.get("title")
+            else f"Alpha 组合（{Path(signal_file).stem} · {'风险优化' if args.mode == 'optimize' else f'Top{args.top_n}'}）"
+        )
+    else:
+        items = _resolve_factor_inputs(list(args.entries or []), list(args.expr or []))
+        expr_fields = set().union(*(it["variant"].expression.fields for it in items))
+        try:
+            panel.ensure(base_needed | expr_fields)
+        except FileNotFoundError:
+            bt_engine.ensure_fields(panel, bt_settings)
+            panel.ensure(
+                set(groupbt.FIELDS)
+                | set(PANEL_FIELDS.values())
+                | {"industry"}
+                | expr_fields
+            )
+        signals = [
+            calculate(evaluate_signal, it["variant"].expression, panel) for it in items
+        ]
+        neutral = None if args.neutralize == "none" else args.neutralize
+        combined = calculate(
+            combine_factors,
+            signals,
+            items,
+            panel,
+            universe=args.universe
+            if args.universe in ("TOP800", "TOP1800", "ALL")
+            else "ALL",
+            neutralize=neutral,
+            rebalance=1,
+            trade_at=args.trade_at,
+            method=args.method,
+            standardize=args.standardize,
+            max_corr=args.max_corr,
+            include_validation=False,
+        )
+        alpha_panel = combined.alpha
+        factors_info = combined.factors
+        dropped_info = combined.dropped
+        used_method = combined.method
+        default_title = f"多因子组合（{len(factors_info)} 因子 · {'风险优化' if args.mode == 'optimize' else f'Top{args.top_n}'}）"
 
     risk_cache = result_root() / "risk_cache"
     bench_code = None if args.benchmark in ("", "none", None) else args.benchmark
@@ -313,7 +356,7 @@ def optimize(args):
     )
 
     is_targets, is_weights, is_dates, is_opt_stats = calculate(
-        optimize_window_targets, combined.alpha, panel, groupbt.IS, **opt_kwargs
+        optimize_window_targets, alpha_panel, panel, groupbt.IS, **opt_kwargs
     )
     _, is_report = calculate(
         backtest_portfolio_window,
@@ -337,7 +380,7 @@ def optimize(args):
     ):
         val_targets, val_weights, val_dates, val_opt_stats = calculate(
             optimize_window_targets,
-            combined.alpha,
+            alpha_panel,
             panel,
             groupbt.VALIDATION,
             **opt_kwargs,
@@ -369,11 +412,7 @@ def optimize(args):
         )
         weights_out = str(dest)
 
-    title = (
-        args.title.strip()
-        if args.title
-        else f"多因子组合（{len(combined.factors)} 因子 · {'风险优化' if args.mode == 'optimize' else f'Top{args.top_n}'}）"
-    )
+    title = args.title.strip() if args.title else default_title
     is_report["meta"]["title"] = title
     ts = Tearsheet(is_report)
     html_text = ts.html()
@@ -398,7 +437,7 @@ def optimize(args):
         saved = save_report(
             kind="backtest",
             title=title,
-            subtitle=f"{args.universe} · {len(combined.factors)} 因子 · {args.rebalance} 调仓",
+            subtitle=f"{args.universe} · {len(factors_info)} 因子 · {args.rebalance} 调仓",
             html=html_text,
             png_bytes=png_bytes,
             metrics={
@@ -409,7 +448,7 @@ def optimize(args):
                 "calmar": s.get("calmar"),
                 "rebalances": is_opt_stats.get("rebalances"),
             },
-            entries=[f["id"] for f in combined.factors if f.get("id")],
+            entries=[f["id"] for f in factors_info if f.get("id")],
         )
         report_id = saved["id"]
         html_out = saved["html_path"]
@@ -424,11 +463,11 @@ def optimize(args):
     result: dict[str, Any] = {
         "title": title,
         "mode": args.mode,
-        "method": combined.method,
+        "method": used_method,
         "universe": args.universe,
         "rebalance": args.rebalance,
-        "factors": combined.factors,
-        "dropped": combined.dropped,
+        "factors": factors_info,
+        "dropped": dropped_info,
         "optimization": is_opt_stats,
         "is": _compact_tearsheet(is_report),
         "report_id": report_id,

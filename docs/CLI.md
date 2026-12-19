@@ -27,7 +27,8 @@
 | `backtest entry` | 网页送去回测的策略计算 |
 | `backtest weights` | 外部目标权重的 A 股策略回测 |
 | `portfolio combine` | 在样本内严格因果地去重、加权并合成多因子信号（支持 `equal`/`icir`/`sharpe`/`min_corr`） |
-| `portfolio optimize` | 多因子合成 + 风险约束组合优化（`ashare.risk` + Rust 凸优化）+ 真实成本回测并登记报告中心 |
+| `portfolio optimize` | 多因子合成或外部统一 Alpha `.npz`（`--signal`）+ 风险约束组合优化（`ashare.risk` + Rust 凸优化）+ 真实成本回测并登记报告中心 |
+| `ml fuse` | 滚动多模型（`ridge`/`lgbm`/`mlp`/`cs_attn`/`gru`）深度学习因子融合与因果滚动集成，导出统一 Alpha `.npz` 并可选登记因子报告 |
 | `memory status` | 查看全局探索记忆地图、累计试验数与 Bonferroni t 门槛 |
 | `memory log` | 查询历史 sweep 探索会话记录（支持按家族/字段组筛选） |
 | `memory note` | 记录研究假设、结论或死胡同供跨会话复用 |
@@ -130,6 +131,8 @@ ashare report compare ENTRY_A ENTRY_B --json
 ashare report list --json
 ashare portfolio combine ENTRY_A ENTRY_B --method min_corr --max-corr 0.70 --report --json
 ashare portfolio optimize ENTRY_A ENTRY_B --rebalance month --max-weight 0.03 --industry-bound 0.03 --json
+ashare ml fuse ENTRY_A ENTRY_B --models ridge,lgbm,mlp,cs_attn,gru --blend rank_icir --save-signal alpha.npz --report --json
+ashare portfolio optimize --signal alpha.npz --rebalance month --max-weight 0.03 --industry-bound 0.03 --json
 ashare memory status --json
 ashare memory note '低换手波动溢价' --family vol --status validated --json
 ashare data fields --include-research --limit 50 --offset 0 --json

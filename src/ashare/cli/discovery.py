@@ -36,7 +36,7 @@ def guide(args):
         "workflows": [
             "memory status 查看历史探索地图与累计试验数；alpha check 检查改写，alpha sweep 用 weights_only 批量筛选 IS（可配 --gpu / --gpu-full、--max-library-corr 与 --hypothesis），按日盈亏相关去重。冻结后才用 --validate-top。",
             "alpha run 同时评估样本内和验证期，默认入库；使用返回的 entry 调 alpha corr、library compare、backtest entry。",
-            "portfolio combine 在样本内去重加权合成多因子，portfolio optimize 接入风险模型与 Rust 凸优化跑真实 A 股成本回测并自动登记 Tearsheet 到报告中心。",
+            "portfolio combine 在样本内去重加权合成多因子，ml fuse 滚动训练多模型（ridge/lgbm/mlp/cs_attn/gru）并因果融合为统一 Alpha 面板 NPZ，portfolio optimize（支持 --signal）接入风险模型与 Rust 凸优化跑真实 A 股成本回测并自动登记 Tearsheet 到报告中心。",
             "report factor / report compare 生成离线 HTML + PNG 并登记到报告中心，stdout 仅返回精简指标与告警，浏览器打开 Web 报告查看器即可查阅。",
             "data oss status 查看共享数据，拉取扩展字段可按需用 --fields-groups core / moneyflow / financial 和 --fields-years；热字段自动走版本化 mmap 缓存。",
             "paper plugins list 查看插件，paper daily status 检查日常流水线。",
@@ -181,6 +181,18 @@ def render(command, data):
             lines.append(
                 f"  组 {row['group']:<14} 表达式 {row['unique_exprs']} / 通过 {row['passed']} / 最高夏普 {row['best_sharpe']}"
             )
+        return "\n".join(lines)
+    if command == "ml fuse":
+        is_m = data.get("is") or {}
+        lines = [
+            f"ML/DL 融合 {data['title']}（{data['features']} 特征，{data['blend']}）",
+            f"样本内夏普：{is_m.get('sharpe')}，年化：{is_m.get('return')}，IC：{is_m.get('ic')}",
+            "模型权重："
+            + "，".join(f"{k}={v:.2f}" for k, v in (data.get("weights") or {}).items()),
+            f"Alpha 信号：{data['signal_path']}",
+        ]
+        if data.get("viewer_url"):
+            lines.append("查看器：" + data["viewer_url"])
         return "\n".join(lines)
     if command == "portfolio optimize":
         is_m = data.get("is") or {}

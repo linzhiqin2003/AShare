@@ -241,10 +241,10 @@ def test_fake_third_party_model_and_missing_group(tmp_path, monkeypatch):
 def test_reserved_nn_names_and_entry_points(monkeypatch):
     monkeypatch.setitem(_deps.GROUPS, "nn", ("fake_torch_not_installed",))
     with pytest.raises(ml.MissingDependency, match="--group nn"):
-        ml.make_model("mlp")
+        ml.make_model("lstm")
     monkeypatch.setitem(_deps.GROUPS, "nn", ("json",))
     with pytest.raises(ValueError, match="还没有包登记"):
-        ml.make_model("mlp")
+        ml.make_model("lstm")
     with pytest.raises(ValueError, match="未知模型"):
         ml.make_model("no_such_model")
 

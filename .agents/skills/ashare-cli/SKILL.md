@@ -84,6 +84,8 @@ ashare backtest entry ENTRY --settings '{"top_n":30,"rebalance":"month"}' --json
 ashare backtest weights weights.npz --json
 ashare portfolio combine ENTRY_A ENTRY_B --method min_corr --max-corr 0.70 --report --json
 ashare portfolio optimize ENTRY_A ENTRY_B --rebalance month --max-weight 0.03 --industry-bound 0.03 --json
+ashare ml fuse ENTRY_A ENTRY_B --models ridge,lgbm,mlp,cs_attn,gru --blend rank_icir --save-signal alpha.npz --report --json
+ashare portfolio optimize --signal alpha.npz --rebalance month --max-weight 0.03 --industry-bound 0.03 --json
 ashare memory log --limit 20 --json
 ashare memory note '低换手波动溢价' --family vol --status validated --json
 ashare report factor ENTRY --json

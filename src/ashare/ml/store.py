@@ -164,6 +164,7 @@ class FeatureStore:
         self.preprocess = preprocess
         self.path = path
         self.meta = meta or {}
+        self._sample_grid: np.ndarray | None = None
 
     @property
     def n_samples(self):
@@ -232,6 +233,75 @@ class FeatureStore:
                     np.take(col, selection[a:b], out=part[j])
             out[a:b] = part.T
         return out
+
+    def _grid(self) -> np.ndarray:
+        """惰性构建 (T, N) int32 样本位置索引表，仅供时序滑窗模型按需调用。"""
+        if self._sample_grid is None:
+            grid = np.full(self.shape, -1, dtype=np.int32)
+            if self.n_samples:
+                grid[self.rows, self.cols] = np.arange(self.n_samples, dtype=np.int32)
+            self._sample_grid = grid
+        return self._sample_grid
+
+    def sequence_window(
+        self,
+        selection,
+        lookback: int,
+        names=None,
+        *,
+        fill: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """按需构造严格因果的时序滑窗张量 ``(B, L, F)`` 与有效掩码 ``(B, L)``。
+
+        每个样本 ``(day=t, col=c)`` 只读取该股票在 ``[t - L + 1, ..., t]`` 区间内的历史特征，
+        绝不访问任何 ``day > t`` 的记录；早于面板起点或停牌/池外日期填充 ``fill`` 且掩码为 False。
+        """
+        if not isinstance(lookback, int) or lookback < 1:
+            raise ValueError("lookback 必须为正整数")
+        names = self.names if names is None else tuple(names)
+        cols = [
+            self._columns[n].view(np.ndarray)
+            if isinstance(self._columns[n], np.memmap)
+            else self._columns[n]
+            for n in names
+        ]
+        if isinstance(selection, slice):
+            start, stop, step = selection.indices(self.n_samples)
+            if step == 1:
+                sel_rows = self.rows[start:stop]
+                sel_cols = self.cols[start:stop]
+            else:
+                idx = np.arange(start, stop, step)
+                sel_rows = self.rows[idx]
+                sel_cols = self.cols[idx]
+        else:
+            idx = np.asarray(selection, dtype=np.int64)
+            sel_rows = self.rows[idx]
+            sel_cols = self.cols[idx]
+
+        b = len(sel_rows)
+        f = len(cols)
+        out = np.full((b, lookback, f), fill, dtype=np.float32)
+        if b == 0:
+            return out, np.zeros((0, lookback), dtype=bool)
+
+        grid = self._grid()
+        offsets = np.arange(lookback - 1, -1, -1, dtype=np.int32)
+        hist_days = sel_rows[:, None] - offsets[None, :]
+        in_bounds = hist_days >= 0
+        safe_days = np.where(in_bounds, hist_days, 0)
+        src_idx = np.where(in_bounds, grid[safe_days, sel_cols[:, None]], -1)
+        valid = src_idx >= 0
+        if valid.any():
+            flat_src = src_idx[valid]
+            for j, col in enumerate(cols):
+                vals = col[flat_src]
+                if fill == 0.0:
+                    vals = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
+                else:
+                    vals = np.where(np.isfinite(vals), vals, fill)
+                out[:, :, j][valid] = vals
+        return out, valid
 
     def scatter(self, values, fill=np.nan, selection=None):
         """样本向量 → T×N float64 面板（库外格子为 fill）。"""
