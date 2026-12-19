@@ -929,6 +929,10 @@ source, config = from_panel(ds, start="2023-06-01")   # 交给 model_series
 
 已知缺口：指数权重只有月末快照；中证 1000 从 2014-10 起、中证 2000 从 2023-08 起才有成分；财务更正的历史版本不完整；没有现成的一致预期，只有逐篇研报的预测。
 
+**时点财务库（2026-12-17）**　`ashare.data.pit` 独立发布到调用方指定的研究目录，不改行情日更库。三张合并报表按证券、报告期、报表来源、披露日、实际公告日、报表类型、版本和内容留存，保留各次抓取证据。类型 5 补充调整前数据，类型 1 提供原库与后续合并报表。旧版本不能用后来的数字倒填。同日同科目冲突置缺失，行业报表变更、三表错期、过期和分母不合法均不补零。
+
+查询显式区分两个时钟。默认 observed 在披露与本库观测两个条件都满足后才可用。历史研究可选 disclosed，用公告日与实际公告日较晚者作日终可知代理，明确标记回填局限。按实际日期先后更新各报告期，晚到更正不得令最新期倒退。信号日只读已可见数据，下一交易日由回测层统一成交。保留报表历史和基于变化日的稀疏快照，可反查当时参与单季、TTM、同比和比率运算的记录。版本目录带校验清单，构建成功后原子切换。详细接口见 [PIT_FINANCIALS.md](PIT_FINANCIALS.md)。
+
 #### 6.1.1 境内期货（全部交易所，2026-11-13 第 1 批）
 
 给纯期货回测（趋势、期限结构、跨品种）和石油研究项目用。口径、校验结果和已知问题见 `docs/FUTURES_DATA.md`。
@@ -1319,10 +1323,8 @@ REFERENCES = {"my_range": my_range}
 | 回测 | `backtest entry <条目>`、`backtest weights <文件>` | 策略回测（网页「送去回测」那一套），`weights` 接外部目标权重 |
 | 挖掘 | `mine run/status/ledger/unlock` | 包装 `ashare.factor.mining`（枚举、随机、进化、LLM），台账与留出段规矩不变 |
 | 评估 | `eval factor <表达式或文件>` | 单因子完整评估（IC、分组、多头端、分年度、市值段），对应 `ashare.factor.evaluate` |
-| 报告 | `report show/html` | 现有 `ashare.report`（策略回测报告） |
-| 后续规划 | `report factor <条目或表达式> [--html 路径] [--png 路径]` | **因子可视化报告**（2026-11-16 用户要求）：多空累计收益与上证指数基准（样本内 / 验证期分段着色、线尾标夏普）、十分组年化收益、IC 日序列与滚动均值、IC 随持有期衰减、分年度收益与夏普、回撤、换手、风格暴露（市值、反转、动量）、子股票池对比；不中性与行业中性并排。自包含 HTML（离线可开），也可只出 PNG；数字概览按全局前端规则，不用一排等宽数字格 |
-| 后续规划 | `report compare <条目…>` | 多个因子的累计收益叠图、相关矩阵热图、指标并排 |
-| 数据 | `data status/fields/field <名>/search <关键词>/quote <代码>/sync/build-panel/verify/locations/oss` | `fields` 带单位与可知时点；`quote` 打印未复权面板值，alpha 表达式的开高低收、成交量与均价由 DSL 自动复权，`data oss` 转调共享行情同步；`sync` 等转调现有命令 |
+| 报告 | `report show/html/factor/compare/list` | 现有回测 Tearsheet（`--register` 登记）+ **因子可视化报告**（多空累计、上证基准、验证期着色、十分组、Rank IC 与 20 日滚动/累计、分年度、风格暴露、嵌套子池、可选不中性/行业中性对照、自动中文诊断告警）+ **多因子对比报告**（叠图、等权组合分散化增益、相关矩阵热图、默认隐藏验证期）+ 报告中心目录；全部产出离线 HTML + PNG，stdout 仅输出精简摘要 |
+| 数据 | `data status/fields/field <名>/search <关键词>/quote <代码>/sync/build-panel/verify/locations/oss/export-fields/sync-equity/sync-research/verify-research` | `fields` 支持 8,987 个扩展字段质量筛选、`--limit`/`--offset`/`--output`；`search` 支持 `--limit`；`data oss` 支持 `cn-fields` 按组/按年子集拉取与基础面板前向兼容 |
 | 其他市场 | `crypto …`、`futures …`、`funds …`、`spec …`、`timing guide/check` | 转调对应模块（含 `crypto metrics`），择时提供只读指南和设定校验 |
 | 模拟盘 | `paper status/run/report/plugins/daily` | 现有 `ashare.paper` |
 | 平台 | `platform serve/service` | 起网页服务 |
@@ -1330,7 +1332,7 @@ REFERENCES = {"my_range": my_range}
 
 单个 CLI 任务的查询与取消只读取目标记录，仍限按创建时间倒序排列的最近十万条。超过上限时保留列表查询的排序规则和并列边界。
 
-CLI 用 `platform_dir(service=True)` 共享网页结果库，按结果目录以文件锁和 SQLite FIFO 串行执行重任务。测试期按规范表达式摘要原子预约，失败也保留记录。批量粗筛不入因子库，以 `include_actions=False` 读取面板，避免为求值解压跨窗口的公司行为档案。按表达式复用同一数组，交给 `groupbt.run_many` 合并衰减和调仓变体。
+CLI 用 `platform_dir(service=True)` 共享网页结果库，按结果目录以文件锁和 SQLite FIFO 串行执行重任务。系统长时间休眠可让在排队和执行的任务同时错过心跳；唤醒后，仍在原进程内的任务按其任务号、进程号和阶段恢复心跳并保留原排队时间。全局支持 `--max-bytes` / `ASHARE_CLI_MAX_BYTES` 上下文预算保护：超出字节上限时自动将完整输出原子保存到 `<platform_dir>/cli_outputs/`，stdout 仅返回结构化摘要与路径，防止撑爆 agent 上下文。报告统一写入 `<platform_dir>/reports/`（`ashare.report.hub`，`ASHARE_REPORTS_DIR` 可覆盖），Web 平台（`#/reports` 默认首页 + `/api/reports`）收敛为面向 CLI 产物的轻量报告查看器，保留 `#/library`、`#/data`、`#/paper` 及 `#/research`/`#/backtest` 兼容入口。测试期按规范表达式摘要原子预约，失败也保留记录。批量粗筛不入因子库，以 `include_actions=False` 读取面板，避免为求值解压跨窗口的公司行为档案。按表达式复用同一数组，交给 `groupbt.run_many` 合并衰减和调仓变体。
 
 重任务入队后，进度通知、心跳线程启动和实际计算共用失败收尾逻辑。启动失败时立即标记失败或取消，不占住队首，也不等待未启动的线程。
 

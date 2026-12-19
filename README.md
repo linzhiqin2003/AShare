@@ -147,7 +147,9 @@ Apple M5 Pro，24 GiB 统一内存，MLX 0.32.4。A 股样本覆盖 2,187 个交
 
 | 任务 | 入口 |
 |---|---|
-| 在浏览器做研究 | 安装 Node.js 22.12+ 和 npm，运行 `make web` 和 `.venv/bin/ashare platform serve`，打开 [127.0.0.1:8765](http://127.0.0.1:8765)。见[研究平台](docs/PLATFORM.md) |
+| 报告查看器与平台 | 安装 Node.js 22.12+ 和 npm，运行 `make web` 和 `.venv/bin/ashare platform serve`，打开 [127.0.0.1:8765](http://127.0.0.1:8765) 浏览 CLI 生成的因子、对比与回测报告。见[研究平台](docs/PLATFORM.md) |
+| 8,987 个 A 股扩展字段 | 按需拉取 `cn-fields`（支持 `--fields-groups` 与 `--fields-years`），用 `ashare data fields --summary --json` 查质量分布。见 [OSS 同步](docs/OSS_SYNC.md#团队共享财报和资金流)、[财报 PIT 与资金流](docs/PIT_MONEYFLOW.md) 与 [Tushare 字段说明](docs/TUSHARE_FIELDS.md) |
+| Agent 命令行与报告生成 | 运行 `.venv/bin/ashare help --json`；`report factor` / `report compare` 生成离线 HTML + PNG 并输出精简 JSON，`--max-bytes` 防撑爆上下文。见[统一命令行](docs/CLI.md) |
 | 检验和搜索因子 | [分组回测](docs/GROUP_BACKTEST.md) · [因子挖掘](docs/MINING_NOTES.md) · [LLM 搜索](docs/LLM_MINING.md) · [机器学习](docs/ML_NOTES.md) |
 | 构建和分析组合 | [风险与优化](docs/RISK_NOTES.md) · [资产配置](docs/ALLOCATION_NOTES.md) · [事件研究](docs/EVENTS_NOTES.md) · [归因与容量](docs/ANALYSIS_NOTES.md) · [报告](docs/REPORT_NOTES.md) |
 | 扩展到其他市场 | [港美股](docs/HKUS_DATA.md) · [基金与转债](docs/FUND_CB_DATA.md) · [转债回测](docs/CB_BACKTEST.md) · [期货](docs/FUTURES_BACKTEST.md) · [境外期货](docs/FOREIGN_FUTURES.md) |

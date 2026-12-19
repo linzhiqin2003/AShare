@@ -75,5 +75,10 @@ A 股量化研究框架。方案见 `docs/DESIGN.md`，改设计先改它，再�
   - 审查修复并合入 PR #5（`docs/notebooks/single_factor_check.ipynb` + `ashare_single_factor.py` + `test/test_single_factor_notebook.py`），关闭已被替代的 PR #4（PR #3 暂不动）
   - 合入 PR #10（`d73a290`，`P-055..P-057`：`paperbroker` 故障锁死防丢账、`panelbt` NPZ 原子落盘、平台调度防假死与持仓 503、并发预算与任务数组即时释放、`panelops`/`portopt` 空闲线程池回收、`Manifest` SQLite 连接与 WAL 泄漏修复），GitHub Actions 4/4 全绿
   - 新增阿里云 OSS 共享行情同步模块 `ashare.data.oss_sync` 与 `docs/OSS_SYNC.md`（基于 `ossutil` v2，白名单隔离私有数据、版本化面板原子发布、`sqlite3.backup()` 无 WAL 清单快照与 RAM 单桶策略模板），待用户确认是否推送及执行首次全量面板上传
+- 2026-12-19 收口 8,987 字段体系 + Agent CLI 报告化 + Web 轻量报告查看器收敛：
+  - **数据与 OSS**：将 `.worktrees/pit-moneyflow` 的 8,987 个 A 股扩展字段（`ashare.stock_fields/2`）与主干 `src/ashare/data/pit/`（`FinancialDB`）无损合流（`pit/matrix.py` + 双 API 重导出）；新增 `cn-fields` 按分组/年份增量拉取（`--fields-groups`、`--fields-years`）与基础面板 `cn-panel` 日度前向兼容解耦（新增日期/新股自然补 `NaN`、复合缓存版本防撞车）。
+  - **Sweep GPU 与扩展字段**：修复 `OrderKeys.apply()` 未解包 `keep_where` 导致 `--gpu-full` 在屏蔽比率表达式（如 `rank(keep_where(mf_reconciled, mf_net_main_amount / amount))`）上回退 float32 排序的精度问题，缺组时 CLI 返回退出码 2 与精确拉取命令。
+  - **Agent-first 上下文预算与统一报告中心**：新增全局 `--max-bytes` / `ASHARE_CLI_MAX_BYTES`（超限时完整 JSON 原子落盘 `cli_outputs/`、stdout 返回摘要与路径）、`data fields --limit/--offset/--output`、`data search --limit`；新建 `ashare.report.hub` 与 `ashare report factor / compare / list` 及 `report html --register`（产出离线交互 HTML + 高清 PNG，stdout 仅返回 `< 2 KB` 核心指标与告警）。
+  - **Web 报告查看器收敛**：新增 `/api/reports`（列表/筛选/HTML/PNG/删除 + 路径安全），顶栏收敛为 `报告 / 因子库 / 数据 / 模拟盘`（默认首页 `#/reports`，保留 `#/research` 与 `#/backtest` 兼容直达），完成 1280/768/390/320 多宽度实测验收。
 - 机器资源：派 Codex 一律 `nice -n 15 taskpolicy -b`，优先 `gpt-6.3-astra`（复杂任务不再用 `gpt-6.2-astra`），全量测试同一时间只跑一组；卡顿时跑 `~/.local/bin/calm-agents`
 - 下一步：WorldQuant BRAIN 顾问本地灵感工坊（BRAIN 指标卡 + 本地撞车去重 + Tushare PIT 财报/研报预测/资金流补厚）、P4 模拟盘常驻与实盘时段联调

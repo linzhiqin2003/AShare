@@ -4,7 +4,7 @@
 
 ## 命令总表
 
-下表来自 `ashare.cli.registry.COMMANDS`。实时参数和默认值以 `ashare help --json` 为准。转调命令的参数直接从已有入口的 argparse 定义提取。原生子命令保留在各自模块，所有入口都支持 `--json`、`--debug`、`--foreground`。
+下表来自 `ashare.cli.registry.COMMANDS`。实时参数和默认值以 `ashare help --json` 为准。转调命令的参数直接从已有入口的 argparse 定义提取。原生子命令保留在各自模块，所有入口都支持 `--json`、`--debug`、`--foreground` 与 `--max-bytes`（也可用环境变量 `ASHARE_CLI_MAX_BYTES`）。
 
 | 命令 | 用途 |
 |---|---|
@@ -32,13 +32,20 @@
 | `mine ledger` | 读取挖掘台账 |
 | `mine unlock` | 解锁一次搜索的留出段 |
 | `report show` | 读取已保存的 Tearsheet |
-| `report html` | 生成 Tearsheet HTML |
+| `report html` | 生成 Tearsheet HTML，可选 `--register` 登记到报告中心 |
+| `report factor` | 生成单因子评估报告（离线 HTML + PNG + 精简摘要），默认登记到报告中心 |
+| `report compare` | 生成多因子横向对比报告（离线 HTML + PNG + 等权组合与相关性诊断） |
+| `report list` | 列出报告中心已生成的因子、对比与回测报告 |
 | `data status` | 快速读取面板元数据 |
-| `data fields` | 字段、单位和可知时点 |
+| `data fields` | 字段、单位、质量层与可知时点（支持 `--limit`/`--offset`/`--output` 防撑爆上下文） |
 | `data field` | 单个字段说明 |
-| `data search` | 按关键词查字段或证券 |
+| `data search` | 按关键词查字段或证券（支持 `--limit`） |
 | `data quote` | 仅读取一只证券最近 N 天，默认未复权，`--adjusted` 切换到表达式口径 |
 | `data oss` | 调用共享行情同步的 status、pull、push |
+| `data export-fields` | 盘点来源、预处理或导出个股研究产品 |
+| `data sync-equity` | 同步个股、事件、财报扩展和关联接口 |
+| `data sync-research` | 按报告期和交易日增量同步研究源档案 |
+| `data verify-research` | 检查源档案和逐年覆盖率，下载版在拉取时独立校验 |
 | `data locations` | 不扫描全目录的位置检查 |
 | `jobs list` | 查询 CLI 任务 |
 | `jobs show` | 查询任务和结果 |
@@ -102,6 +109,59 @@
 | 2 | 数据不可用 | 检查挂载、位置、面板和文件 |
 | 3 | 规则拒绝或取消 | 禁止自动重试或绕过测试期预约 |
 | 4 | 计算失败 | 用 `jobs show` 查看任务，必要时加 `--debug` |
+
+## Agent 上下文预算保护与报告中心
+
+面向 AI Agent 调用时，避免把数千个字段或完整日收益序列直接打印到 stdout：
+
+- **全局字节上限**：传 `--max-bytes N` 或在环境里设 `ASHARE_CLI_MAX_BYTES=16384`。超出预算时，CLI 自动把完整 JSON 原子保存到 `<platform_dir>/cli_outputs/`，stdout 仅返回 `truncated: true`、结构化摘要和 `artifact` 路径；显式 `--max-bytes 0` 可临时关闭。
+- **字段分页与落盘**：`data fields` 支持 `--summary`、`--limit`、`--offset`、`--output fields.csv|json|txt`；`data search` 支持 `--limit`。
+- **精致报告放产物、精简摘要走 stdout**：`report factor`、`report compare` 与 `report html --register` 会把自包含离线 HTML 与高清 PNG 登记到统一报告中心（`<platform_dir>/reports/`，可用 `ASHARE_REPORTS_DIR` 覆盖），stdout 仅返回 `< 2 KB` 的核心指标、中文诊断告警与 `viewer_url`，浏览器打开 `ashare platform serve` 即可在 Web 报告查看器中沉浸浏览。
+
+```sh
+ashare report factor ENTRY --json
+ashare report factor '-ts_std(turnover,20)' --compare-neutral --json
+ashare report compare ENTRY_A ENTRY_B --json
+ashare report list --json
+ashare data fields --include-research --limit 50 --offset 0 --json
+ashare data fields --tier 高覆盖候选 --names-only --output fields.txt --json
+```
+
+## A 股研究字段
+
+第二版登记 8,987 个字段，含 48 个基础字段。研究员用团队只读凭据，指定 `ASHARE_OSS_BUCKET` 与独立的本地数据根，按顺序拉取基础面板与扩展字段。两个版本须匹配。详见[下载、导出和校验流程](OSS_SYNC.md#团队共享财报和资金流)及[分组、筛选和时点](TUSHARE_FIELDS.md)。
+
+```sh
+ashare data oss pull --scope cn-panel,cn-fields --json
+ashare data fields --summary --json
+ashare data fields --tier 高覆盖候选 --unique-values --names-only --json
+ashare data fields --tier 高覆盖候选 --min-train 0.9 --min-recent 0.9 --names-only --json
+ashare data fields --group minute_5 --exclude-flag 全空 --min-recent-cs-days 60 --summary --json
+ashare data fields --require-flag 事件日 --varying-only --names-only --json
+ashare data fields --include-research --json
+ashare data field fi_profit_to_op --json
+ashare data search 每股经营 --json
+ashare alpha check 'rank(keep_where(mf_reconciled,mf_net_main_amount/amount))*rank(fi_profit_dedt/fin_assets)' --json
+```
+
+不加筛选的 `data fields` 默认只列基础字段，`--include-research` 查完整登记簿。仅查定义或检查表达式无需行情。研究字段的 `available` 表示下载版本是否包含该列，未核查时为 `null`。另看 `nonempty`、`coverage` 和 `quality`。质量筛选需第二版下载目录。多个 `--group` 取并集，`--require-flag` 要求所有标记，任一 `--exclude-flag` 命中即排除。用 `--summary` 查看当前版本实际出现的分组和标记。标记计数可以重叠。只看名称改用 `--names-only`。
+
+`--unique-values` 先应用其他筛选，再保留有变化的表达式列，同值组内只留当前结果中按名称排序最前的字段。`同值参照` 给出完整同值组的首个字段名。仅当全样本在市股票日的数值和缺失位置完全一致时才标为“全期同值”。用 `--summary` 查看 `distinct_varying_expression`。它只衡量这个版本有多少种不同的面板取值。不能据此断言经济含义相同，也不能把全样本去重结果当作当时已知的历史信息。
+
+研究源单独同步。常规 `data sync` 不会更新扩展源。原有财报及资金流用 `verify-research` 检查，第二版的完整分区盘点用 `export-fields --extended --inventory`。历史代理、严格观测和首次安装见[财报 PIT 与个股资金流](PIT_MONEYFLOW.md)。
+
+```sh
+ashare data fields --include-research --json
+ashare data field fin_cf_sales_ttm --json
+ashare data search 大单 --json
+ashare alpha check 'rank(keep_where(mf_reconciled, mf_net_main_amount / amount))' --json
+ashare data sync-research --json -- --quarters 8
+ashare data verify-research --json -- --start 20160101 --end 20241231 --all-fields
+ashare data export-fields --extended --inventory --only-gaps --json
+ashare data export-fields --extended --inventory minute_5 factor_value --hashes --json
+```
+
+`mine run` 可重复指定 `--research-field`，每次加入一列。搜索快照保存字段选择，读取同一搜索时恢复。只要研究源、可见策略或计算版本有变化，就不能以新数据替代旧快照解锁留出段。
 
 ## BRAIN 模板批量筛选
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-19
+
+- **8,987 个 A 股扩展字段收口与 `FinancialDB` 共存**：合流 `ashare.stock_fields/2`（48 基础 + 1,892 时点财报 + 2,050 重述 + 24 资金流 + 480 5m + 1,781 1m + 301 Tushare 因子 + 2,411 个股/事件扩展）与主干 `src/ashare/data/pit/`（`FinancialDB`），保留两套 API 完全兼容。
+- **OSS 按需分组/年份拉取与基础面板前向兼容**：`ashare data oss pull --scope cn-fields` 新增 `--fields-groups`（`meta`/`core`/`non-minute`/`minute`/`all` 或精确分组）与 `--fields-years`（支持叠加拉取并自动升级完整版）；`Published` 与 `Data` 支持基础 `cn-panel` 每日向前更新时不破坏已有 `cn-fields`（新增日/新股自动补 `NaN`，复合缓存版本防撞车）。
+- **GPU 全量 Sweep 扩展字段精度修复**：`OrderKeys.apply()` 新增 `_unmask` 解包 `keep_where` 与单侧 `NaN` 的 `where`，修复 `rank(keep_where(mf_reconciled, mf_net_main_amount / amount))` 在 `--gpu-full` 下的排序同值偏差（与 CPU 精确一致）；缺失扩展分组时 CLI 返回退出码 `2` 并提示精确拉取命令。
+- **Agent 上下文预算保护与统一报告中心**：新增全局 `--max-bytes` / `ASHARE_CLI_MAX_BYTES`（超限时完整输出原子保存至 `cli_outputs/`，stdout 返回摘要与路径），`data fields` 支持 `--limit`/`--offset`/`--output`，`data search` 支持 `--limit`；新增 `ashare.report.hub`、`ashare report factor`、`ashare report compare`、`ashare report list` 及 `report html --register`（产出离线交互 HTML + 高清 PNG，stdout 仅输出精简核心指标、中文诊断告警与查看器链接）。
+- **Web 平台收敛为轻量报告查看器**：新增 `/api/reports` 接口与全屏分栏 `ReportsPage.vue`（支持搜索、同源计数类型筛选、交互 HTML 与静态 PNG 切换、新窗口打开与删除），顶栏默认页切换为「报告」（`报告 / 因子库 / 数据 / 模拟盘`，保留 `#/research` 与 `#/backtest` 兼容入口）。
+
 ## 2026-12-16
 
 - **批量筛选**。`ashare alpha sweep --gpu` 支持 MLX 在 Metal 或 CUDA 上粗筛，再由 CPU 按交易限制精算。默认仍为 CPU 全量模式。`--gpu-margin` 控制初筛边际，`--gpu-top` 控制常规入围数，数值保护和不支持的候选额外复核。见 [CLI](docs/CLI.md#选择精算范围) 和 [GPU 性能与召回](docs/GPU_MINING.md#批量模板测速)。

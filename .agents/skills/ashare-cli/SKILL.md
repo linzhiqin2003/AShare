@@ -9,7 +9,7 @@ description: "用 ashare CLI 做 A 股量化投研、因子检验、BRAIN 模板
 
 ## 读结果
 
-每次都加 `--json`。分别捕获 stdout、stderr 和退出码。成功只解析 stdout 的一个对象，核对 `schema: "ashare.cli/1"` 和 `command`，取 `data`。缺失值为 null。忽略 stderr 的 `event: "job"` 进度行，可留存其中的 id。失败读 stderr 末行 JSON 的 error、message、hint。
+每次都加 `--json`。分别捕获 stdout、stderr 和退出码。成功只解析 stdout 的一个对象，核对 `schema: "ashare.cli/1"` 和 `command`，取 `data`。缺失值为 null。忽略 stderr 的 `event: "job"` 进度行，可留存其中的 id。失败读 stderr 末行 JSON 的 error、message、hint。上下文紧张时加 `--max-bytes 16384`（或设环境变量 `ASHARE_CLI_MAX_BYTES`），超长 JSON 自动落盘并返回结构化摘要与 `artifact` 路径。
 
 | 退出码 | 处理 |
 |---|---|
@@ -35,7 +35,14 @@ ashare guide neutralize --json
 ashare guide costs --json
 ashare guide pitfalls --json
 ashare guide workflows --json
-ashare data search 收盘 --json
+ashare data search 收盘 --limit 20 --json
+ashare data fields --summary --json
+ashare data fields --include-research --limit 50 --offset 0 --json
+ashare data fields --tier 高覆盖候选 --unique-values --names-only --output fields.txt --json
+ashare data fields --tier 高覆盖候选 --min-train 0.9 --min-recent 0.8 --min-recent-cs-days 60 --names-only --limit 50 --json
+ashare data fields --group fund_period --group minute_5 --varying-only --summary --json
+ashare data fields --max-bytes 8192 --json
+ashare data field fi_profit_dedt --json
 ashare data quote 000001.SZ --days 5 --json
 ashare data quote 000001.SZ --adjusted --days 5 --json
 ```
@@ -74,9 +81,16 @@ ashare library tag ENTRY reviewed candidate --json
 ashare library export --output library.json --json
 ashare backtest entry ENTRY --settings '{"top_n":30,"rebalance":"month"}' --json
 ashare backtest weights weights.npz --json
+ashare report factor ENTRY --json
+ashare report factor '-ts_std(turnover,20)' --compare-neutral --json
+ashare report compare ENTRY_A ENTRY_B --json
+ashare report html report.json --output report.html --register --json
+ashare report list --json
 ashare eval factor '-ts_std(turnover,20)' --json
 ashare mine run --strategy random --count 20 --seed 0 --json
 ```
+
+- `report factor` / `report compare` / `report html --register` 将离线交互 HTML 与高清 PNG 登记到本地报告中心，stdout 仅输出精简核心指标、中文告警与 `viewer_url`，打开 `ashare platform serve --json -- --help` 对应的 Web 报告查看器即可沉浸查阅。
 
 - `alpha` 的 open/high/low/close/vwap 自动乘 adj_factor，volume 自动除以它，含分红送转调整。原始面板与 `data quote` 默认未复权，勿给表达式重复复权。
 - decay 只作用于连续权重书（weights_portfolio / weights_only）。深评须加 `--weights-portfolio` 才算这本账，默认摘要仍为分组多空，两种夏普不能混用。
@@ -85,12 +99,20 @@ ashare mine run --strategy random --count 20 --seed 0 --json
 
 ## 巡检、运维与资源
 
+A 股时点财报、资金流、分时、事件等研究字段以 `cn-fields` 单独共享，配合匹配的 `cn-panel` 使用。目录中的预置研究字段按披露日代理读取。下载版无原始档案，不支持严格观测模式或自定义科目。经授权发布时先对本地源库执行 `data verify-research --all-fields` 与 `data export-fields --extended --inventory --only-gaps`，复核缺口及对账警告，再用 `data export-fields --extended --output-root STAGE` 导出，推送范围只选 `cn-fields`。禁止同步整个研究目录。详见 `docs/OSS_SYNC.md` 和 `docs/TUSHARE_FIELDS.md`。
+
+第二版 `data fields --summary` 才给出下载版的实际质量分布。先看 `nonempty`、`varying_expression`、`recent_cross_section`，再按 `groups` 和 `flags` 中的实际取值筛选。低覆盖、空列和常数均保留。多次指定 `--require-flag` 时须全部命中，任一 `--exclude-flag` 命中即排除。按已选范围使用 `--unique-values`，只保留非常数表达式列，每组全期同值字段留一个。该结果只作目录去重。分时先核对 `m5_valid`，北交所另查 `m5_valid_1505`，公募月末持仓不能和每天公布的批次相加，市场及现况附表不能倒填历史。
+
 先查状态。写数据、发布、运行账户前核对目标和授权。OSS 凭据由环境提供，示例只预演传输。模拟盘报告参数为账户目录。
 
 ```sh
 ashare data status --json
 ashare data locations --json
 ashare data oss status --json
+ashare data oss pull --scope cn-panel,cn-fields --dry-run --json
+ashare data oss pull --scope cn-fields --fields-groups core --dry-run --json
+ashare data oss pull --scope cn-fields --fields-groups non-minute --fields-years 2020:2026 --dry-run --json
+ashare data oss push --root STAGE --scope cn-fields --dry-run --json
 ashare data oss pull --scope cn-panel --dry-run --json
 ashare data oss push --scope cn-panel --dry-run --json
 ashare futures verify --json -- --help
