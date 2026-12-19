@@ -541,7 +541,18 @@ class Published:
             self.exact_panel_match = bool(compat["exact"])
             self.coverage_end = compat["coverage_end"]
             self.behind_days = int(compat["behind_days"])
+            from .field_cache import FieldMmapCache
+
+            self.cache = FieldMmapCache(
+                root,
+                panel_version=str(base.get("version") or ""),
+                fields_version=self.version,
+                available_years=self._available_years,
+                base_dates=base.get("dates") or (),
+                base_symbols=base.get("symbols") or (),
+            )
         except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.cache = None
             self.error = str(exc)
 
     @property
@@ -576,6 +587,7 @@ class Published:
             "years": list(self.subset.get("years", self.meta["years"]))
             if self.subset
             else list(self.meta["years"]),
+            "mmap_cache": self.cache.stats() if self.cache is not None else None,
         }
 
     def require(self):
@@ -658,25 +670,48 @@ class Published:
         return pl.concat(frames, how="vertical") if frames else empty(names)
 
     def flows(self, panel, names):
-        out = {name: np.full(panel.shape, np.nan) for name in names}
-        if panel.dates.size and panel.symbols.size:
+        out = {}
+        missing_names = []
+        years = (
+            [y for y in _years(panel.dates) if y in self._available_years]
+            if panel.dates.size and panel.symbols.size
+            else []
+        )
+        year_paths = [self.file(f"moneyflow/{year}.parquet") for year in years]
+        cache = getattr(self, "cache", None)
+        for name in names:
+            cached = (
+                cache.get(name, panel.dates, panel.symbols)
+                if cache is not None and panel.dates.size and panel.symbols.size
+                else None
+            )
+            if cached is not None:
+                out[name] = cached
+            else:
+                out[name] = np.full(panel.shape, np.nan)
+                missing_names.append(name)
+        if missing_names and panel.dates.size and panel.symbols.size:
             rows = pl.DataFrame(
                 {"trade_date": panel.dates, "_r": np.arange(len(panel.dates))}
             )
             cols = pl.DataFrame(
                 {"ts_code": panel.symbols, "_c": np.arange(len(panel.symbols))}
             )
-            for year in _years(panel.dates):
-                if year not in self._available_years:
-                    continue
-                path = self.file(f"moneyflow/{year}.parquet")
-                data = pl.read_parquet(path, columns=["trade_date", "ts_code", *names])
+            for path in year_paths:
+                data = pl.read_parquet(
+                    path, columns=["trade_date", "ts_code", *missing_names]
+                )
                 data = data.join(rows, on="trade_date").join(cols, on="ts_code")
                 r, c = data["_r"].to_numpy(), data["_c"].to_numpy()
-                for name in names:
+                for name in missing_names:
                     out[name][r, c] = data[name].to_numpy()
-        for a in out.values():
-            a.flags.writeable = False
+            for name in missing_names:
+                out[name].flags.writeable = False
+                if cache is not None:
+                    cache.put(name, panel.dates, panel.symbols, out[name])
+        else:
+            for name in missing_names:
+                out[name].flags.writeable = False
         return out
 
 
@@ -712,9 +747,15 @@ class PublishedMatrix:
 
     def __getitem__(self, name):
         shape = len(self.dates), len(self.symbols)
-        result = np.full(shape, np.nan)
         if all(shape):
             path = self.release.file(f"financial/{name}.parquet")
+            cache = getattr(self.release, "cache", None)
+            if cache is not None:
+                cached = cache.get(name, self.dates, self.symbols)
+                if cached is not None:
+                    return cached
+        result = np.full(shape, np.nan)
+        if all(shape):
             codes = pl.DataFrame({"ts_code": self.symbols, "idx": np.arange(shape[1])})
             data = (
                 pl.scan_parquet(path)
@@ -745,5 +786,7 @@ class PublishedMatrix:
                 values = lookup[ix]
                 values[ends[ix] <= np.arange(lo, lo + len(ix))[:, None]] = np.nan
                 result[lo : lo + len(ix)] = values
+            if cache is not None:
+                cache.put(name, self.dates, self.symbols, result)
         result.flags.writeable = False
         return result

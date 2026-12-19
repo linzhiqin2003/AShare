@@ -365,6 +365,26 @@ class EquityMatrix:
 
     def __getitem__(self, name):
         g = GROUPS[EQUITY_FIELDS[name].group]
+        cache = (
+            getattr(self.published, "cache", None)
+            if self.published is not None
+            else None
+        )
+        if (
+            self.published is not None
+            and cache is not None
+            and len(self.w.dates)
+            and len(self.w.symbols)
+        ):
+            self.published.require()
+            if self.published.meta["format"] == "ashare.stock_fields/2":
+                years = sorted({str(d)[:4] for d in self.w.dates})
+                for year in years:
+                    if year in self.published._available_years:
+                        self.published.file(f"equity/{g.key}/{year}.parquet")
+                cached = cache.get(name, self.w.dates, self.w.symbols)
+                if cached is not None:
+                    return cached
         out = np.full(self.w.listed.shape, np.nan, dtype=np.float64)
         start = 0
         for w in self.w.split():
@@ -377,4 +397,11 @@ class EquityMatrix:
                 out[start + r, c] = frame[name].to_numpy()
             start += len(w.dates)
         out.flags.writeable = False
+        if (
+            self.published is not None
+            and cache is not None
+            and len(self.w.dates)
+            and len(self.w.symbols)
+        ):
+            cache.put(name, self.w.dates, self.w.symbols, out)
         return out

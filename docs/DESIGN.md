@@ -1321,6 +1321,8 @@ REFERENCES = {"my_range": my_range}
 | | `alpha corr <条目或表达式>` | 与因子库已有条目的样本内相关 |
 | 因子库 | `library list/show/series/compare/rename/tag/export` | 筛选、排序、分组同网页；`series` 导出日序列（多空、分组、IC） |
 | 回测 | `backtest entry <条目>`、`backtest weights <文件>` | 策略回测（网页「送去回测」那一套），`weights` 接外部目标权重 |
+| 组合 | `portfolio combine`、`portfolio optimize` | 样本内严格因果多因子去重加权合成（`equal`/`icir`/`sharpe`/`min_corr`）、风险模型 + Rust 凸优化约束求解与 `panelbt` 真实成本回测，默认登记 Tearsheet 到报告中心 |
+| 记忆 | `memory status/log/note` | 全局探索记忆台账（每次 `alpha sweep` 自动登记，含字段组/家族覆盖、累计试验数与 Bonferroni t 门槛），配合 `alpha sweep --max-library-corr` 实现跨轮正交去重 |
 | 挖掘 | `mine run/status/ledger/unlock` | 包装 `ashare.factor.mining`（枚举、随机、进化、LLM），台账与留出段规矩不变 |
 | 评估 | `eval factor <表达式或文件>` | 单因子完整评估（IC、分组、多头端、分年度、市值段），对应 `ashare.factor.evaluate` |
 | 报告 | `report show/html/factor/compare/list` | 现有回测 Tearsheet（`--register` 登记）+ **因子可视化报告**（多空累计、上证基准、验证期着色、十分组、Rank IC 与 20 日滚动/累计、分年度、风格暴露、嵌套子池、可选不中性/行业中性对照、自动中文诊断告警）+ **多因子对比报告**（叠图、等权组合分散化增益、相关矩阵热图、默认隐藏验证期）+ 报告中心目录；全部产出离线 HTML + PNG，stdout 仅输出精简摘要 |

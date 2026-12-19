@@ -26,7 +26,7 @@ from ashare.platform.runner import PanelCache
 from ashare.platform.storage import _correlation
 
 from . import expressions
-from .core import CLIError, calculate
+from .core import CLIError, calculate, store
 
 
 def _templates(args):
@@ -73,12 +73,14 @@ def _grid(args):
         "min_sub_sharpe",
         "min_coverage",
         "max_corr",
+        "max_library_corr",
     ):
-        value = getattr(args, key)
+        value = getattr(args, key, None)
         if value is None:
             continue
         if not math.isfinite(value) or (
-            key in ("min_coverage", "max_corr") and not 0 <= value <= 1
+            key in ("min_coverage", "max_corr", "max_library_corr")
+            and not 0 <= value <= 1
         ):
             raise CLIError(f"--{key.replace('_', '-')} 超出有效范围")
     if args.max_turnover < 0 or args.top < 1 or args.validate_top < 0:
@@ -293,7 +295,72 @@ def _simulate(
             del batch, signals, results
 
 
-def _select(passed, dates, args):
+def _load_library_pnl():
+    """只读加载因子库已有条目的样本内日收益序列，供跨轮正交筛选使用。"""
+    rows = []
+    with store() as database:
+        with database.connect() as db:
+            entries = db.execute(
+                "SELECT id, name, latest FROM entries WHERE latest IS NOT NULL ORDER BY updated DESC"
+            ).fetchall()
+        for entry in entries:
+            with database.open_series(entry["latest"]) as saved:
+                if saved is None or "is.dates" not in saved.files:
+                    continue
+                pnl_key = (
+                    "is.pnl.weights"
+                    if "is.pnl.weights" in saved.files
+                    else "is.pnl.long_short"
+                )
+                if pnl_key not in saved.files:
+                    continue
+                rows.append(
+                    (
+                        entry["id"],
+                        entry["name"],
+                        np.asarray(saved["is.dates"]),
+                        np.asarray(saved[pnl_key], dtype=np.float64),
+                    )
+                )
+    return rows
+
+
+def _library_corr_for(dates, pnl, lib_rows):
+    worst_abs = None
+    nearest = None
+    for entry_id, name, lib_dates, lib_pnl in lib_rows:
+        c = _correlation(dates, pnl, lib_dates, lib_pnl)
+        if c is None:
+            continue
+        ac = abs(c)
+        if worst_abs is None or ac > worst_abs:
+            worst_abs = ac
+            nearest = {"id": entry_id, "name": name, "corr": round(float(c), 4)}
+    return (None if worst_abs is None else round(float(worst_abs), 4)), nearest
+
+
+def _filter_against_library(passed, dates, lib_rows, max_lib_corr):
+    if max_lib_corr is None:
+        return passed, 0
+    kept, rejected = [], 0
+    for row in passed:
+        worst_abs, nearest = _library_corr_for(dates, row["pnl"], lib_rows)
+        if worst_abs is not None and worst_abs > max_lib_corr:
+            rejected += 1
+            continue
+        row["max_library_corr"] = worst_abs
+        row["nearest_library"] = nearest
+        kept.append(row)
+    return kept, rejected
+
+
+def _select(passed, dates, args, *, lib_rows=None):
+    max_lib = getattr(args, "max_library_corr", None)
+    lib_rejected = 0
+    if max_lib is not None:
+        passed, lib_rejected = _filter_against_library(
+            passed, dates, lib_rows or [], max_lib
+        )
     passed.sort(key=lambda row: -row["is"]["sharpe"])
     selected = []
     for row in passed:
@@ -313,8 +380,8 @@ def _select(passed, dates, args):
         if len(selected) == args.top:
             break
     for row in passed:
-        del row["pnl"]
-    return selected
+        row.pop("pnl", None)
+    return selected, lib_rejected
 
 
 def _gpu_prefilter(
@@ -448,7 +515,7 @@ def _gpu_prefilter(
         ) from None
 
 
-def _gpu_full(panel, variants, candidates, grid, args, timing):
+def _gpu_full(panel, variants, candidates, grid, args, timing, *, lib_rows=None):
     """对整张网格执行 IS 权重回测。复核时丢弃 GPU 指标，保证两次过滤互相独立。"""
     from ashare.factor.mining.gpu import GpuUnavailable
     from ashare.factor.mining.gpu.full import FullSweep
@@ -457,6 +524,8 @@ def _gpu_full(panel, variants, candidates, grid, args, timing):
     nodes = {key: v.expression for key, v in variants.items()}
     prepared = _prepare_window(panel, nodes, groupbt.IS)
     _, cut, start = prepared
+    max_lib = getattr(args, "max_library_corr", None)
+    gpu_lib_rejected = 0
     try:
         engine = FullSweep(
             cut,
@@ -468,6 +537,21 @@ def _gpu_full(panel, variants, candidates, grid, args, timing):
         )
         pnl = engine.run_full(variants, candidates)
         passed = [i for i, r in enumerate(candidates) if _passes(r["is"], args)]
+        if max_lib is not None and passed:
+            gpu_dates = np.asarray(cut.dates)[start + 1 : -1]
+            filtered = []
+            for idx in passed:
+                series = np.asarray(pnl[idx], dtype=np.float64)
+                worst_abs, nearest = _library_corr_for(
+                    gpu_dates, series, lib_rows or []
+                )
+                if worst_abs is not None and worst_abs > max_lib:
+                    gpu_lib_rejected += 1
+                    continue
+                candidates[idx]["max_library_corr"] = worst_abs
+                candidates[idx]["nearest_library"] = nearest
+                filtered.append(idx)
+            passed = filtered
         verify = getattr(args, "cpu_verify", None)
         limit = args.top if verify in (None, "all") else int(verify)
         selected = engine.select(
@@ -485,12 +569,17 @@ def _gpu_full(panel, variants, candidates, grid, args, timing):
             "安装可选依赖 uv sync --extra gpu，或去掉 --gpu-full 和 --cpu-verify 使用 CPU",
         ) from None
     if verify is None:
-        return selected, len(passed), summary
+        return selected, len(passed), summary, gpu_lib_rejected
     # 保持原始网格顺序以稳定处理同分项。all 必须包含 GPU 门槛外的组合。
     chosen = {id(r) for r in selected}
     scope = [r for r in candidates if verify == "all" or id(r) in chosen]
     reviewed = [
-        {k: v for k, v in r.items() if k not in ("is", "max_self_corr")} for r in scope
+        {
+            k: v
+            for k, v in r.items()
+            if k not in ("is", "max_self_corr", "max_library_corr", "nearest_library")
+        }
+        for r in scope
     ]
     original = {id(row): src for row, src in zip(reviewed, scope, strict=True)}
     differences = dict(
@@ -528,16 +617,18 @@ def _gpu_full(panel, variants, candidates, grid, args, timing):
         audit=compare,
     )
     cpu_passed = [r for r in reviewed if "is" in r]
-    survivors = _select(cpu_passed, cut.dates[start:], args)
+    survivors, lib_rejected = _select(
+        cpu_passed, cut.dates[start:], args, lib_rows=lib_rows
+    )
     gpu_ids = [id(r) for r in selected[: args.top]]
     cpu_ids = [id(original[id(r)]) for r in survivors]
     differences.update(
         selected_overlap=len(set(gpu_ids) & set(cpu_ids)), same_order=gpu_ids == cpu_ids
     )
-    return survivors, len(cpu_passed), summary
+    return survivors, len(cpu_passed), summary, lib_rejected
 
 
-def _cpu_selection(panel, variants, candidates, args, timing):
+def _cpu_selection(panel, variants, candidates, args, timing, *, lib_rows=None):
     gpu_summary = None
     to_simulate = candidates
     is_window_cache = {}
@@ -579,11 +670,15 @@ def _cpu_selection(panel, variants, candidates, args, timing):
         is_window_cache.clear()
     passed = [r for r in to_simulate if "is" in r]
     first, stop = np.searchsorted(panel.dates, groupbt.IS)
-    survivors = _select(passed, panel.dates[first:stop], args)
-    return survivors, len(passed), gpu_summary
+    survivors, lib_rejected = _select(
+        passed, panel.dates[first:stop], args, lib_rows=lib_rows
+    )
+    return survivors, len(passed), gpu_summary, lib_rejected
 
 
 def run(args):
+    from .memory import record_sweep
+
     started = perf_counter()
     args.workers = parallel_budget() if args.workers is None else args.workers
     args.threads = ops_threads() if args.threads is None else args.threads
@@ -596,18 +691,32 @@ def run(args):
         for key, variant in variants.items()
         for settings in grid
     ]
+    max_lib = getattr(args, "max_library_corr", None)
+    lib_rows = _load_library_pnl() if max_lib is not None else None
     panel = PanelCache(str(data_root()), include_actions=False)
     timing = dict(evaluate=0.0, backtest=0.0)
     previous = panelops.get_num_threads()
+    mode = (
+        "gpu-full"
+        if getattr(args, "gpu_full", False)
+        else ("gpu" if getattr(args, "gpu", False) else "cpu")
+    )
     try:
         panelops.set_num_threads(args.threads)
         if getattr(args, "gpu_full", False):
-            survivors, passed_count, gpu_summary = calculate(
-                _gpu_full, panel, variants, candidates, grid, args, timing
+            survivors, passed_count, gpu_summary, lib_rejected = calculate(
+                _gpu_full,
+                panel,
+                variants,
+                candidates,
+                grid,
+                args,
+                timing,
+                lib_rows=lib_rows,
             )
         else:
-            survivors, passed_count, gpu_summary = _cpu_selection(
-                panel, variants, candidates, args, timing
+            survivors, passed_count, gpu_summary, lib_rejected = _cpu_selection(
+                panel, variants, candidates, args, timing, lib_rows=lib_rows
             )
         frozen = survivors[: args.validate_top]
         if frozen:
@@ -618,6 +727,16 @@ def run(args):
         panelops.set_num_threads(previous)
     for row in survivors:
         del row["digest"]
+    record_sweep(
+        variants=variants,
+        total_sims=len(candidates),
+        passed_count=passed_count,
+        survivors=survivors,
+        mode=mode,
+        job_id=getattr(args, "job_id", None),
+        hypothesis=getattr(args, "hypothesis", "") or "",
+        family=getattr(args, "family", "") or "",
+    )
     timing["total"] = perf_counter() - started
     result = dict(
         job=args.job_id,
@@ -629,6 +748,8 @@ def run(args):
         workers=args.workers,
         threads=args.threads,
     )
+    if max_lib is not None:
+        result["library_rejected"] = lib_rejected
     if gpu_summary is not None:
         result["gpu"] = gpu_summary
     return result

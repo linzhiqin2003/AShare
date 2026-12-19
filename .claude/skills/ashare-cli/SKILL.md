@@ -25,6 +25,7 @@ description: "用 ashare CLI 做 A 股量化投研、因子检验、BRAIN 模板
 
 ```sh
 ashare status --json
+ashare memory status --json
 ashare help --json
 ashare guide fields --json
 ashare guide operators --json
@@ -53,7 +54,7 @@ ashare data quote 000001.SZ --adjusted --days 5 --json
 
 ```sh
 ashare alpha check '-ts_std(turnover,[5,20,60])' --json
-ashare alpha sweep --file templates.txt --neutralize industry,cap+industry --decay 0,6,12 --max-corr 0.70 --json
+ashare alpha sweep --file templates.txt --neutralize industry,cap+industry --decay 0,6,12 --max-corr 0.70 --max-library-corr 0.70 --hypothesis '资金流反转' --family moneyflow --json
 ashare alpha sweep --expr '-ts_std(turnover,[5,20,60])' --universe TOP1800 --min-sharpe 1 --min-fitness 0.5 --max-turnover 0.70 --top 10 --workers 2 --threads 2 --json
 ashare alpha sweep --file templates.txt --min-sharpe 1 --min-fitness 0.5 --max-corr 0.70 --gpu --gpu-top 120 --gpu-margin 0.25 --json
 ```
@@ -81,6 +82,10 @@ ashare library tag ENTRY reviewed candidate --json
 ashare library export --output library.json --json
 ashare backtest entry ENTRY --settings '{"top_n":30,"rebalance":"month"}' --json
 ashare backtest weights weights.npz --json
+ashare portfolio combine ENTRY_A ENTRY_B --method min_corr --max-corr 0.70 --report --json
+ashare portfolio optimize ENTRY_A ENTRY_B --rebalance month --max-weight 0.03 --industry-bound 0.03 --json
+ashare memory log --limit 20 --json
+ashare memory note '低换手波动溢价' --family vol --status validated --json
 ashare report factor ENTRY --json
 ashare report factor '-ts_std(turnover,20)' --compare-neutral --json
 ashare report compare ENTRY_A ENTRY_B --json

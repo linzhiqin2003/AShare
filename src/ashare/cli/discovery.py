@@ -34,10 +34,11 @@ def guide(args):
 
     topics = {
         "workflows": [
-            "alpha check 检查改写，alpha sweep 用 weights_only 批量筛选 IS（可配 --gpu / --gpu-full），按日盈亏相关去重。冻结后才用 --validate-top。",
+            "memory status 查看历史探索地图与累计试验数；alpha check 检查改写，alpha sweep 用 weights_only 批量筛选 IS（可配 --gpu / --gpu-full、--max-library-corr 与 --hypothesis），按日盈亏相关去重。冻结后才用 --validate-top。",
             "alpha run 同时评估样本内和验证期，默认入库；使用返回的 entry 调 alpha corr、library compare、backtest entry。",
+            "portfolio combine 在样本内去重加权合成多因子，portfolio optimize 接入风险模型与 Rust 凸优化跑真实 A 股成本回测并自动登记 Tearsheet 到报告中心。",
             "report factor / report compare 生成离线 HTML + PNG 并登记到报告中心，stdout 仅返回精简指标与告警，浏览器打开 Web 报告查看器即可查阅。",
-            "data oss status 查看共享数据，拉取扩展字段可按需用 --fields-groups core / moneyflow / financial 和 --fields-years；spec check 验证数据包，crypto metrics status 检查合约指标。",
+            "data oss status 查看共享数据，拉取扩展字段可按需用 --fields-groups core / moneyflow / financial 和 --fields-years；热字段自动走版本化 mmap 缓存。",
             "paper plugins list 查看插件，paper daily status 检查日常流水线。",
         ],
         "operators": [
@@ -170,6 +171,28 @@ def render(command, data):
             f"{item['id']}  [{item['kind']}]  {item['title']}  ({item['created_at']})"
             for item in data["items"]
         )
+    if command == "memory status":
+        lines = [
+            f"探索记忆：{data['total_sessions']} 次扫描，累计 {data['total_sims']} 组回测，"
+            f"{data['unique_expressions']} 个唯一表达式（通过 {data['passed_expressions']}），"
+            f"Bonferroni t 门槛 {data['bonferroni_t_threshold']}"
+        ]
+        for row in data.get("by_group", [])[:8]:
+            lines.append(
+                f"  组 {row['group']:<14} 表达式 {row['unique_exprs']} / 通过 {row['passed']} / 最高夏普 {row['best_sharpe']}"
+            )
+        return "\n".join(lines)
+    if command == "portfolio optimize":
+        is_m = data.get("is") or {}
+        opt = data.get("optimization") or {}
+        lines = [
+            f"多因子组合 {data['title']}（{len(data['factors'])} 因子 · {data['mode']}）",
+            f"样本内真实回测：年化 {is_m.get('annual_return')} / 夏普 {is_m.get('sharpe')} / 最大回撤 {is_m.get('max_drawdown')}",
+            f"优化求解：{opt.get('solved')}/{opt.get('rebalances')} 期成功（放松 {opt.get('relaxed')} 期，模型 {opt.get('risk_model')}）",
+        ]
+        if data.get("viewer_url"):
+            lines.append("查看器：" + data["viewer_url"])
+        return "\n".join(lines)
     return json_text(data)
 
 

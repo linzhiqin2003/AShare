@@ -5,6 +5,7 @@ from ashare.paths import dataset_dir
 from .cb_rules import CB, CBMarket, PutEvent, cb_market, coupon_cashflows
 from .cb_rules import LOT as CB_LOT
 from .equity_fields import EQUITY_HELP
+from .field_cache import clear_field_cache
 from .moneyflow import FLOW_HELP
 from .pit_fields import ALL_PIT, PIT_HELP, PITField
 from .reader import Data, Panel, research_field
@@ -157,6 +158,7 @@ __all__ = [
     "PutEvent",
     "base_field_labels",
     "cb_market",
+    "clear_field_cache",
     "coupon_cashflows",
     "field_specs",
     "field_unit",

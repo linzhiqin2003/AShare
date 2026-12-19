@@ -7,6 +7,8 @@
 - **GPU 全量 Sweep 扩展字段精度修复**：`OrderKeys.apply()` 新增 `_unmask` 解包 `keep_where` 与单侧 `NaN` 的 `where`，修复 `rank(keep_where(mf_reconciled, mf_net_main_amount / amount))` 在 `--gpu-full` 下的排序同值偏差（与 CPU 精确一致）；缺失扩展分组时 CLI 返回退出码 `2` 并提示精确拉取命令。
 - **Agent 上下文预算保护与统一报告中心**：新增全局 `--max-bytes` / `ASHARE_CLI_MAX_BYTES`（超限时完整输出原子保存至 `cli_outputs/`，stdout 返回摘要与路径），`data fields` 支持 `--limit`/`--offset`/`--output`，`data search` 支持 `--limit`；新增 `ashare.report.hub`、`ashare report factor`、`ashare report compare`、`ashare report list` 及 `report html --register`（产出离线交互 HTML + 高清 PNG，stdout 仅输出精简核心指标、中文诊断告警与查看器链接）。
 - **Web 平台收敛为轻量报告查看器**：新增 `/api/reports` 接口与全屏分栏 `ReportsPage.vue`（支持搜索、同源计数类型筛选、交互 HTML 与静态 PNG 切换、新窗口打开与删除），顶栏默认页切换为「报告」（`报告 / 因子库 / 数据 / 模拟盘`，保留 `#/research` 与 `#/backtest` 兼容入口）。
+- **多因子合成与风险约束组合优化 CLI**：新增 `ashare.portfolio.pipeline` 及 `ashare portfolio combine / optimize`，支持样本内严格因果标准化、去重与四类加权（`equal`/`icir`/`sharpe`/`min_corr`），直连 `ashare.risk` 风险模型与 Rust 凸优化器（含按期软约束放松梯队与 T+1 错位），自动执行 `panelbt` 真实 A 股成本回测并登记 Tearsheet 到报告中心（同时支持导出 `backtest weights` 兼容 NPZ）。
+- **跨库正交去重、Agent 探索记忆台账与扩展字段 mmap 缓存**：`alpha sweep` 新增 `--max-library-corr`（CPU / `--gpu` / `--gpu-full` 全路径统一对比已有因子库过滤高相关候选）与 `--hypothesis` / `--family` 标注，每次扫描自动写入 `exploration_memory.sqlite3` 并提供 `ashare memory status / log / note`（字段组/家族探索地图与 Bonferroni 多重检验 t 门槛）；新增 `ashare.data.field_cache.FieldMmapCache`（版本化原子只读 `.npy` 缓存、`ASHARE_FIELD_CACHE_MB` LRU 预算与防篡改校验）加速多轮扩展字段读取。
 
 ## 2026-12-16
 

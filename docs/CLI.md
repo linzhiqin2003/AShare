@@ -26,6 +26,11 @@
 | `library export` | 导出因子库 JSON |
 | `backtest entry` | 网页送去回测的策略计算 |
 | `backtest weights` | 外部目标权重的 A 股策略回测 |
+| `portfolio combine` | 在样本内严格因果地去重、加权并合成多因子信号（支持 `equal`/`icir`/`sharpe`/`min_corr`） |
+| `portfolio optimize` | 多因子合成 + 风险约束组合优化（`ashare.risk` + Rust 凸优化）+ 真实成本回测并登记报告中心 |
+| `memory status` | 查看全局探索记忆地图、累计试验数与 Bonferroni t 门槛 |
+| `memory log` | 查询历史 sweep 探索会话记录（支持按家族/字段组筛选） |
+| `memory note` | 记录研究假设、结论或死胡同供跨会话复用 |
 | `eval factor` | 单因子完整评估，止于验证期末 |
 | `mine run` | 枚举、随机、进化或 LLM 挖掘 |
 | `mine status` | 挖掘次数和留出段状态 |
@@ -123,9 +128,17 @@ ashare report factor ENTRY --json
 ashare report factor '-ts_std(turnover,20)' --compare-neutral --json
 ashare report compare ENTRY_A ENTRY_B --json
 ashare report list --json
+ashare portfolio combine ENTRY_A ENTRY_B --method min_corr --max-corr 0.70 --report --json
+ashare portfolio optimize ENTRY_A ENTRY_B --rebalance month --max-weight 0.03 --industry-bound 0.03 --json
+ashare memory status --json
+ashare memory note '低换手波动溢价' --family vol --status validated --json
 ashare data fields --include-research --limit 50 --offset 0 --json
 ashare data fields --tier 高覆盖候选 --names-only --output fields.txt --json
 ```
+
+**跨轮去重、探索记忆与扩展字段缓存**：
+- `alpha sweep` 新增 `--max-library-corr`（0–1），在 CPU、`--gpu` 与 `--gpu-full` 下统一对比因子库已有条目的样本内日收益并过滤撞车候选；每次 sweep 自动记入 `<platform_dir>/exploration_memory.sqlite3`（可用 `--hypothesis` / `--family` 标注假设），通过 `ashare memory status / log / note` 查看全局探索地图和 Bonferroni 多重检验门槛。
+- 下载版扩展字段（财报、资金流、个股扩展组）首次投影后自动按 `(底板版本, 扩展版本, 年份集合)` 写入 `<data>/cn/stock_fields/.mmap_cache/` 只读 mmap 缓存（默认上限 `ASHARE_FIELD_CACHE_MB=2048`，0 关闭），多轮 sweep 秒级复用且每次命中前仍校验底层 Parquet 完整性。
 
 ## A 股研究字段
 
