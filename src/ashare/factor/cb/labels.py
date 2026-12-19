@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ashare.data.cb_rules import CBMarket
+from ashare.data import CBMarket
 
 
 @dataclass(frozen=True)
