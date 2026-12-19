@@ -258,9 +258,10 @@ def _value(node, names):
     raise ExpressionError("不支持此表达式", node)
 
 
-def parse(source, factors=None, *, rewrite=None):
+def parse(source, factors=None, *, rewrite=None, field_nodes=None):
     tree, lists = _tree(source)
     factors = registry() if factors is None else factors
+    fields = FIELD_NODES if field_nodes is None else field_nodes
     variants = []
     for picks in itertools.product(*(range(len(n.elts)) for n in lists)):
         replacements = {
@@ -282,7 +283,7 @@ def parse(source, factors=None, *, rewrite=None):
             resolved, _ = _tree(ast.unparse(resolved))
         names = {
             factor_name(name): f.expression for name, f in factors.items()
-        } | FIELD_NODES
+        } | fields
         value = None
         for statement in resolved.body:
             value = _value(statement.value, names)
@@ -290,7 +291,7 @@ def parse(source, factors=None, *, rewrite=None):
                 name = statement.targets[0].id
                 if (
                     name in OPERATORS
-                    or name in FIELD_NODES
+                    or name in fields
                     or name in {factor_name(n) for n in factors}
                 ):
                     raise ExpressionError(

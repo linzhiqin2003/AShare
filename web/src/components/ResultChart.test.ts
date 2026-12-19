@@ -11,6 +11,14 @@ const data: ChartData = { dates:['20240101','20240102','20250101'], lines:[
 afterEach(() => vi.restoreAllMocks())
 
 describe('收益图实际绘制', () => {
+  it('净值模式的缩略图也使用原始净值，不把净值再当成收益累加', () => {
+    const nav = [1, 1.1, 1.05]
+    const wrapper = mount(ResultChart, { props: { raw:true, data:{dates:data.dates, lines:[{...data.lines[0],values:nav}]} } })
+    const brush = wrapper.getComponent({ name:'TimeBrush' })
+    expect(brush.props('values')).toEqual(nav)
+    expect(brush.props('baseline')).toBeNull()
+    wrapper.unmount()
+  })
   it('抽屉隐藏回撤刻度，收益标签都是不重复的整数百分比', async () => {
     const wrapper = mount(ResultChart,{props:{data,compact:true}})
     expect(wrapper.findAll('.draw-tick')).toHaveLength(0)

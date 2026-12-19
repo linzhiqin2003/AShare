@@ -48,6 +48,10 @@ ashare data quote 000001.SZ --days 5 --json
 ashare data quote 000001.SZ --adjusted --days 5 --json
 ```
 
+## 可转债研究
+
+用 `ashare cb research --fields --json` 查转债专属字段和默认假设。样本内批检示例为 `ashare cb research --expr '-conversion_premium' --expr '-ts_mean(close,[5,20])' --horizons 1,5,20 --curves --json`。高分优先，默认排除可交换债。只在同批同持有期内校正多重检验。检查成交限制、公告清仓、估值和条款假设相关的警告。不要把价格达标进度当成已公告的行权事件。详见 `docs/CB_RESEARCH.md`。
+
 ## 先筛选，再冻结
 
 先写下假设、方向和通过门槛，记录所有试验数。将下列大写占位符和文件名换成本次输入，表达式用单引号。先检查每个模板的 rewritten、variants 与 warnings。文件用 UTF-8，每行一个模板，跳过空行和 # 注释，`--file -` 读标准输入。每个模板最多展开 8 组，多个模板可同批跑。
