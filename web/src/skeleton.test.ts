@@ -166,16 +166,19 @@ describe('研究页 · 策略回测', () => {
     wrapper.unmount()
   })
   it('回测选项读取失败时研究页不再转骨架', async () => {
+    location.hash = '#/research'
     const gate = gated({ '/settings': () => ({ defaults: {} }), '/completions': () => [], '/tabs': init => init?.method === 'POST' ? { id: 't1' } : [], '/meta': () => ({ data_date: null, running: 0, max_workers: 4 }) })
     const wrapper = mount(App, { global: { stubs: { ExpressionEditor: true, ResearchResults: true, StatusBar: true, TabSettings: true } } })
     await gate.release()
     expect(skeletons(wrapper)).toBe(0)
     wrapper.unmount()
+    location.hash = ''
   })
 })
 
 describe('研究台', () => {
   it('标签和结果第一次恢复之前，编辑器和结果区是骨架', async () => {
+    location.hash = '#/research'
     const gate = gated({ '/settings': () => ({ defaults: {} }), '/completions': () => [], '/tabs': init => init?.method === 'POST' ? { id: 't1' } : [], '/meta': () => ({ data_date: null, running: 0, max_workers: 4 }) })
     const stubs = { ExpressionEditor: true, ResearchResults: true, StatusBar: true, TabSettings: true }
     const wrapper = mount(App, { global: { stubs } })
@@ -187,5 +190,6 @@ describe('研究台', () => {
     expect(wrapper.find('.editor-skeleton').exists()).toBe(false)
     expect(wrapper.findComponent({ name: 'ResearchResults' }).exists()).toBe(true)
     wrapper.unmount()
+    location.hash = ''
   })
 })

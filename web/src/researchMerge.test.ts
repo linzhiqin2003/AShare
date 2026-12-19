@@ -56,8 +56,8 @@ beforeEach(() => { localStorage.clear(); vi.stubGlobal('EventSource', EventSourc
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); history.replaceState(null, '', '#/') })
 
 describe('顶栏与旧链接', () => {
-  it('顶栏只剩研究、因子库、数据、模拟盘；#/backtest 落到研究页', () => {
-    expect(PAGES.map(p => p.label)).toEqual(['研究', '因子库', '数据', '模拟盘'])
+  it('顶栏收敛为报告、因子库、数据、模拟盘；#/backtest 仍落到研究页', () => {
+    expect(PAGES.map(p => p.label)).toEqual(['报告', '因子库', '数据', '模拟盘'])
     expect(pageFromHash('#/backtest')).toBe('research')
     expect(pageFromHash('#/backtest?entry=e1')).toBe('research')
   })

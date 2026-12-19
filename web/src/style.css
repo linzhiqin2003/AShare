@@ -23,3 +23,5 @@ body{background:var(--bg)}
 .editor-skeleton{padding:16px 14px}.results-skeleton{padding:14px;gap:22px}
 /* 研究页左栏的设置（2026-11-14 合并后摊在编辑器下方）：样本与成交、因子检验、策略回测三块同一种行。 */
 .settings-section{padding:0 12px 4px}.settings-section h5{margin:10px 0 0;font-size:11.5px;font-weight:500;color:var(--ink3);height:22px;display:flex;align-items:center;border-bottom:1px solid var(--line)}.setting-row{display:flex;align-items:center;min-height:29px;border-bottom:1px solid var(--grid);justify-content:space-between;gap:8px;color:var(--ink2);font-size:12px}.setting-row>span:first-child{white-space:nowrap}.setting-value{color:var(--ink);font-size:11.5px}.setting-row.inactive>span{opacity:.4}
+.topbar nav button{white-space:nowrap}
+@media (max-width:720px){.topbar{gap:10px;padding:0 10px}.topbar nav button{padding:0 9px;font-size:12px}.top-status>span{display:none}}

@@ -1,20 +1,21 @@
 import { onMounted, onUnmounted, shallowRef } from 'vue'
 
-// 顶栏页面与 hash 路由：`#/data` 这样的地址可直达，刷新停在当前页，前进后退可用。
-// 研究台和回测 2026-11-14 合并成「研究」页（因子检验 / 策略回测两个视图）；旧的 `#/backtest` 落到研究页，
-// 由研究页切到策略回测视图（带 `?entry=` 时新开 tab 带入因子库条目），再把地址换成 `#/research`。
+// 顶栏页面与 hash 路由：`#/reports`、`#/library`、`#/data`、`#/paper` 直达，刷新停在当前页，前进后退可用。
+// 2026-12-19 Web 平台收敛为面向 CLI 产物的轻量报告查看器：默认落到「报告」页，
+// 旧的 `#/research` 与 `#/backtest`（含因子库「送去回测」`#/backtest?entry=`）仍保留直达兼容。
 export const PAGES = [
-  { id: 'research', label: '研究' },
+  { id: 'reports', label: '报告' },
   { id: 'library', label: '因子库' },
   { id: 'data', label: '数据' },
   { id: 'paper', label: '模拟盘' },
 ] as const
-export type Page = (typeof PAGES)[number]['id'] | 'settings'
-const KNOWN = new Set<string>([...PAGES.map(p => p.id), 'settings'])
+export type Page = (typeof PAGES)[number]['id'] | 'research' | 'settings'
+const KNOWN = new Set<string>([...PAGES.map(p => p.id), 'research', 'settings'])
 
 export function pageFromHash(hash: string): Page {
   const name = hash.replace(/^#\/?/, '').split(/[/?]/)[0]
-  return (KNOWN.has(name) ? name : 'research') as Page
+  if (name === 'backtest') return 'research'
+  return (KNOWN.has(name) ? name : 'reports') as Page
 }
 
 export function usePage() {

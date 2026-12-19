@@ -9,15 +9,15 @@ import { BACKTEST_FIELDS, validate } from './preferences'
 afterEach(() => { localStorage.clear(); document.documentElement.removeAttribute('data-theme'); vi.unstubAllGlobals() })
 
 describe('hash 路由', () => {
-  // 2026-11-14 研究台与回测合并成「研究」页：顶栏四个页面，旧的 #/backtest 落到研究页。
-  it('四个顶栏页面与设置页可直达，未知地址和旧回测地址回到研究页', () => {
-    expect(PAGES.map(p => p.label)).toEqual(['研究', '因子库', '数据', '模拟盘'])
-    for (const page of ['library', 'data', 'paper', 'settings']) expect(pageFromHash(`#/${page}`)).toBe(page)
+  // 2026-12-19 Web 平台收敛为轻量报告查看器：顶栏为报告、因子库、数据、模拟盘，默认落到报告页，#/research 与 #/backtest 保留直达。
+  it('四个顶栏页面与设置页可直达，未知地址回到报告页，旧研究与回测地址保留兼容', () => {
+    expect(PAGES.map(p => p.label)).toEqual(['报告', '因子库', '数据', '模拟盘'])
+    for (const page of ['reports', 'library', 'data', 'paper', 'research', 'settings']) expect(pageFromHash(`#/${page}`)).toBe(page)
     expect(pageFromHash('#/backtest')).toBe('research')
     expect(pageFromHash('#/data/close')).toBe('data')
-    expect(pageFromHash('')).toBe('research')
-    expect(pageFromHash('#/nope')).toBe('research')
-    expect(pageFromHash('#/__proto__')).toBe('research')
+    expect(pageFromHash('')).toBe('reports')
+    expect(pageFromHash('#/nope')).toBe('reports')
+    expect(pageFromHash('#/__proto__')).toBe('reports')
   })
 })
 

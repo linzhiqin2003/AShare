@@ -33,6 +33,7 @@ from .language import ExpressionError, completions, parse, suggested_name
 from .paper_api import router as paper_router
 from .preferences import Preferences
 from .preferences import routes as preference_routes
+from .reports_api import router as reports_router
 from .runner import Manager, configure_logging
 from .storage import EVENT_PAGE, Store, dumps
 from .workers import close_after_failure
@@ -551,6 +552,7 @@ def _build_app(
         return result
 
     app.include_router(compare_router)
+    app.include_router(reports_router)
     from ashare.paper.ops.accounts import BacktestRecords
 
     # 「从回测新建账户」读同一个平台目录里的回测结果库（只读）。
