@@ -34,9 +34,10 @@ def guide(args):
 
     topics = {
         "workflows": [
-            "alpha check 检查改写，alpha sweep 用 weights_only 批量筛选 IS，按日盈亏相关去重。冻结后才用 --validate-top。",
+            "alpha check 检查改写，alpha sweep 用 weights_only 批量筛选 IS（可配 --gpu / --gpu-full），按日盈亏相关去重。冻结后才用 --validate-top。",
             "alpha run 同时评估样本内和验证期，默认入库；使用返回的 entry 调 alpha corr、library compare、backtest entry。",
-            "data oss status 查看共享数据，spec check 验证数据包，crypto metrics status 检查合约指标。",
+            "report factor / report compare 生成离线 HTML + PNG 并登记到报告中心，stdout 仅返回精简指标与告警，浏览器打开 Web 报告查看器即可查阅。",
+            "data oss status 查看共享数据，拉取扩展字段可按需用 --fields-groups core / moneyflow / financial 和 --fields-years；spec check 验证数据包，crypto metrics status 检查合约指标。",
             "paper plugins list 查看插件，paper daily status 检查日常流水线。",
         ],
         "operators": [
@@ -72,7 +73,8 @@ def guide(args):
             "decay 只作用于连续权重（alpha sweep 的 weights_only 或 alpha run --weights-portfolio），不改变分组多空。",
             "alpha sweep 未扣成本，margin 单位 bp；低于 15 bp 须特别核对真实交易成本。",
             "结果库使用 platform_dir(service=True)，与网页常驻服务共享。",
-            "--json 成功在 stdout，错误在 stderr；先检查退出码。",
+            "--json 成功在 stdout，错误在 stderr；先检查退出码。Agent 调用建议设 --max-bytes 或 ASHARE_CLI_MAX_BYTES 防止超长输出撑爆上下文。",
+            "data fields 查询 8,987 个扩展字段时，优先用 --summary、--group、--limit 或 --output 写文件，避免全量打印。",
             "转调命令在 -- 后加 --help 查看原生用法。",
         ],
     }
@@ -136,6 +138,38 @@ def render(command, data):
             )
         lines += [f"改写 {r['operator']} → {r['equivalent']}" for r in data["rewrites"]]
         return "\n".join(lines + data["warnings"])
+    if command == "report factor":
+        m_is, m_va = data["metrics"]["is"], data["metrics"]["validation"]
+        lines = [
+            f"因子报告 {data['title']}（{data.get('id') or '未登记'}）",
+            f"表达式：{data['expression']}",
+            f"夏普：样本内 {m_is.get('sharpe')} / 验证 {m_va.get('sharpe')}；年化 {m_is.get('return')} / {m_va.get('return')}",
+        ]
+        if data.get("alerts"):
+            lines.append("提示：" + "；".join(a["title"] for a in data["alerts"]))
+        if data.get("html"):
+            lines.append("HTML：" + data["html"])
+        if data.get("viewer_url"):
+            lines.append("查看器：" + data["viewer_url"])
+        return "\n".join(lines)
+    if command == "report compare":
+        blend = data.get("blend") or {}
+        lines = [
+            f"对比报告 {data['title']}（{data['count']} 个因子，{data.get('id') or '未登记'}）",
+            f"等权组合样本内夏普：{blend.get('sharpe')}，平均相关：{blend.get('avg_pairwise_corr')}",
+        ]
+        if data.get("html"):
+            lines.append("HTML：" + data["html"])
+        if data.get("viewer_url"):
+            lines.append("查看器：" + data["viewer_url"])
+        return "\n".join(lines)
+    if command == "report list":
+        if not data.get("items"):
+            return "报告中心暂无报告。可用 ashare report factor / report compare 生成。"
+        return "\n".join(
+            f"{item['id']}  [{item['kind']}]  {item['title']}  ({item['created_at']})"
+            for item in data["items"]
+        )
     return json_text(data)
 
 

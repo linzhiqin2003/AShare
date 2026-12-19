@@ -1,6 +1,7 @@
 """稳定输出、错误映射、路径和进程入口。"""
 
 import argparse
+import hashlib
 import importlib
 import io
 import json
@@ -8,6 +9,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import traceback
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -72,10 +74,18 @@ def redact(text):
 
 
 def classify(error):
+    from ashare.data import MissingFieldGroupError
     from ashare.paths import DataLocationError
 
     if isinstance(error, CLIError):
         return error
+    if isinstance(error, MissingFieldGroupError):
+        return CLIError(
+            f"扩展字段分组 {error.group} 尚未下载",
+            2,
+            "data_unavailable",
+            error.hint,
+        )
     if isinstance(error, (DataLocationError, FileNotFoundError, PermissionError)):
         return CLIError(
             "数据或文件不可用；请检查数据位置、挂载状态和文件权限",
@@ -195,19 +205,132 @@ def dispatch(args):
     return handler(args)
 
 
+def _extract_max_bytes(tokens):
+    """在 `--` 之前提取 `--max-bytes`，保持与全局布尔开关一致的任意位置行为。"""
+    stop = tokens.index("--") if "--" in tokens else len(tokens)
+    kept, raw_value = [], None
+    i = 0
+    while i < stop:
+        tok = tokens[i]
+        if tok == "--max-bytes":
+            if i + 1 >= stop:
+                raise CLIError("--max-bytes 缺少字节数参数")
+            raw_value = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--max-bytes="):
+            raw_value = tok.split("=", 1)[1]
+            i += 1
+            continue
+        kept.append(tok)
+        i += 1
+    kept.extend(tokens[stop:])
+    if raw_value is None:
+        env = os.environ.get("ASHARE_CLI_MAX_BYTES", "").strip()
+        if not env:
+            return kept, 0
+        raw_value = env
+    try:
+        budget = int(raw_value)
+    except ValueError as exc:
+        raise CLIError("--max-bytes 须为非负整数") from exc
+    if budget < 0:
+        raise CLIError("--max-bytes 须为非负整数")
+    return kept, budget
+
+
+def _compact_preview(value, *, depth=0):
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value if len(value) <= 120 else value[:117] + "..."
+    if isinstance(value, list):
+        if depth >= 2:
+            return {"count": len(value)}
+        sample = [_compact_preview(v, depth=depth + 1) for v in value[:3]]
+        out = {"count": len(value)}
+        if sample:
+            out["sample"] = sample
+        return out
+    if isinstance(value, dict):
+        if depth >= 2 or len(value) > 12:
+            return {"count": len(value), "keys": list(value.keys())[:10]}
+        return {k: _compact_preview(v, depth=depth + 1) for k, v in value.items()}
+    return str(value)[:120]
+
+
+def _save_overflow(command_name, text, suffix):
+    folder = result_root() / "cli_outputs"
+    folder.mkdir(parents=True, exist_ok=True)
+    slug = (
+        re.sub(r"[^A-Za-z0-9_-]+", "-", command_name or "output").strip("-") or "output"
+    )
+    encoded = (text + "\n").encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()[:12]
+    target = folder / f"{slug}-{digest}.{suffix}"
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(encoded)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _apply_json_budget(command_name, payload, max_bytes):
+    raw = dumps(payload)
+    if max_bytes <= 0:
+        return raw
+    total_bytes = len(raw.encode("utf-8"))
+    if total_bytes <= max_bytes:
+        return raw
+    artifact = _save_overflow(command_name, raw, "json")
+    data = clean(payload.get("data"))
+    summary = _compact_preview(data)
+    envelope = {
+        "schema": SCHEMA,
+        "command": command_name,
+        "truncated": True,
+        "total_bytes": total_bytes,
+        "budget_bytes": max_bytes,
+        "artifact": str(artifact),
+        "summary": summary,
+        "hint": "输出超过字节上限，完整 JSON 已保存到 artifact；可用 --limit/--offset/--output 或直接读取该文件",
+    }
+    encoded = dumps(envelope)
+    if len(encoded.encode("utf-8")) > max_bytes:
+        if isinstance(data, dict):
+            envelope["summary"] = {
+                k: (len(v) if isinstance(v, (list, dict)) else type(v).__name__)
+                for k, v in list(data.items())[:12]
+            }
+        elif isinstance(data, list):
+            envelope["summary"] = {"count": len(data)}
+        else:
+            envelope["summary"] = {"type": type(data).__name__}
+        encoded = dumps(envelope)
+    return encoded
+
+
 def main(argv=None):
     configure()
     tokens = list(sys.argv[1:] if argv is None else argv)
     json_mode, debug = "--json" in tokens, "--debug" in tokens
     foreground = "--foreground" in tokens
     tokens = [v for v in tokens if v not in ("--json", "--debug", "--foreground")]
-    # 帮助也走唯一登记表，不让 argparse 输出另一种 JSON 契约。
-    if not tokens:
-        tokens = ["help"]
-    if "--help" in tokens and "--" not in tokens:
-        tokens = ["help", " ".join(v for v in tokens if v != "--help")]
     command_name = ""
     try:
+        tokens, max_bytes = _extract_max_bytes(tokens)
+        # 帮助也走唯一登记表，不让 argparse 输出另一种 JSON 契约。
+        if not tokens:
+            tokens = ["help"]
+        if "--help" in tokens and "--" not in tokens:
+            tokens = ["help", " ".join(v for v in tokens if v != "--help")]
         parser = make_parser()
         args, rest = parser.parse_known_args(tokens)
         from .registry import REGISTRY
@@ -217,17 +340,29 @@ def main(argv=None):
             raise CLIError("不支持的参数：" + " ".join(rest))
         args.forward_args = rest[1:] if rest[:1] == ["--"] else rest
         args.json, args.debug, args.foreground = json_mode, debug, foreground
+        args.max_bytes = max_bytes
         args.progress_stream = sys.stderr
         captured = io.StringIO()
         with redirect_stdout(captured), redirect_stderr(captured):
             data = dispatch(args)
         payload = {"schema": SCHEMA, "command": command_name, "data": data}
         if json_mode:
-            print(dumps(payload))
+            print(_apply_json_budget(command_name, payload, max_bytes))
         else:
             from .discovery import render
 
-            print(render(command_name, clean(data)))
+            text = render(command_name, clean(data))
+            if max_bytes > 0 and len(text.encode("utf-8")) > max_bytes:
+                artifact = _save_overflow(command_name, text, "txt")
+                total_bytes = len(text.encode("utf-8"))
+                preview = text.encode("utf-8")[: max(160, max_bytes // 2)].decode(
+                    "utf-8", "ignore"
+                )
+                print(
+                    f"{preview}\n...（输出共 {total_bytes} 字节，超出上限 {max_bytes}，完整内容已保存至 {artifact}）"
+                )
+            else:
+                print(text)
         return 0
     except (Exception, KeyboardInterrupt) as error:
         failure = classify(error)

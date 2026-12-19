@@ -56,6 +56,12 @@ GLOBAL = (
     flag("--json", "稳定 JSON；错误写 stderr"),
     flag("--debug", "显示脱敏后的诊断栈"),
     flag("--foreground", "不主动降低进程优先级"),
+    arg(
+        "--max-bytes",
+        type=int,
+        default=0,
+        help="输出字节上限；超出时落盘并返回摘要（0 不限，可用 ASHARE_CLI_MAX_BYTES）",
+    ),
 )
 ALPHA = (
     arg("--universe", default="TOP1800", help="TOP800、TOP1800、ALL；逗号分隔扫描"),
@@ -311,6 +317,11 @@ COMMANDS = [
             arg("--screen-t", type=float, default=1.0),
             arg("--root"),
             arg(
+                "--research-field",
+                action="append",
+                help="加入一个财报或资金流字段，可重复",
+            ),
+            arg(
                 "--llm-args",
                 default="",
                 help="传给已有 LLM CLI 的参数字符串，不可含密钥",
@@ -355,9 +366,66 @@ COMMANDS = [
     Command(
         "report html",
         "reports:html",
-        "生成 Tearsheet HTML",
+        "生成 Tearsheet HTML，可选登记到报告中心",
         "ashare report html report.json --output report.html --json",
-        (arg("path"), arg("--output", required=True)),
+        (
+            arg("path"),
+            arg("--output", required=True),
+            flag("--register", "同时登记到报告中心供 Web 报告查看器浏览"),
+            arg("--title", help="登记时的自定义标题"),
+        ),
+    ),
+    Command(
+        "report factor",
+        "reports:factor",
+        "生成单因子评估报告（离线 HTML + PNG + 精简摘要），默认登记到报告中心",
+        "ashare report factor ENTRY --json",
+        (
+            arg("target", help="因子库条目 ID/名称，或任意因子表达式"),
+            arg("--universe", help="覆盖股票池（TOP800、TOP1800、ALL）"),
+            arg("--neutralize", help="覆盖中性化（none、industry、cap、cap+industry）"),
+            arg("--rebalance", type=int, help="覆盖调仓间隔交易日"),
+            arg("--decay", type=int, help="覆盖连续权重衰减天数"),
+            flag("--weights-portfolio", "改用连续权重组合"),
+            arg("--trade-at", choices=["open", "close"], help="覆盖成交价时点"),
+            flag("--compare-neutral", "叠加行业中性/不中性化对比曲线"),
+            arg("--title", help="自定义报告标题"),
+            arg("--html", metavar="HTML", help="额外导出离线 HTML 到指定路径"),
+            arg("--png", metavar="PNG", help="额外导出高清 PNG 到指定路径"),
+            flag("--no-png", "跳过 PNG 渲染以加快批量出报告"),
+            flag("--no-register", "不登记到本地报告中心"),
+        ),
+        heavy=True,
+    ),
+    Command(
+        "report compare",
+        "reports:compare",
+        "生成多因子横向对比报告（离线 HTML + PNG + 等权组合与相关性诊断）",
+        "ashare report compare A B --json",
+        (
+            arg("entries", nargs="+", help="2–8 个因子库条目 ID 或名称"),
+            flag("--validation", "包含验证期对比（默认隐藏以防过拟合）"),
+            arg("--title", help="自定义报告标题"),
+            arg("--html", metavar="HTML", help="额外导出离线 HTML 到指定路径"),
+            arg("--png", metavar="PNG", help="额外导出高清 PNG 到指定路径"),
+            flag("--no-png", "跳过 PNG 渲染"),
+            flag("--no-register", "不登记到本地报告中心"),
+        ),
+    ),
+    Command(
+        "report list",
+        "reports:list_reports",
+        "列出报告中心已生成的报告",
+        "ashare report list --json",
+        (
+            arg(
+                "--kind",
+                choices=["factor", "compare", "backtest"],
+                help="按报告类型筛选",
+            ),
+            arg("--query", default="", help="按标题、表达式或条目关键词搜索"),
+            arg("--limit", type=int, default=30, help="最多返回条数（1–500）"),
+        ),
     ),
     Command(
         "data status",
@@ -370,6 +438,56 @@ COMMANDS = [
         "data:fields",
         "字段、单位和可知时点",
         "ashare data fields --json",
+        (
+            flag("--include-research", "包含财报、资金流、事件等全部研究字段"),
+            arg("--group", action="append", help="只取指定字段组，可重复，匹配任一组"),
+            arg(
+                "--require-flag",
+                action="append",
+                help="必须带有指定质量标记，可重复，要求全部命中",
+            ),
+            arg(
+                "--exclude-flag",
+                action="append",
+                help="排除带有指定质量标记的字段，可重复",
+            ),
+            arg(
+                "--min-train",
+                type=float,
+                help="下载版 2016 至 2024 年 TOP1800 在市覆盖率下限，0 到 1",
+            ),
+            arg(
+                "--tier",
+                choices=[
+                    "高覆盖候选",
+                    "按样本使用",
+                    "事件或期末",
+                    "需复核",
+                    "状态或核查",
+                    "仅交易约束",
+                    "全空或常数",
+                ],
+                help="按下载版质量层筛选，自动包含研究字段",
+            ),
+            flag("--varying-only", "只保留下载版有值、非常数、可写入表达式的字段"),
+            flag(
+                "--unique-values",
+                "筛选后只保留非常数表达式列，全期在市同值组按字段名取首个",
+            ),
+            arg(
+                "--min-recent", type=float, help="下载版近 252 日在市覆盖率下限，0 到 1"
+            ),
+            arg(
+                "--min-recent-cs-days",
+                type=int,
+                help="下载版近 252 日至少 20 只有值且有差异的天数下限",
+            ),
+            flag("--summary", "统计下载版匹配字段数、质量层、分组和各项标记数"),
+            flag("--names-only", "只列字段名，可与质量筛选组合"),
+            arg("--limit", type=int, help="最多返回字段条数（防止撑爆上下文）"),
+            arg("--offset", type=int, default=0, help="分页偏移量"),
+            arg("--output", help="将筛选结果写入 .json/.csv/.txt，stdout 仅返回摘要"),
+        ),
     ),
     Command(
         "data field",
@@ -383,7 +501,7 @@ COMMANDS = [
         "data:search",
         "按关键词查字段或证券",
         "ashare data search 收盘 --json",
-        (arg("query"),),
+        (arg("query"), arg("--limit", type=int, help="字段与证券各自最多返回条数")),
     ),
     Command(
         "data quote",
@@ -430,6 +548,10 @@ COMMANDS = [
 FORWARDS = {
     "data sync": ("ashare.data.__main__", ["sync"]),
     "data verify": ("ashare.data.__main__", ["verify"]),
+    "data sync-research": ("ashare.data.__main__", ["sync-research"]),
+    "data sync-equity": ("ashare.data.__main__", ["sync-equity"]),
+    "data verify-research": ("ashare.data.__main__", ["verify-research"]),
+    "data export-fields": ("ashare.data.__main__", ["export-fields"]),
     "data build-panel": ("ashare.data.__main__", ["build-panel"]),
     **{
         f"{group} {command}": ("ashare.data.__main__", [f"{command}-{group}"])

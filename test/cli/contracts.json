@@ -236,6 +236,47 @@
       "output"
     ]
   },
+  "report factor": {
+    "exit": 0,
+    "keys": [
+      "alerts",
+      "entry",
+      "expression",
+      "html",
+      "id",
+      "kind",
+      "metrics",
+      "png",
+      "settings",
+      "title",
+      "viewer_url"
+    ]
+  },
+  "report compare": {
+    "exit": 0,
+    "keys": [
+      "alerts",
+      "blend",
+      "count",
+      "high_corr_pairs",
+      "html",
+      "id",
+      "items",
+      "kind",
+      "png",
+      "title",
+      "validation",
+      "viewer_url"
+    ]
+  },
+  "report list": {
+    "exit": 0,
+    "keys": [
+      "counts",
+      "items",
+      "total"
+    ]
+  },
   "data status": {
     "exit": 0,
     "keys": [
@@ -320,6 +361,34 @@
     ]
   },
   "data verify": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data sync-research": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data sync-equity": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data verify-research": {
+    "exit": 0,
+    "keys": [
+      "module",
+      "result"
+    ]
+  },
+  "data export-fields": {
     "exit": 0,
     "keys": [
       "module",

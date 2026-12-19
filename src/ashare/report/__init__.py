@@ -27,6 +27,22 @@ from pathlib import Path
 from .build import Benchmark, ReportError, build_tearsheet
 from .compare import Comparison, compare
 from .context import context_from_data, index_benchmark, industry_switch_date
+from .factor import (
+    build_compare_payload,
+    build_factor_payload,
+    render_compare_html,
+    render_compare_png,
+    render_factor_html,
+    render_factor_png,
+)
+from .hub import (
+    delete_report,
+    get_report,
+    list_reports,
+    report_asset,
+    reports_root,
+    save_report,
+)
 from .plot import plot_tearsheet
 from .render import render_html, to_html
 from .sections import SECTIONS
@@ -39,13 +55,25 @@ __all__ = [
     "ReportError",
     "SECTIONS",
     "Tearsheet",
+    "build_compare_payload",
+    "build_factor_payload",
     "build_tearsheet",
     "compare",
     "context_from_data",
+    "delete_report",
+    "get_report",
     "index_benchmark",
     "industry_switch_date",
+    "list_reports",
     "plot_tearsheet",
+    "render_compare_html",
+    "render_compare_png",
+    "render_factor_html",
+    "render_factor_png",
     "render_html",
+    "report_asset",
+    "reports_root",
+    "save_report",
     "tearsheet",
     "to_html",
 ]

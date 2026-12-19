@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__COMPARE_TITLE__</title>
+<style>
+:root{
+  --ink:#16181d; --ink2:#4a505c; --ink3:#7d8490; --ink4:#a9aeb7;
+  --line:#e9ebef; --line2:#f2f3f5; --bg:#ffffff; --tint:#f6f7f9;
+  --strat:#3b4bd8; --strat-pale:#eef0fd;
+  --up:#d1373f; --down:#13914a;
+  --warn:#b45309; --warn-bg:#fffbeb; --warn-line:#fde68a;
+  --info:#1d4ed8; --info-bg:#eff6ff; --info-line:#bfdbfe;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC","Source Han Sans SC",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+body{font-family:var(--font);font-size:13px;line-height:1.5;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.up{color:var(--up)} .down{color:var(--down)} .muted{color:var(--ink3)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+svg text{font-family:var(--font)}
+
+.top{display:flex;align-items:flex-end;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;
+  padding:22px 32px 16px;border-bottom:1px solid var(--line)}
+.top h1{margin:0;font-size:20px;font-weight:650;letter-spacing:-.015em}
+.meta-row{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px 16px;color:var(--ink3);font-size:12px}
+.meta-row b{font-weight:500;color:var(--ink2)}
+
+.alerts{padding:12px 32px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+.alerts:empty{display:none}
+.alert-item{display:flex;align-items:flex-start;gap:8px;padding:7px 11px;border-radius:7px;font-size:12px;line-height:1.45;border:1px solid var(--line)}
+.alert-item.warn{background:var(--warn-bg);border-color:var(--warn-line);color:#78350f}
+.alert-item.info{background:var(--info-bg);border-color:var(--info-line);color:#1e3a8a}
+.alert-item svg{flex:0 0 14px;margin-top:2px}
+.alert-item strong{font-weight:600;margin-right:6px}
+
+.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;padding:0 0 0 32px}
+.leftcol{min-width:0;border-right:1px solid var(--line);padding:18px 28px 22px 0}
+.side{padding:18px 32px 24px 26px;min-width:0}
+
+.sh{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+.sh h2{margin:0;font-size:14px;font-weight:650;white-space:nowrap}
+.toggles{display:inline-flex;gap:4px}
+.toggles button{height:24px;padding:0 9px;border-radius:5px;border:1px solid var(--line);color:var(--ink2);font-size:12px;transition:all .15s}
+.toggles button:hover{background:var(--tint)}
+.toggles button.on{background:var(--strat-pale);border-color:var(--strat);color:var(--strat);font-weight:600}
+
+.legend-bar{display:flex;flex-wrap:wrap;gap:6px 14px;margin:0 0 10px}
+.leg-btn{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);padding:3px 7px;border-radius:5px;border:1px solid transparent;transition:all .15s}
+.leg-btn:hover{background:var(--tint)}
+.leg-btn.active{background:var(--tint);border-color:var(--line);color:var(--ink);font-weight:600}
+.leg-btn.dim{opacity:.42}
+.leg-btn i{display:inline-block;width:12px;height:2.5px;border-radius:1px}
+.leg-btn i.dash{height:0;border-top:2px dashed #16181d}
+
+.svg-wrap{position:relative;width:100%}
+.svg-wrap svg{display:block;width:100%;user-select:none;-webkit-user-select:none}
+
+.sec{padding-bottom:20px;margin-bottom:20px;border-bottom:1px solid var(--line)}
+.sec:last-child{border-bottom:0;margin-bottom:0}
+.hero .lab{font-size:12px;color:var(--ink3)}
+.hero .big{font-size:32px;font-weight:650;letter-spacing:-.02em;line-height:1.15;margin-top:2px}
+.hero .sub{font-size:12px;color:var(--ink2);margin-top:3px;margin-bottom:12px}
+
+table.kv{width:100%;border-collapse:collapse}
+table.kv td{padding:5px 0;text-align:right;border-top:1px solid var(--line2);white-space:nowrap}
+table.kv td:first-child{text-align:left;color:var(--ink2)}
+table.kv td.s{font-weight:600}
+
+.corr-wrap{overflow-x:auto}
+table.corr{border-collapse:separate;border-spacing:2px;width:100%;font-size:11.5px}
+table.corr th{font-weight:500;color:var(--ink3);padding:3px 4px;text-align:center;max-width:74px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+table.corr th.rowh{text-align:right;padding-right:6px;max-width:84px}
+table.corr td{text-align:center;padding:5px 4px;border-radius:4px;font-weight:500}
+table.corr td.hi{outline:1.5px solid var(--up);outline-offset:-1px;font-weight:700}
+
+.layer2{border-top:1px solid var(--line);padding:22px 32px 12px}
+.scrollx{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table.cmp{border-collapse:collapse;width:100%;min-width:740px}
+table.cmp th{font-weight:500;color:var(--ink3);font-size:12px;text-align:right;padding:0 0 8px 10px;white-space:nowrap}
+table.cmp th:first-child{text-align:left;padding-left:0}
+table.cmp td{padding:8px 0 8px 10px;text-align:right;border-top:1px solid var(--line2);white-space:nowrap;vertical-align:top}
+table.cmp td:first-child{text-align:left;padding-left:0;white-space:normal;min-width:210px}
+table.cmp .fname{display:flex;align-items:center;gap:7px;font-weight:600;color:var(--ink)}
+table.cmp .swatch{display:inline-block;width:10px;height:10px;border-radius:2px;flex:0 0 10px}
+table.cmp .fexpr{font-family:var(--mono);font-size:11px;color:var(--ink3);margin-top:2px;word-break:break-all}
+table.cmp .fset{font-size:11px;color:var(--ink3);margin-top:2px}
+table.cmp td.best{font-weight:700;color:var(--strat)}
+table.cmp tr.blend-row{background:#fafbfd;font-weight:600}
+
+.tip{position:fixed;pointer-events:none;background:#fff;border:1px solid var(--line);
+  box-shadow:0 6px 20px rgba(20,24,40,.10);border-radius:8px;padding:8px 11px;font-size:12px;
+  z-index:20;display:none;min-width:176px;max-width:280px}
+.tip .t{font-weight:650;margin-bottom:4px;color:var(--ink)}
+.tip .row{display:flex;justify-content:space-between;gap:14px;color:var(--ink2);line-height:1.5}
+.tip .row b{font-weight:600;color:var(--ink)}
+
+.foot{padding:14px 32px 26px;color:var(--ink3);font-size:12px;border-top:1px solid var(--line);margin-top:18px;line-height:1.65}
+.foot p{margin:0}
+
+@media (max-width:1160px){
+  .main{grid-template-columns:minmax(0,1fr) 292px;padding:0 0 0 22px}
+  .leftcol{padding-right:20px}
+  .side{padding:16px 22px 22px 20px}
+  .top,.alerts,.layer2,.foot{padding-left:22px;padding-right:22px}
+}
+@media (max-width:860px){
+  .main{grid-template-columns:minmax(0,1fr);padding:0 18px}
+  .leftcol{border-right:0;padding-right:0}
+  .side{padding:18px 0 8px;border-top:1px solid var(--line)}
+  .top,.alerts,.layer2,.foot{padding-left:18px;padding-right:18px}
+}
+@media print{
+  .toggles,.tip{display:none!important}
+  .main{grid-template-columns:1fr;padding:0}
+  .leftcol{border:0;padding:0}
+  .top,.alerts,.layer2,.foot{padding-left:0;padding-right:0}
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1 id="title"></h1>
+    <div class="meta-row" id="metaRow"></div>
+  </div>
+</header>
+
+<section class="alerts" id="alerts"></section>
+
+<div class="main">
+  <div class="leftcol">
+    <div class="sh">
+      <h2>对齐累计多空收益曲线</h2>
+      <div class="toggles" id="curveToggles"></div>
+    </div>
+    <div class="legend-bar" id="legendBar"></div>
+    <div class="svg-wrap"><svg id="curveSvg"></svg></div>
+  </div>
+
+  <aside class="side">
+    <section class="sec">
+      <div class="sh"><h2>等权组合评估</h2><span class="muted">样本内对齐</span></div>
+      <div class="hero" id="blendHero"></div>
+      <table class="kv" id="blendKv"></table>
+    </section>
+
+    <section class="sec">
+      <div class="sh"><h2>样本内日收益相关矩阵</h2><span class="muted">|r| ≥ 0.70 标红</span></div>
+      <div class="corr-wrap"><table class="corr" id="corrTable"></table></div>
+    </section>
+  </aside>
+</div>
+
+<section class="layer2">
+  <div class="sh"><h2>指标明细对比</h2><span class="muted" id="scopeNote"></span></div>
+  <div class="scrollx"><table class="cmp" id="cmpTable"></table></div>
+</section>
+
+<footer class="foot" id="foot"></footer>
+<div class="tip" id="tip"></div>
+
+<script type="application/json" id="report-data">__COMPARE_DATA__</script>
+<script>
+(function(){
+const D = JSON.parse(document.getElementById('report-data').textContent);
+const NS = 'http://www.w3.org/2000/svg';
+const PALETTE = ['#3b4bd8','#cf713d','#0f766e','#b45309','#7c3aed','#be123c','#0369a1','#4d7c0f','#9333ea','#c2410c','#0e7490','#4338ca'];
+const tip = document.getElementById('tip');
+const state = { showBlend: true, focusId: null };
+
+const fmtPct = (v, d=2) => (v == null || !isFinite(v)) ? '—' : ((v > 0 ? '+' : '') + (v * 100).toFixed(d) + '%');
+const fmtPctAbs = (v, d=1) => (v == null || !isFinite(v)) ? '—' : ((v * 100).toFixed(d) + '%');
+const fmtNum = (v, d=2) => (v == null || !isFinite(v)) ? '—' : Number(v).toFixed(d);
+const fmtBp = (v) => (v == null || !isFinite(v)) ? '—' : (Number(v).toFixed(1) + ' bp');
+const signCls = (v) => (v == null || !isFinite(v) || v === 0) ? '' : (v > 0 ? 'up' : 'down');
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function el(tag, attrs, parent){
+  const n = document.createElementNS(NS, tag);
+  if (attrs) for (const [k,v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function showTip(evt, title, rows){
+  tip.innerHTML = `<div class="t">${esc(title)}</div>` + rows.map(([k,v,c]) =>
+    `<div class="row"><span>${esc(k)}</span><b class="${c||''}">${esc(v)}</b></div>`).join('');
+  tip.style.display = 'block';
+  const r = tip.getBoundingClientRect();
+  let x = evt.clientX + 14, y = evt.clientY - 12;
+  if (x + r.width > window.innerWidth - 10) x = evt.clientX - r.width - 14;
+  if (y + r.height > window.innerHeight - 10) y = window.innerHeight - r.height - 10;
+  if (y < 8) y = 8;
+  tip.style.left = x + 'px';
+  tip.style.top = y + 'px';
+}
+function hideTip(){ tip.style.display = 'none'; }
+
+document.getElementById('title').textContent = D.meta.title;
+document.getElementById('metaRow').innerHTML = [
+  ['对比数量', D.meta.count + ' 个因子'],
+  ['统计区间', D.meta.date_range || '—'],
+  ['验证期', D.meta.include_validation ? '已包含（显式开启）' : '默认隐藏（仅样本内）'],
+].map(([k,v]) => `<span>${esc(k)} <b>${esc(v)}</b></span>`).join('');
+document.getElementById('scopeNote').textContent = D.meta.include_validation ? '样本内与验证期并列对比' : '仅展示样本内指标';
+
+const warnSvg = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><path d="M8 6.3v3.3M8 11.4h.01"/></svg>';
+const infoSvg = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 4.8h.01"/></svg>';
+document.getElementById('alerts').innerHTML = (D.alerts || []).map(a =>
+  `<div class="alert-item ${a.level === 'warn' ? 'warn' : 'info'}">${a.level === 'warn' ? warnSvg : infoSvg}<div><strong>${esc(a.title)}</strong>${esc(a.detail)}</div></div>`
+).join('');
+
+// Blend summary
+const B = D.blend || {};
+document.getElementById('blendHero').innerHTML = `
+  <div class="lab">等权组合样本内夏普</div>
+  <div class="big ${signCls(B.sharpe)}">${fmtNum(B.sharpe, 2)}</div>
+  <div class="sub">年化收益 ${fmtPct(B.return, 1)} · 最大回撤 ${fmtPctAbs(B.maxdrawdown, 1)}</div>`;
+document.getElementById('blendKv').innerHTML = `<tbody>
+  <tr><td>单因子最高夏普</td><td class="s">${fmtNum(B.best_single_sharpe, 2)}</td></tr>
+  <tr><td>组合分散化增益</td><td class="s ${signCls((B.sharpe_gain||0))}">${B.sharpe_gain == null ? '—' : ((B.sharpe_gain >= 0 ? '+' : '') + B.sharpe_gain.toFixed(2))}</td></tr>
+  <tr><td>平均两两相关系数</td><td class="s">${fmtNum(B.avg_pairwise_corr, 2)}</td></tr>
+  <tr><td>高相关因子对 (|r|≥0.70)</td><td class="s">${(D.high_corr_pairs || []).length} 对</td></tr>
+</tbody>`;
+
+// Correlation matrix
+const items = D.items || [];
+const corr = D.correlation || [];
+function corrBg(v){
+  if (v == null || !isFinite(v)) return 'transparent';
+  const a = Math.min(1, Math.abs(v));
+  if (v >= 0) return `rgba(209,55,63,${(0.06 + a * 0.34).toFixed(2)})`;
+  return `rgba(59,75,216,${(0.06 + a * 0.34).toFixed(2)})`;
+}
+const shortName = (it, idx) => `F${idx + 1}`;
+document.getElementById('corrTable').innerHTML =
+  `<thead><tr><th></th>${items.map((it, i) => `<th title="${esc(it.name)}">${shortName(it, i)}</th>`).join('')}</tr></thead><tbody>` +
+  items.map((it, i) => {
+    const row = corr[i] || [];
+    return `<tr><th class="rowh" title="${esc(it.name)}">${shortName(it, i)}</th>` +
+      items.map((_, j) => {
+        const v = row[j];
+        const hi = i !== j && v != null && Math.abs(v) >= 0.7;
+        const bg = i === j ? '#f2f3f5' : corrBg(v);
+        return `<td class="${hi ? 'hi' : ''}" style="background:${bg}" title="${esc(items[i].name)} vs ${esc(items[j].name)}">${v == null ? '—' : v.toFixed(2)}</td>`;
+      }).join('') + `</tr>`;
+  }).join('') + `</tbody>`;
+
+// Comparison table
+const showVal = Boolean(D.meta.include_validation);
+const bestIS = {
+  sharpe: Math.max(...items.map(it => it.is && it.is.sharpe != null ? it.is.sharpe : -Infinity)),
+  ret: Math.max(...items.map(it => it.is && it.is.return != null ? it.is.return : -Infinity)),
+  ic: Math.max(...items.map(it => it.is && it.is.ic != null ? it.is.ic : -Infinity)),
+};
+const headCols = showVal
+  ? '<th>因子</th><th>IS 夏普</th><th>IS 年化</th><th>IS 回撤</th><th>IS 换手</th><th>IS 换手收益</th><th>IS IC</th><th>验证夏普</th><th>验证年化</th>'
+  : '<th>因子</th><th>样本内夏普</th><th>年化收益</th><th>最大回撤</th><th>日换手</th><th>换手收益</th><th>Rank IC</th><th>覆盖率</th>';
+document.getElementById('cmpTable').innerHTML =
+  `<thead><tr>${headCols}</tr></thead><tbody>` +
+  items.map((it, i) => {
+    const col = PALETTE[i % PALETTE.length];
+    const m = it.is || {}, v = it.validation || {};
+    const shCls = m.sharpe === bestIS.sharpe ? 'best' : '';
+    const rCls = m.return === bestIS.ret ? 'best' : signCls(m.return);
+    const icCls = m.ic === bestIS.ic ? 'best' : '';
+    const tail = showVal
+      ? `<td class="${signCls(v.sharpe)}">${fmtNum(v.sharpe, 2)}</td><td class="${signCls(v.return)}">${fmtPct(v.return, 1)}</td>`
+      : `<td>${fmtPctAbs(m.coverage, 1)}</td>`;
+    return `<tr>
+      <td>
+        <div class="fname"><span class="swatch" style="background:${col}"></span><span>${shortName(it, i)} · ${esc(it.name)}</span></div>
+        <div class="fexpr">${esc(it.source)}</div>
+        <div class="fset">${esc(it.settings_label)}</div>
+      </td>
+      <td class="${shCls}">${fmtNum(m.sharpe, 2)}</td>
+      <td class="${rCls}">${fmtPct(m.return, 1)}</td>
+      <td>${fmtPctAbs(m.maxdrawdown, 1)}</td>
+      <td>${fmtPctAbs(m.turnover, 1)}</td>
+      <td>${fmtBp(m.margin)}</td>
+      <td class="${icCls}">${fmtPct(m.ic, 2)}</td>
+      ${tail}
+    </tr>`;
+  }).join('') +
+  `<tr class="blend-row">
+    <td><div class="fname"><span class="swatch" style="background:#16181d"></span><span>等权组合 (${items.length} 因子)</span></div></td>
+    <td>${fmtNum(B.sharpe, 2)}</td>
+    <td class="${signCls(B.return)}">${fmtPct(B.return, 1)}</td>
+    <td>${fmtPctAbs(B.maxdrawdown, 1)}</td>
+    <td>—</td><td>—</td><td>—</td>
+    ${showVal ? `<td>${fmtNum(B.val_sharpe, 2)}</td><td class="${signCls(B.val_return)}">${fmtPct(B.val_return, 1)}</td>` : '<td>—</td>'}
+  </tr></tbody>`;
+
+// Legend & toggles
+function renderControls(){
+  const tw = document.getElementById('curveToggles');
+  tw.innerHTML = `<button class="${state.showBlend?'on':''}">等权组合</button>`;
+  tw.querySelector('button').onclick = () => { state.showBlend = !state.showBlend; renderControls(); drawCurve(); };
+
+  const lb = document.getElementById('legendBar');
+  const btns = items.map((it, i) => {
+    const col = PALETTE[i % PALETTE.length];
+    const cls = state.focusId === it.id ? 'active' : (state.focusId ? 'dim' : '');
+    return `<button class="leg-btn ${cls}" data-id="${esc(it.id)}"><i style="background:${col}"></i>${shortName(it, i)} ${esc(it.name)}</button>`;
+  });
+  if (state.showBlend) btns.push(`<button class="leg-btn ${state.focusId==='__blend__'?'active':(state.focusId?'dim':'')}" data-id="__blend__"><i class="dash"></i>等权组合</button>`);
+  lb.innerHTML = btns.join('');
+  lb.querySelectorAll('button').forEach(b => b.onclick = () => {
+    state.focusId = state.focusId === b.dataset.id ? null : b.dataset.id;
+    renderControls();
+    drawCurve();
+  });
+}
+
+function niceTicks(lo, hi, count=5){
+  if (!isFinite(lo) || !isFinite(hi)) return [0];
+  if (lo === hi) { lo -= 0.05; hi += 0.05; }
+  const span = hi - lo;
+  const raw = span / Math.max(2, count - 1);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+  const start = Math.floor(lo / step) * step;
+  const end = Math.ceil(hi / step) * step;
+  const out = [];
+  for (let v = start; v <= end + step * 1e-6; v += step) out.push(Number(v.toFixed(8)));
+  return out;
+}
+
+function drawCurve(){
+  const svg = document.getElementById('curveSvg');
+  svg.innerHTML = '';
+  const dates = D.dates || [];
+  if (!dates.length) return;
+  const W = Math.max(460, svg.parentElement.clientWidth || 760);
+  const H = 340, M = { l: 54, r: 16, t: 12, b: 26 };
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const pw = W - M.l - M.r, ph = H - M.t - M.b;
+  const n = dates.length;
+  const X = i => M.l + (n === 1 ? pw / 2 : (i / (n - 1)) * pw);
+
+  const series = items.map((it, i) => ({
+    id: it.id, name: `${shortName(it, i)} ${it.name}`, data: (D.curves && D.curves[it.id]) || [],
+    color: PALETTE[i % PALETTE.length], lw: 1.75, dash: '',
+  }));
+  if (state.showBlend && D.curves && D.curves.__blend__) {
+    series.push({ id: '__blend__', name: '等权组合', data: D.curves.__blend__, color: '#16181d', lw: 2.2, dash: '5 3' });
+  }
+
+  let yMin = 0, yMax = 0;
+  for (const s of series) for (const v of s.data) if (v != null && isFinite(v)) { if (v < yMin) yMin = v; if (v > yMax) yMax = v; }
+  const pad = Math.max(0.02, (yMax - yMin) * 0.08);
+  const ticks = niceTicks(yMin - pad, yMax + pad, 6);
+  const lo = ticks[0], hi = ticks[ticks.length - 1];
+  const Y = v => M.t + ph - ((v - lo) / (hi - lo || 1)) * ph;
+
+  const split = D.split_index;
+  if (split != null && split > 0 && split < n) {
+    const sx = X(split);
+    el('rect', { x: sx, y: M.t, width: Math.max(0, M.l + pw - sx), height: ph, fill: '#f6f7fa' }, svg);
+    el('line', { x1: sx, x2: sx, y1: M.t, y2: M.t + ph, stroke: '#d6d9e0', 'stroke-dasharray': '3 3' }, svg);
+    const lbl = el('text', { x: Math.min(M.l + pw - 6, sx + 6), y: M.t + 14, fill: '#7d8490', 'font-size': 11 }, svg);
+    lbl.textContent = '验证期';
+  }
+
+  for (const t of ticks) {
+    const y = Y(t);
+    el('line', { x1: M.l, x2: M.l + pw, y1: y, y2: y, stroke: t === 0 ? '#d2d6de' : '#f0f1f4' }, svg);
+    const tx = el('text', { x: M.l - 8, y: y + 4, 'text-anchor': 'end', fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = (t * 100).toFixed(0) + '%';
+  }
+
+  for (const s of series) {
+    let d = '';
+    for (let i = 0; i < n; i++) {
+      const v = s.data[i];
+      if (v == null || !isFinite(v)) continue;
+      d += (d ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v).toFixed(1);
+    }
+    const dimmed = state.focusId && state.focusId !== s.id;
+    const attrs = {
+      d, fill: 'none', stroke: s.color,
+      'stroke-width': state.focusId === s.id ? s.lw + 0.8 : s.lw,
+      opacity: dimmed ? 0.18 : 1,
+      'stroke-linejoin': 'round',
+    };
+    if (s.dash) attrs['stroke-dasharray'] = s.dash;
+    el('path', attrs, svg);
+  }
+
+  const step = Math.max(1, Math.floor(n / 6));
+  const xIdx = [];
+  for (let i = 0; i < n; i += step) xIdx.push(i);
+  if (xIdx[xIdx.length - 1] < n - Math.max(2, step * 0.4)) xIdx.push(n - 1);
+  for (const i of xIdx) {
+    const anchor = i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle');
+    const tx = el('text', { x: X(i), y: H - 6, 'text-anchor': anchor, fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = dates[i].slice(0, 7);
+  }
+
+  const vline = el('line', { y1: M.t, y2: M.t + ph, stroke: '#9aa0ac', 'stroke-width': 1, 'stroke-dasharray': '2 2', visibility: 'hidden' }, svg);
+  const hit = el('rect', { x: M.l, y: M.t, width: pw, height: ph, fill: 'transparent' }, svg);
+  hit.addEventListener('mousemove', e => {
+    const rect = svg.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / rect.width) * W;
+    const idx = Math.max(0, Math.min(n - 1, Math.round(((px - M.l) / pw) * (n - 1))));
+    const cx = X(idx);
+    vline.setAttribute('x1', cx); vline.setAttribute('x2', cx); vline.setAttribute('visibility', 'visible');
+    const rows = series
+      .map(s => [s.name, s.data[idx]])
+      .sort((a, b) => (b[1] ?? -Infinity) - (a[1] ?? -Infinity))
+      .map(([name, val]) => [name, fmtPct(val, 2), signCls(val)]);
+    showTip(e, dates[idx], rows);
+  });
+  hit.addEventListener('mouseleave', () => { vline.setAttribute('visibility', 'hidden'); hideTip(); });
+}
+
+document.getElementById('foot').innerHTML =
+  `<p>研究口径说明：各因子曲线为未扣成本的日多空收益简单累加，等权组合为各因子当日有效收益的等权均值；相关性仅使用样本内重叠交易日计算。生成时间：${esc(D.meta.generated_at)}。</p>`;
+
+renderControls();
+drawCurve();
+let resizeTimer = null;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(drawCurve, 120); });
+})();
+</script>
+</body>
+</html>

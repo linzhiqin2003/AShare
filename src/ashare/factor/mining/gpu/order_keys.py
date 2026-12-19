@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 
 import numpy as np
@@ -123,6 +124,26 @@ def _ratio(node):
         return None
     q = delta.args[0]
     return q if q.op == "divide" else None
+
+
+_MASK_OPS = frozenset({"eq", "ne", "lt", "le", "gt", "ge", "and_", "or_", "not_"})
+
+
+def _is_nan_const(node):
+    return node.op == "constant" and math.isnan(float(dict(node.params)["value"]))
+
+
+def _unmask(node):
+    """剥离 keep_where (x / bool_mask) 或单边 NaN 的 where；有效掩码已由 values 的 isfinite 保留。"""
+    while True:
+        if node.op == "divide" and node.args[1].op in _MASK_OPS:
+            node = node.args[0]
+        elif node.op == "where" and _is_nan_const(node.args[2]):
+            node = node.args[1]
+        elif node.op == "where" and _is_nan_const(node.args[1]):
+            node = node.args[2]
+        else:
+            return node
 
 
 def _eligible(node, depth=0):
@@ -382,7 +403,7 @@ class OrderKeys:
                 mx.isfinite(values, stream=s), cond.astype(mx.float32), np.nan, stream=s
             )
         if node.op in ("gpu_cs_pct_rank", "cs_rank"):
-            src = _ratio(x) or x
+            src = _ratio(x) or _unmask(x)
             if _eligible(src):
                 return self.rank(
                     self.bits(src),

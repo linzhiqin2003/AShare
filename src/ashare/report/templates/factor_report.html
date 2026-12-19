@@ -1,0 +1,711 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__FACTOR_TITLE__</title>
+<style>
+:root{
+  --ink:#16181d; --ink2:#4a505c; --ink3:#7d8490; --ink4:#a9aeb7;
+  --line:#e9ebef; --line2:#f2f3f5; --bg:#ffffff; --tint:#f6f7f9;
+  --strat:#3b4bd8; --strat-pale:#eef0fd;
+  --alt:#cf713d; --alt-pale:#fdf3ed;
+  --bench:#9da2ab;
+  --up:#d1373f; --down:#13914a;
+  --warn:#b45309; --warn-bg:#fffbeb; --warn-line:#fde68a;
+  --info:#1d4ed8; --info-bg:#eff6ff; --info-line:#bfdbfe;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC","Source Han Sans SC",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink)}
+body{font-family:var(--font);font-size:13px;line-height:1.5;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.up{color:var(--up)} .down{color:var(--down)} .muted{color:var(--ink3)}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+svg text{font-family:var(--font)}
+
+.top{display:flex;align-items:flex-end;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;
+  padding:22px 32px 16px;border-bottom:1px solid var(--line)}
+.top-left{min-width:0;flex:1 1 420px}
+.top h1{margin:0;font-size:20px;font-weight:650;letter-spacing:-.015em;line-height:1.25}
+.expr-line{margin-top:6px;font-family:var(--mono);font-size:12px;color:var(--ink2);
+  background:var(--tint);border:1px solid var(--line);border-radius:6px;padding:5px 10px;
+  display:inline-block;max-width:100%;overflow-x:auto;white-space:nowrap;vertical-align:top}
+.meta-row{margin-top:7px;display:flex;flex-wrap:wrap;gap:6px 16px;color:var(--ink3);font-size:12px}
+.meta-row b{font-weight:500;color:var(--ink2)}
+.top-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.seg{display:inline-flex;gap:2px;background:var(--tint);padding:2px;border-radius:7px;border:1px solid var(--line)}
+.seg button{height:26px;padding:0 10px;border-radius:5px;color:var(--ink2);font-size:12px;transition:background .15s,color .15s}
+.seg button:hover{color:var(--ink)}
+.seg button.on{background:#fff;color:var(--strat);font-weight:600;box-shadow:0 1px 2px rgba(20,24,40,.06)}
+
+.alerts{padding:12px 32px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+.alerts:empty{display:none}
+.alert-item{display:flex;align-items:flex-start;gap:8px;padding:7px 11px;border-radius:7px;font-size:12px;line-height:1.45;border:1px solid var(--line)}
+.alert-item.warn{background:var(--warn-bg);border-color:var(--warn-line);color:#78350f}
+.alert-item.info{background:var(--info-bg);border-color:var(--info-line);color:#1e3a8a}
+.alert-item svg{flex:0 0 14px;margin-top:2px}
+.alert-item strong{font-weight:600;margin-right:6px}
+
+.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;padding:0 0 0 32px}
+.leftcol{min-width:0;border-right:1px solid var(--line);padding-right:28px}
+.side{padding:18px 32px 24px 26px;min-width:0}
+
+.chart-sec{padding:18px 0 20px;border-bottom:1px solid var(--line)}
+.chart-sec:last-child{border-bottom:0}
+.sh{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap}
+.sh h2{margin:0;font-size:14px;font-weight:650;white-space:nowrap}
+.sh-right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.legend{display:inline-flex;align-items:center;gap:12px;color:var(--ink3);font-size:12px;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.legend i{display:inline-block;width:12px;height:2.5px;border-radius:1px}
+.legend i.sq{width:9px;height:9px;border-radius:2px}
+.legend i.dash{height:0;border-top:2px dashed var(--alt)}
+.toggles{display:inline-flex;gap:4px}
+.toggles button{height:24px;padding:0 9px;border-radius:5px;border:1px solid var(--line);color:var(--ink2);font-size:12px;transition:all .15s}
+.toggles button:hover{background:var(--tint)}
+.toggles button.on{background:var(--strat-pale);border-color:var(--strat);color:var(--strat);font-weight:600}
+
+.svg-wrap{position:relative;width:100%}
+.svg-wrap svg{display:block;width:100%;user-select:none;-webkit-user-select:none}
+
+.sec{padding-bottom:20px;margin-bottom:20px;border-bottom:1px solid var(--line)}
+.sec:last-child{border-bottom:0;margin-bottom:0}
+.hero-pair{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px}
+.hero-col .lab{font-size:12px;color:var(--ink3)}
+.hero-col .big{font-size:30px;font-weight:650;letter-spacing:-.02em;line-height:1.15;margin-top:2px}
+.hero-col .sub{font-size:12px;color:var(--ink2);margin-top:2px}
+
+table.kv{width:100%;border-collapse:collapse}
+table.kv th{font-weight:500;color:var(--ink3);font-size:12px;text-align:right;padding:0 0 6px 8px;white-space:nowrap}
+table.kv th:first-child{text-align:left;padding-left:0}
+table.kv td{padding:5px 0 5px 8px;text-align:right;border-top:1px solid var(--line2);white-space:nowrap}
+table.kv td:first-child{text-align:left;padding-left:0;color:var(--ink2)}
+table.kv td.s{font-weight:600}
+table.kv tr.gap td{border-top:1px solid var(--line)}
+
+.sub-row{display:flex;align-items:center;justify-content:space-between;padding:5px 0;border-top:1px solid var(--line2);font-size:12px}
+.sub-row:first-child{border-top:0}
+.sub-name{font-weight:500;color:var(--ink2);min-width:68px}
+.sub-bar-wrap{flex:1;margin:0 10px;height:6px;background:var(--line2);border-radius:3px;overflow:hidden;position:relative}
+.sub-bar{height:100%;border-radius:3px;background:var(--strat)}
+.sub-bar.neg{background:var(--down)}
+.sub-val{font-weight:600;min-width:44px;text-align:right}
+
+.exp-row{display:grid;grid-template-columns:64px minmax(0,1fr) 48px;align-items:center;gap:8px;padding:4px 0;font-size:12px}
+.exp-name{color:var(--ink2)}
+.exp-track{position:relative;height:14px}
+.exp-axis{position:absolute;left:50%;top:0;bottom:0;width:1px;background:#cfd3da}
+.exp-fill{position:absolute;top:3px;height:8px;border-radius:2px}
+.exp-val{text-align:right;font-weight:500;color:var(--ink)}
+
+.layer2{border-top:1px solid var(--line);padding:22px 32px 12px}
+.scrollx{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table.yr{border-collapse:collapse;width:100%;min-width:640px}
+table.yr th{font-weight:500;color:var(--ink3);font-size:12px;text-align:right;padding:0 0 7px 8px;white-space:nowrap}
+table.yr th:first-child,table.yr th:nth-child(2){text-align:left;padding-left:0}
+table.yr td{padding:5px 0 5px 8px;text-align:right;border-top:1px solid var(--line2);white-space:nowrap}
+table.yr td:first-child{text-align:left;padding-left:0;font-weight:600;color:var(--ink);width:64px}
+table.yr td:nth-child(2){text-align:left;padding-left:0;color:var(--ink3);font-size:12px;width:62px}
+table.yr tr.val-row{background:#fafbfd}
+table.yr td.barcell{width:28%;padding:5px 8px 5px 14px}
+.bp{position:relative;height:14px}
+.bp em{position:absolute;top:-2px;bottom:-2px;width:1px;background:#cfd3da}
+.bp i{position:absolute;top:3px;height:8px;border-radius:2px}
+
+.tip{position:fixed;pointer-events:none;background:#fff;border:1px solid var(--line);
+  box-shadow:0 6px 20px rgba(20,24,40,.10);border-radius:8px;padding:8px 11px;font-size:12px;
+  z-index:20;display:none;min-width:168px;max-width:260px}
+.tip .t{font-weight:650;margin-bottom:4px;color:var(--ink)}
+.tip .row{display:flex;justify-content:space-between;gap:14px;color:var(--ink2);line-height:1.5}
+.tip .row b{font-weight:600;color:var(--ink)}
+
+.foot{padding:14px 32px 26px;color:var(--ink3);font-size:12px;border-top:1px solid var(--line);margin-top:18px;line-height:1.65}
+.foot p{margin:0}
+
+@media (max-width:1160px){
+  .main{grid-template-columns:minmax(0,1fr) 292px;padding:0 0 0 22px}
+  .leftcol{padding-right:20px}
+  .side{padding:16px 22px 22px 20px}
+  .top,.alerts,.layer2,.foot{padding-left:22px;padding-right:22px}
+}
+@media (max-width:860px){
+  .main{grid-template-columns:minmax(0,1fr);padding:0 18px}
+  .leftcol{border-right:0;padding-right:0}
+  .side{padding:18px 0 8px;border-top:1px solid var(--line)}
+  .top,.alerts,.layer2,.foot{padding-left:18px;padding-right:18px}
+}
+@media (max-width:520px){
+  .top h1{font-size:17px}
+  .hero-col .big{font-size:24px}
+}
+@media print{
+  .toggles,.tip{display:none!important}
+  .main{grid-template-columns:1fr;padding:0}
+  .leftcol{border:0;padding:0}
+  .top,.alerts,.layer2,.foot{padding-left:0;padding-right:0}
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-left">
+    <h1 id="title"></h1>
+    <div class="expr-line" id="exprLine"></div>
+    <div class="meta-row" id="metaRow"></div>
+  </div>
+  <div class="top-actions" id="topActions"></div>
+</header>
+
+<section class="alerts" id="alerts"></section>
+
+<div class="main">
+  <div class="leftcol">
+    <section class="chart-sec">
+      <div class="sh">
+        <h2>多空累计收益与回撤</h2>
+        <div class="sh-right">
+          <div class="legend" id="curveLegend"></div>
+          <div class="toggles" id="curveToggles"></div>
+        </div>
+      </div>
+      <div class="svg-wrap"><svg id="curveSvg"></svg></div>
+    </section>
+
+    <section class="chart-sec">
+      <div class="sh">
+        <h2>十分组年化收益</h2>
+        <div class="sh-right">
+          <div class="legend">
+            <span><i class="sq" style="background:var(--strat)"></i>样本内</span>
+            <span><i class="sq" style="background:var(--alt)"></i>验证期</span>
+          </div>
+        </div>
+      </div>
+      <div class="svg-wrap"><svg id="decileSvg"></svg></div>
+    </section>
+
+    <section class="chart-sec">
+      <div class="sh">
+        <h2>截面 Rank IC 与 20 日滚动均值</h2>
+        <div class="sh-right">
+          <div class="legend" id="icLegend"></div>
+          <div class="toggles" id="icToggles"></div>
+        </div>
+      </div>
+      <div class="svg-wrap"><svg id="icSvg"></svg></div>
+    </section>
+  </div>
+
+  <aside class="side">
+    <section class="sec">
+      <div class="sh"><h2>核心表现</h2><span class="muted" id="modeBadge"></span></div>
+      <div class="hero-pair" id="heroPair"></div>
+      <table class="kv" id="kvTable"></table>
+    </section>
+
+    <section class="sec" id="subSec">
+      <div class="sh"><h2>嵌套股票池（样本内）</h2><span class="muted">夏普比率</span></div>
+      <div id="subList"></div>
+    </section>
+
+    <section class="sec" id="expSec">
+      <div class="sh"><h2>风格暴露（样本内均值）</h2></div>
+      <div id="expList"></div>
+    </section>
+  </aside>
+</div>
+
+<section class="layer2">
+  <div class="sh"><h2>分年度明细</h2><span class="muted">含样本内与验证期，不含留出测试期</span></div>
+  <div class="scrollx"><table class="yr" id="yrTable"></table></div>
+</section>
+
+<footer class="foot" id="foot"></footer>
+<div class="tip" id="tip"></div>
+
+<script type="application/json" id="report-data">__FACTOR_DATA__</script>
+<script>
+(function(){
+const D = JSON.parse(document.getElementById('report-data').textContent);
+const NS = 'http://www.w3.org/2000/svg';
+const tip = document.getElementById('tip');
+const state = { showG1: false, showBench: Boolean(D.curves.benchmark), showCompare: Boolean(D.curves.compare), showCumIC: true };
+
+const fmtPct = (v, d=2) => (v == null || !isFinite(v)) ? '—' : ((v > 0 ? '+' : '') + (v * 100).toFixed(d) + '%');
+const fmtPctAbs = (v, d=1) => (v == null || !isFinite(v)) ? '—' : ((v * 100).toFixed(d) + '%');
+const fmtNum = (v, d=2) => (v == null || !isFinite(v)) ? '—' : Number(v).toFixed(d);
+const fmtBp = (v) => (v == null || !isFinite(v)) ? '—' : (Number(v).toFixed(1) + ' bp');
+const signCls = (v) => (v == null || !isFinite(v) || v === 0) ? '' : (v > 0 ? 'up' : 'down');
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function el(tag, attrs, parent){
+  const n = document.createElementNS(NS, tag);
+  if (attrs) for (const [k,v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+  if (parent) parent.appendChild(n);
+  return n;
+}
+function showTip(evt, title, rows){
+  tip.innerHTML = `<div class="t">${esc(title)}</div>` + rows.map(([k,v,c]) =>
+    `<div class="row"><span>${esc(k)}</span><b class="${c||''}">${esc(v)}</b></div>`).join('');
+  tip.style.display = 'block';
+  const r = tip.getBoundingClientRect();
+  let x = evt.clientX + 14, y = evt.clientY - 12;
+  if (x + r.width > window.innerWidth - 10) x = evt.clientX - r.width - 14;
+  if (y + r.height > window.innerHeight - 10) y = window.innerHeight - r.height - 10;
+  if (y < 8) y = 8;
+  tip.style.left = x + 'px';
+  tip.style.top = y + 'px';
+}
+function hideTip(){ tip.style.display = 'none'; }
+
+// Header
+document.getElementById('title').textContent = D.meta.title;
+document.getElementById('exprLine').textContent = D.meta.expression;
+const s = D.meta.settings;
+document.getElementById('metaRow').innerHTML = [
+  ['股票池', s.universe],
+  ['中性化', s.neutralize_label],
+  ['调仓', s.rebalance + ' 日'],
+  ['成交价', s.trade_at_label],
+  ['样本内', D.meta.is_range || '—'],
+  ['验证期', D.meta.val_range || '—'],
+].map(([k,v]) => `<span>${esc(k)} <b>${esc(v)}</b></span>`).join('');
+document.getElementById('modeBadge').textContent = s.mode_label;
+
+// Alerts
+const alertsEl = document.getElementById('alerts');
+const warnSvg = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><path d="M8 6.3v3.3M8 11.4h.01"/></svg>';
+const infoSvg = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 4.8h.01"/></svg>';
+alertsEl.innerHTML = (D.alerts || []).map(a =>
+  `<div class="alert-item ${a.level === 'warn' ? 'warn' : 'info'}">${a.level === 'warn' ? warnSvg : infoSvg}<div><strong>${esc(a.title)}</strong>${esc(a.detail)}</div></div>`
+).join('');
+
+// Side hero & KV
+const mIS = D.metrics.is || {}, mVA = D.metrics.validation || {};
+document.getElementById('heroPair').innerHTML = `
+  <div class="hero-col">
+    <div class="lab">样本内夏普</div>
+    <div class="big ${signCls(mIS.sharpe)}">${fmtNum(mIS.sharpe, 2)}</div>
+    <div class="sub">年化 ${fmtPct(mIS.return, 1)}</div>
+  </div>
+  <div class="hero-col">
+    <div class="lab">验证期夏普</div>
+    <div class="big ${signCls(mVA.sharpe)}">${fmtNum(mVA.sharpe, 2)}</div>
+    <div class="sub">年化 ${fmtPct(mVA.return, 1)}</div>
+  </div>`;
+
+const kvRows = [
+  ['年化收益', fmtPct(mIS.return, 2), fmtPct(mVA.return, 2), signCls(mIS.return), signCls(mVA.return)],
+  ['夏普比率', fmtNum(mIS.sharpe, 2), fmtNum(mVA.sharpe, 2), '', ''],
+  ['最大回撤', fmtPctAbs(mIS.maxdrawdown, 1), fmtPctAbs(mVA.maxdrawdown, 1), '', ''],
+  ['单边日换手', fmtPctAbs(mIS.turnover, 1), fmtPctAbs(mVA.turnover, 1), '', ''],
+  ['单次换手收益', fmtBp(mIS.margin), fmtBp(mVA.margin), '', ''],
+  ['适配度 (Fitness)', fmtNum(mIS.fitness, 2), fmtNum(mVA.fitness, 2), '', '', true],
+  ['t 统计量', fmtNum(mIS.t, 2), fmtNum(mVA.t, 2), '', ''],
+  ['Rank IC 均值', fmtPct(mIS.ic, 2), fmtPct(mVA.ic, 2), signCls(mIS.ic), signCls(mVA.ic)],
+  ['ICIR（年化）', fmtNum(mIS.icir, 2), fmtNum(mVA.icir, 2), '', ''],
+  ['G1 多头年化', fmtPct(mIS.g1_return, 2), fmtPct(mVA.g1_return, 2), signCls(mIS.g1_return), signCls(mVA.g1_return), true],
+  ['池内覆盖率', fmtPctAbs(mIS.coverage, 1), fmtPctAbs(mVA.coverage, 1), '', ''],
+  ['正收益年份', mIS.total_years ? `${mIS.pos_years}/${mIS.total_years}` : '—', mVA.total_years ? `${mVA.pos_years}/${mVA.total_years}` : '—', '', ''],
+];
+document.getElementById('kvTable').innerHTML =
+  `<thead><tr><th>指标</th><th>样本内</th><th>验证期</th></tr></thead><tbody>` +
+  kvRows.map(([k,a,b,ca,cb,gap]) => `<tr class="${gap?'gap':''}"><td>${k}</td><td class="s ${ca}">${a}</td><td class="${cb}">${b}</td></tr>`).join('') +
+  `</tbody>`;
+
+// Sub-universes
+const subs = D.subs || [];
+if (!subs.length) {
+  document.getElementById('subSec').style.display = 'none';
+} else {
+  const maxAbs = Math.max(1, ...subs.map(r => Math.abs(r.sharpe || 0)));
+  document.getElementById('subList').innerHTML = subs.map(r => {
+    const v = r.sharpe;
+    const pct = v == null ? 0 : Math.min(100, Math.abs(v) / maxAbs * 100);
+    return `<div class="sub-row"><span class="sub-name">${esc(r.universe)}</span>
+      <div class="sub-bar-wrap"><div class="sub-bar ${v < 0 ? 'neg' : ''}" style="width:${pct.toFixed(1)}%"></div></div>
+      <span class="sub-val ${signCls(v)}">${fmtNum(v, 2)}</span></div>`;
+  }).join('');
+}
+
+// Style exposures
+const exps = D.exposure || [];
+if (!exps.length) {
+  document.getElementById('expSec').style.display = 'none';
+} else {
+  const maxE = Math.max(0.25, ...exps.map(r => Math.abs(r.value || 0)));
+  document.getElementById('expList').innerHTML = exps.map(r => {
+    const v = r.value || 0;
+    const w = Math.min(50, Math.abs(v) / maxE * 50);
+    const left = v >= 0 ? 50 : (50 - w);
+    const col = v >= 0 ? 'var(--strat)' : 'var(--alt)';
+    return `<div class="exp-row"><span class="exp-name">${esc(r.label)}</span>
+      <div class="exp-track"><div class="exp-axis"></div><div class="exp-fill" style="left:${left.toFixed(1)}%;width:${w.toFixed(1)}%;background:${col}"></div></div>
+      <span class="exp-val">${(v>=0?'+':'')+v.toFixed(2)}</span></div>`;
+  }).join('');
+}
+
+// Curve toggles
+function renderCurveControls(){
+  const leg = [`<span><i style="background:var(--strat)"></i>多空累计</span>`];
+  if (state.showCompare && D.curves.compare) leg.push(`<span><i class="dash"></i>${esc(D.curves.compare.label)}</span>`);
+  if (state.showG1) leg.push(`<span><i style="background:#0f766e"></i>G1 多头</span>`);
+  if (state.showBench && D.curves.benchmark) leg.push(`<span><i style="background:var(--bench)"></i>${esc(D.meta.benchmark_name || '基准')}</span>`);
+  document.getElementById('curveLegend').innerHTML = leg.join('');
+
+  const btns = [];
+  if (D.curves.compare) btns.push(['showCompare', D.curves.compare.label]);
+  btns.push(['showG1', 'G1 多头']);
+  if (D.curves.benchmark) btns.push(['showBench', D.meta.benchmark_name || '基准']);
+  const wrap = document.getElementById('curveToggles');
+  wrap.innerHTML = btns.map(([k,l]) => `<button data-k="${k}" class="${state[k]?'on':''}">${esc(l)}</button>`).join('');
+  wrap.querySelectorAll('button').forEach(b => b.onclick = () => {
+    state[b.dataset.k] = !state[b.dataset.k];
+    renderCurveControls();
+    drawCurve();
+  });
+}
+
+function niceTicks(lo, hi, count=5){
+  if (!isFinite(lo) || !isFinite(hi)) return [0];
+  if (lo === hi) { lo -= 0.05; hi += 0.05; }
+  const span = hi - lo;
+  const raw = span / Math.max(2, count - 1);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+  const start = Math.floor(lo / step) * step;
+  const end = Math.ceil(hi / step) * step;
+  const out = [];
+  for (let v = start; v <= end + step * 1e-6; v += step) out.push(Number(v.toFixed(8)));
+  return out;
+}
+
+// 1. Cumulative Return + Drawdown chart
+function drawCurve(){
+  const svg = document.getElementById('curveSvg');
+  svg.innerHTML = '';
+  const dates = D.curves.dates || [];
+  const ls = D.curves.long_short || [];
+  const dd = D.curves.drawdown || [];
+  if (!dates.length) return;
+  const W = Math.max(460, svg.parentElement.clientWidth || 760);
+  const H1 = 236, H2 = 76, GAP = 16;
+  const M = { l: 54, r: 16, t: 10, b: 24 };
+  const H = M.t + H1 + GAP + H2 + M.b;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const pw = W - M.l - M.r;
+  const n = dates.length;
+  const X = i => M.l + (n === 1 ? pw / 2 : (i / (n - 1)) * pw);
+
+  const series = [{ key: 'ls', name: '多空累计', data: ls, color: '#3b4bd8', lw: 2, dash: '' }];
+  if (state.showCompare && D.curves.compare) series.push({ key: 'cmp', name: D.curves.compare.label, data: D.curves.compare.long_short, color: '#cf713d', lw: 1.6, dash: '5 3' });
+  if (state.showG1 && D.curves.g1) series.push({ key: 'g1', name: 'G1 多头', data: D.curves.g1, color: '#0f766e', lw: 1.4, dash: '' });
+  if (state.showBench && D.curves.benchmark) series.push({ key: 'bm', name: D.meta.benchmark_name || '基准', data: D.curves.benchmark, color: '#9da2ab', lw: 1.25, dash: '' });
+
+  let yMin = 0, yMax = 0;
+  for (const s of series) for (const v of s.data) if (v != null && isFinite(v)) { if (v < yMin) yMin = v; if (v > yMax) yMax = v; }
+  const pad = Math.max(0.02, (yMax - yMin) * 0.08);
+  const ticks = niceTicks(yMin - pad, yMax + pad, 5);
+  const lo = ticks[0], hi = ticks[ticks.length - 1];
+  const Y1 = v => M.t + H1 - ((v - lo) / (hi - lo || 1)) * H1;
+
+  // Validation shade
+  const split = D.curves.split_index;
+  if (split != null && split > 0 && split < n) {
+    const sx = X(split);
+    el('rect', { x: sx, y: M.t, width: Math.max(0, M.l + pw - sx), height: H1 + GAP + H2, fill: '#f6f7fa' }, svg);
+    el('line', { x1: sx, x2: sx, y1: M.t, y2: M.t + H1 + GAP + H2, stroke: '#d6d9e0', 'stroke-dasharray': '3 3' }, svg);
+    const lbl = el('text', { x: Math.min(M.l + pw - 6, sx + 6), y: M.t + 14, fill: '#7d8490', 'font-size': 11 }, svg);
+    lbl.textContent = '验证期';
+  }
+
+  // Grid & Y1 ticks
+  for (const t of ticks) {
+    const y = Y1(t);
+    el('line', { x1: M.l, x2: M.l + pw, y1: y, y2: y, stroke: t === 0 ? '#d8dbe2' : '#f0f1f4' }, svg);
+    const tx = el('text', { x: M.l - 8, y: y + 4, 'text-anchor': 'end', fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = (t * 100).toFixed(0) + '%';
+  }
+
+  // Lines
+  for (const s of series) {
+    let d = '';
+    for (let i = 0; i < n; i++) {
+      const v = s.data[i];
+      if (v == null || !isFinite(v)) continue;
+      d += (d ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y1(v).toFixed(1);
+    }
+    const attrs = { d, fill: 'none', stroke: s.color, 'stroke-width': s.lw, 'stroke-linejoin': 'round' };
+    if (s.dash) attrs['stroke-dasharray'] = s.dash;
+    el('path', attrs, svg);
+  }
+
+  // Drawdown sub-panel
+  const top2 = M.t + H1 + GAP;
+  let ddMin = 0;
+  for (const v of dd) if (v != null && isFinite(v) && v < ddMin) ddMin = v;
+  const ddLo = Math.min(-0.02, ddMin * 1.15);
+  const Y2 = v => top2 + ((0 - v) / (0 - ddLo || 1)) * H2;
+  el('line', { x1: M.l, x2: M.l + pw, y1: top2, y2: top2, stroke: '#e5e7ec' }, svg);
+  el('line', { x1: M.l, x2: M.l + pw, y1: top2 + H2, y2: top2 + H2, stroke: '#e5e7ec' }, svg);
+  const ddLbl = el('text', { x: M.l - 8, y: top2 + 10, 'text-anchor': 'end', fill: '#7d8490', 'font-size': 10.5 }, svg);
+  ddLbl.textContent = '回撤';
+  const ddBot = el('text', { x: M.l - 8, y: top2 + H2, 'text-anchor': 'end', fill: '#7d8490', 'font-size': 10.5 }, svg);
+  ddBot.textContent = (ddLo * 100).toFixed(0) + '%';
+
+  let area = `M${X(0).toFixed(1)},${top2.toFixed(1)}`;
+  let line = '';
+  for (let i = 0; i < n; i++) {
+    const v = dd[i] == null ? 0 : dd[i];
+    const x = X(i).toFixed(1), y = Y2(v).toFixed(1);
+    area += `L${x},${y}`;
+    line += (i ? 'L' : 'M') + `${x},${y}`;
+  }
+  area += `L${X(n-1).toFixed(1)},${top2.toFixed(1)}Z`;
+  el('path', { d: area, fill: 'rgba(209,55,63,0.12)' }, svg);
+  el('path', { d: line, fill: 'none', stroke: '#d1373f', 'stroke-width': 1.2 }, svg);
+
+  // X ticks
+  const step = Math.max(1, Math.floor(n / 6));
+  const xIdx = [];
+  for (let i = 0; i < n; i += step) xIdx.push(i);
+  if (xIdx[xIdx.length - 1] < n - Math.max(2, step * 0.4)) xIdx.push(n - 1);
+  for (const i of xIdx) {
+    const anchor = i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle');
+    const tx = el('text', { x: X(i), y: H - 6, 'text-anchor': anchor, fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = dates[i].slice(0, 7);
+  }
+
+  // Hover crosshair
+  const vline = el('line', { y1: M.t, y2: top2 + H2, stroke: '#9aa0ac', 'stroke-width': 1, 'stroke-dasharray': '2 2', visibility: 'hidden' }, svg);
+  const dot = el('circle', { r: 3.5, fill: '#3b4bd8', stroke: '#fff', 'stroke-width': 1.5, visibility: 'hidden' }, svg);
+  const hit = el('rect', { x: M.l, y: M.t, width: pw, height: H1 + GAP + H2, fill: 'transparent' }, svg);
+  hit.addEventListener('mousemove', e => {
+    const rect = svg.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / rect.width) * W;
+    const idx = Math.max(0, Math.min(n - 1, Math.round(((px - M.l) / pw) * (n - 1))));
+    const cx = X(idx);
+    vline.setAttribute('x1', cx); vline.setAttribute('x2', cx); vline.setAttribute('visibility', 'visible');
+    if (ls[idx] != null) {
+      dot.setAttribute('cx', cx); dot.setAttribute('cy', Y1(ls[idx])); dot.setAttribute('visibility', 'visible');
+    }
+    const rows = series.map(s => [s.name, fmtPct(s.data[idx], 2), signCls(s.data[idx])]);
+    rows.push(['当前回撤', fmtPctAbs(dd[idx], 2), '']);
+    const tag = (split != null && idx >= split) ? ' · 验证期' : ' · 样本内';
+    showTip(e, dates[idx] + tag, rows);
+  });
+  hit.addEventListener('mouseleave', () => {
+    vline.setAttribute('visibility', 'hidden');
+    dot.setAttribute('visibility', 'hidden');
+    hideTip();
+  });
+}
+
+// 2. 10-Decile chart
+function drawDeciles(){
+  const svg = document.getElementById('decileSvg');
+  svg.innerHTML = '';
+  const isD = D.deciles.is || [], vaD = D.deciles.validation || [];
+  const k = Math.max(isD.length, vaD.length);
+  if (!k) return;
+  const W = Math.max(460, svg.parentElement.clientWidth || 760);
+  const H = 196, M = { l: 54, r: 16, t: 16, b: 26 };
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const pw = W - M.l - M.r, ph = H - M.t - M.b;
+  const vals = [...isD, ...vaD].filter(v => v != null && isFinite(v));
+  const loRaw = Math.min(0, ...vals), hiRaw = Math.max(0, ...vals);
+  const pad = Math.max(0.02, (hiRaw - loRaw) * 0.14);
+  const ticks = niceTicks(loRaw - pad, hiRaw + pad, 5);
+  const lo = ticks[0], hi = ticks[ticks.length - 1];
+  const Y = v => M.t + ph - ((v - lo) / (hi - lo || 1)) * ph;
+  const y0 = Y(0);
+
+  for (const t of ticks) {
+    const y = Y(t);
+    el('line', { x1: M.l, x2: M.l + pw, y1: y, y2: y, stroke: t === 0 ? '#c8ccd4' : '#f0f1f4' }, svg);
+    const tx = el('text', { x: M.l - 8, y: y + 4, 'text-anchor': 'end', fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = (t * 100).toFixed(0) + '%';
+  }
+  const slot = pw / k;
+  const bw = Math.min(18, slot * 0.34);
+  for (let i = 0; i < k; i++) {
+    const cx = M.l + (i + 0.5) * slot;
+    const drawBar = (val, x, col) => {
+      if (val == null || !isFinite(val)) return;
+      const y = Y(val);
+      el('rect', { x, y: Math.min(y, y0), width: bw, height: Math.max(1, Math.abs(y - y0)), rx: 2, fill: col }, svg);
+    };
+    drawBar(isD[i], cx - bw - 1.5, '#3b4bd8');
+    drawBar(vaD[i], cx + 1.5, '#cf713d');
+    const lbl = el('text', { x: cx, y: H - 7, 'text-anchor': 'middle', fill: '#4a505c', 'font-size': 11 }, svg);
+    lbl.textContent = 'G' + (i + 1);
+    const hit = el('rect', { x: M.l + i * slot, y: M.t, width: slot, height: ph, fill: 'transparent' }, svg);
+    hit.addEventListener('mousemove', e => showTip(e, `第 ${i+1} 组 (G${i+1}${i===0?' 最高':i===k-1?' 最低':''})`, [
+      ['样本内年化', fmtPct(isD[i], 2), signCls(isD[i])],
+      ['验证期年化', fmtPct(vaD[i], 2), signCls(vaD[i])],
+    ]));
+    hit.addEventListener('mouseleave', hideTip);
+  }
+}
+
+// 3. Rank IC chart (dual axis with generous margins)
+function renderICControls(){
+  const leg = [
+    `<span><i class="sq" style="background:rgba(59,75,216,.32)"></i>日度 Rank IC</span>`,
+    `<span><i style="background:#3b4bd8"></i>20日滚动</span>`,
+  ];
+  if (state.showCumIC) leg.push(`<span><i style="background:#cf713d"></i>累计 IC（右轴）</span>`);
+  document.getElementById('icLegend').innerHTML = leg.join('');
+  const wrap = document.getElementById('icToggles');
+  wrap.innerHTML = `<button class="${state.showCumIC?'on':''}">累计 IC</button>`;
+  wrap.querySelector('button').onclick = () => {
+    state.showCumIC = !state.showCumIC;
+    renderICControls();
+    drawIC();
+  };
+}
+
+function drawIC(){
+  const svg = document.getElementById('icSvg');
+  svg.innerHTML = '';
+  const dates = D.ic_series.dates || [];
+  const daily = D.ic_series.daily || [];
+  const roll = D.ic_series.rolling20 || [];
+  const cum = D.ic_series.cum || [];
+  if (!dates.length) return;
+  const W = Math.max(460, svg.parentElement.clientWidth || 760);
+  const H = 196, M = { l: 54, r: state.showCumIC ? 54 : 16, t: 12, b: 24 };
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const pw = W - M.l - M.r, ph = H - M.t - M.b;
+  const n = dates.length;
+  const X = i => M.l + (n === 1 ? pw / 2 : (i / (n - 1)) * pw);
+
+  const vals = [...daily, ...roll].filter(v => v != null && isFinite(v));
+  const maxAbs = Math.max(0.06, ...vals.map(v => Math.abs(v))) * 1.1;
+  const ticks = niceTicks(-maxAbs, maxAbs, 5);
+  const lo = ticks[0], hi = ticks[ticks.length - 1];
+  const Y = v => M.t + ph - ((v - lo) / (hi - lo || 1)) * ph;
+  const y0 = Y(0);
+
+  const split = D.curves.split_index;
+  if (split != null && split > 0 && split < n) {
+    const sx = X(split);
+    el('rect', { x: sx, y: M.t, width: Math.max(0, M.l + pw - sx), height: ph, fill: '#f6f7fa' }, svg);
+    el('line', { x1: sx, x2: sx, y1: M.t, y2: M.t + ph, stroke: '#d6d9e0', 'stroke-dasharray': '3 3' }, svg);
+  }
+  for (const t of ticks) {
+    const y = Y(t);
+    el('line', { x1: M.l, x2: M.l + pw, y1: y, y2: y, stroke: t === 0 ? '#c8ccd4' : '#f0f1f4' }, svg);
+    const tx = el('text', { x: M.l - 8, y: y + 4, 'text-anchor': 'end', fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = (t * 100).toFixed(0) + '%';
+  }
+
+  // Subsample bar drawing cleanly when n is large
+  const stride = Math.max(1, Math.floor(n / 360));
+  const bw = Math.max(1, (pw / (n / stride)) * 0.72);
+  for (let i = 0; i < n; i += stride) {
+    const v = daily[i];
+    if (v == null || !isFinite(v)) continue;
+    const y = Y(v);
+    el('rect', {
+      x: X(i) - bw / 2, y: Math.min(y, y0), width: bw, height: Math.max(0.8, Math.abs(y - y0)),
+      fill: v >= 0 ? 'rgba(59,75,216,0.28)' : 'rgba(19,145,74,0.28)',
+    }, svg);
+  }
+
+  // Rolling 20d IC
+  let rd = '';
+  for (let i = 0; i < n; i++) {
+    const v = roll[i];
+    if (v == null || !isFinite(v)) continue;
+    rd += (rd ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v).toFixed(1);
+  }
+  if (rd) el('path', { d: rd, fill: 'none', stroke: '#3b4bd8', 'stroke-width': 1.7 }, svg);
+
+  // Right-axis cumulative IC
+  if (state.showCumIC) {
+    const cvals = cum.filter(v => v != null && isFinite(v));
+    if (cvals.length) {
+      let cLo = Math.min(0, ...cvals), cHi = Math.max(0, ...cvals);
+      const cp = Math.max(0.5, (cHi - cLo) * 0.1);
+      const cTicks = niceTicks(cLo - cp, cHi + cp, 4);
+      const rLo = cTicks[0], rHi = cTicks[cTicks.length - 1];
+      const YR = v => M.t + ph - ((v - rLo) / (rHi - rLo || 1)) * ph;
+      let cd = '';
+      for (let i = 0; i < n; i++) {
+        const v = cum[i];
+        if (v == null || !isFinite(v)) continue;
+        cd += (cd ? 'L' : 'M') + X(i).toFixed(1) + ',' + YR(v).toFixed(1);
+      }
+      if (cd) el('path', { d: cd, fill: 'none', stroke: '#cf713d', 'stroke-width': 1.5 }, svg);
+      for (const t of cTicks) {
+        const tx = el('text', { x: M.l + pw + 8, y: YR(t) + 4, 'text-anchor': 'start', fill: '#cf713d', 'font-size': 11 }, svg);
+        tx.textContent = t.toFixed(1);
+      }
+    }
+  }
+
+  const step = Math.max(1, Math.floor(n / 6));
+  const xIdx = [];
+  for (let i = 0; i < n; i += step) xIdx.push(i);
+  if (xIdx[xIdx.length - 1] < n - Math.max(2, step * 0.4)) xIdx.push(n - 1);
+  for (const i of xIdx) {
+    const anchor = i === 0 ? 'start' : (i === n - 1 ? 'end' : 'middle');
+    const tx = el('text', { x: X(i), y: H - 6, 'text-anchor': anchor, fill: '#7d8490', 'font-size': 11 }, svg);
+    tx.textContent = dates[i].slice(0, 7);
+  }
+
+  const vline = el('line', { y1: M.t, y2: M.t + ph, stroke: '#9aa0ac', 'stroke-width': 1, 'stroke-dasharray': '2 2', visibility: 'hidden' }, svg);
+  const hit = el('rect', { x: M.l, y: M.t, width: pw, height: ph, fill: 'transparent' }, svg);
+  hit.addEventListener('mousemove', e => {
+    const rect = svg.getBoundingClientRect();
+    const px = ((e.clientX - rect.left) / rect.width) * W;
+    const idx = Math.max(0, Math.min(n - 1, Math.round(((px - M.l) / pw) * (n - 1))));
+    const cx = X(idx);
+    vline.setAttribute('x1', cx); vline.setAttribute('x2', cx); vline.setAttribute('visibility', 'visible');
+    showTip(e, dates[idx], [
+      ['当日 Rank IC', fmtPct(daily[idx], 2), signCls(daily[idx])],
+      ['20日滚动均值', fmtPct(roll[idx], 2), signCls(roll[idx])],
+      ['累计 Rank IC', fmtNum(cum[idx], 2), ''],
+    ]);
+  });
+  hit.addEventListener('mouseleave', () => { vline.setAttribute('visibility', 'hidden'); hideTip(); });
+}
+
+// Yearly table
+const yrs = D.yearly || [];
+const maxAbsRet = Math.max(0.05, ...yrs.map(r => Math.abs(r.return || 0)));
+document.getElementById('yrTable').innerHTML =
+  `<thead><tr><th>年份</th><th>阶段</th><th>年化收益</th><th>夏普</th><th>最大回撤</th><th>日换手</th><th>换手收益</th><th style="text-align:left;padding-left:14px">收益分布</th></tr></thead><tbody>` +
+  yrs.map(r => {
+    const v = r.return || 0;
+    const w = Math.min(50, Math.abs(v) / maxAbsRet * 50);
+    const left = v >= 0 ? 50 : (50 - w);
+    const col = v >= 0 ? 'var(--up)' : 'var(--down)';
+    return `<tr class="${r.split === '验证期' ? 'val-row' : ''}">
+      <td>${esc(r.year)}</td><td>${esc(r.split)}</td>
+      <td class="${signCls(r.return)}" style="font-weight:600">${fmtPct(r.return, 1)}</td>
+      <td>${fmtNum(r.sharpe, 2)}</td>
+      <td>${fmtPctAbs(r.maxdrawdown, 1)}</td>
+      <td>${fmtPctAbs(r.turnover, 1)}</td>
+      <td>${fmtBp(r.margin)}</td>
+      <td class="barcell"><div class="bp"><em style="left:50%"></em><i style="left:${left.toFixed(1)}%;width:${w.toFixed(1)}%;background:${col}"></i></div></td>
+    </tr>`;
+  }).join('') + `</tbody>`;
+
+// Footer
+document.getElementById('foot').innerHTML =
+  `<p>研究口径说明：多空收益为未扣交易成本的研究口径（年化按 240 个交易日计算，信号滞后 1 个交易日，G1 为因子最高组）；留出测试期未参与本报告计算。生成时间：${esc(D.meta.generated_at)}。</p>`;
+
+renderCurveControls();
+renderICControls();
+function redrawAll(){ drawCurve(); drawDeciles(); drawIC(); }
+redrawAll();
+let resizeTimer = null;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(redrawAll, 120); });
+})();
+</script>
+</body>
+</html>

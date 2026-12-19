@@ -81,7 +81,7 @@ def test_every_command_json_snapshot(
             weights=np.full((len(dates), 3), 0.25),
         )
         extra[command] = [str(path), "--settings", '{"lots":"none"}']
-    if command.startswith("report "):
+    if command in ("report show", "report html"):
         from ashare.report import Tearsheet
         from test.report.helpers import build, make_case
 
@@ -92,6 +92,15 @@ def test_every_command_json_snapshot(
             if command.endswith("html")
             else []
         )
+    if command == "report factor":
+        extra[command] = [entry, "--no-png"]
+    if command == "report compare":
+        code2, out2, errs2 = cli("alpha", "run", "-rank(turnover)")
+        assert code2 == 0, (out2, errs2)
+        second = out2["data"]["items"][0]["entry"]
+        extra[command] = [entry, second, "--no-png"]
+    if command == "report list":
+        extra[command] = []
     if command in FORWARDS:
         extra[command] = ["--", "--help"]
     if command == "paper report":
