@@ -657,5 +657,47 @@
       "viewer_url",
       "weights"
     ]
+  },
+  "btc catalog": {
+    "exit": 0,
+    "keys": [
+      "count",
+      "fields",
+      "items"
+    ]
+  },
+  "btc sweep": {
+    "exit": 0,
+    "keys": [
+      "attempts",
+      "available",
+      "data_version",
+      "groups",
+      "stage",
+      "tests",
+      "unavailable"
+    ]
+  },
+  "btc evaluate": {
+    "exit": 0,
+    "keys": [
+      "attempts",
+      "data_version",
+      "items",
+      "stage"
+    ]
+  },
+  "btc combine": {
+    "exit": 0,
+    "keys": [
+      "attempts",
+      "data_version",
+      "days",
+      "factors",
+      "folds",
+      "settings",
+      "stage",
+      "strategies"
+    ]
   }
 }

@@ -153,7 +153,7 @@ Apple M5 Pro，24 GiB 统一内存，MLX 0.32.4。A 股样本覆盖 2,187 个交
 | 检验和搜索因子 | [分组回测](docs/GROUP_BACKTEST.md) · [因子挖掘](docs/MINING_NOTES.md) · [LLM 搜索](docs/LLM_MINING.md) · [机器学习](docs/ML_NOTES.md) |
 | 构建和分析组合 | [风险与优化](docs/RISK_NOTES.md) · [资产配置](docs/ALLOCATION_NOTES.md) · [事件研究](docs/EVENTS_NOTES.md) · [归因与容量](docs/ANALYSIS_NOTES.md) · [报告](docs/REPORT_NOTES.md) |
 | 扩展到其他市场 | [港美股](docs/HKUS_DATA.md) · [基金与转债](docs/FUND_CB_DATA.md) · [转债回测](docs/CB_BACKTEST.md) · [期货](docs/FUTURES_BACKTEST.md) · [境外期货](docs/FOREIGN_FUTURES.md) |
-| 做加密资产研究 | [现货与永续](docs/CRYPTO_BACKTEST.md) · [分钟线](docs/CRYPTO_MINUTE.md) · [BTC 五分钟研究](docs/CRYPTO_5M_PREDICTION.md) |
+| 做加密资产研究 | [现货与永续](docs/CRYPTO_BACKTEST.md) · [分钟线](docs/CRYPTO_MINUTE.md) · [BTC 五分钟研究](docs/CRYPTO_5M_PREDICTION.md) · [BTC 单币因子与组合](docs/BTC_RESEARCH.md) |
 | 接入和同步数据 | [期货行情](docs/FUTURES_DATA.md) · [共享行情同步](docs/OSS_SYNC.md) · [数据层核验](docs/DATA_NOTES.md) |
 | 运行模拟盘 | [每日任务与对账](docs/PAPER_OPS.md) · [券商、行情和钩子插件](docs/BROKER_PLUGINS.md)。内置券商为模拟盘，外部适配器默认 `dry_run=True` |
 

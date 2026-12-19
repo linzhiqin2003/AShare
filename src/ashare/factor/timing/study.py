@@ -25,6 +25,7 @@ class Study:
         minute_version=None,
         metrics_root=None,
         metrics_version=None,
+        features=None,
     ):
         self._settings = (
             settings if isinstance(settings, Settings) else Settings.load(settings)
@@ -51,6 +52,15 @@ class Study:
             minute=self._minute[1] if self._minute else None,
             metrics=self._metrics[1] if self._metrics else None,
         )
+        if features is not None:
+            from ashare.factor.btc.sources import Features
+
+            if type(features) is not Features:
+                raise ValueError("需要冻结的 Features")
+            if features.use_metrics and self._metrics is None:
+                raise ValueError("合约指标须指定 metrics_root")
+            self.data_versions["features"] = features.version
+        self._features = features
         self.data_version = digest(encoded(self.data_versions))
         self.ledger = StageLedger(
             self.settings.value["ledger"] if ledger is None else ledger,
@@ -67,6 +77,10 @@ class Study:
         _, end = self.settings.bounds(stage)
         symbol = self.settings.value["symbol"]
         frame = self._dataset.read(end=end, instruments=["usdm:" + symbol])
+        if self._features is not None:
+            frame = self._features.attach(
+                frame, self._dataset, symbol, end, self._metrics
+            )
         return View(
             frame,
             symbol=symbol,

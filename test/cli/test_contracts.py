@@ -140,6 +140,21 @@ def test_every_command_json_snapshot(
         paper.mkdir()
         (paper / "latest.json").write_text('{"account": {}, "fills": []}')
         extra[command] = ["--", str(paper)]
+    if command == "btc catalog":
+        extra[command] = ["--family", "price"]
+    if command in ("btc sweep", "btc evaluate", "btc combine"):
+        from test.crypto.btc_fixture import study_files
+
+        dataset, _, path = study_files(cli_env / "btc")
+        extra[command] = [
+            str(path),
+            "--data",
+            str(dataset.root),
+            "--name",
+            "momentum_24h",
+        ]
+        if command == "btc combine":
+            extra[command].extend(["--train-days", "14"])
     if command == "platform serve":
         # 服务调用不可阻塞测试；单独转调测试覆盖实际 argv。
         monkeypatch.setattr(

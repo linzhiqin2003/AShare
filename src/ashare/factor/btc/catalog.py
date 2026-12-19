@@ -1,0 +1,70 @@
+"""BTC 通用研究模板。w 是小时数，方向和交易价值均待检验。"""
+
+# 同一个窗口可能在公式多处出现，展开时共享一个取值。
+WINDOWS = (24, 72, 168, 336, 720)
+TEMPLATES = {
+    "price": {
+        "momentum": "close / ts_delay(close, {w}) - 1",
+        "trend_gap": "close / ts_mean(close, {w}) - 1",
+        "breakout": "close / ts_delay(ts_max(high, {w}), 1) - 1",
+        "range_location": "(close - ts_min(low, {w})) / (ts_max(high, {w}) - ts_min(low, {w}))",
+        "volume_surge": "volume / ts_mean(volume, {w})",
+        "turnover_price": "ts_corr(returns, quote_volume, {w})",
+        "price_percentile": "ts_rank(close, {w})",
+        "path_efficiency": "ts_sum(returns, {w}) / ts_sum(abs(returns), {w})",
+        "candle_body": "ts_mean((close - open) / (high - low), {w})",
+        "vwap_gap": "close * ts_sum(volume, {w}) / ts_sum(quote_volume, {w}) - 1",
+    },
+    "volatility": {
+        "realized": "ts_std(returns, {w})",
+        "downside": "sqrt(ts_mean(power(min(returns, 0), 2), {w}))",
+        "upside": "sqrt(ts_mean(power(max(returns, 0), 2), {w}))",
+        "range_risk": "ts_mean(log(high / low), {w})",
+        "jump": "ts_max(abs(returns), {w}) / ts_std(returns, {w})",
+        "vol_of_vol": "ts_std(ts_std(returns, 12), {w})",
+    },
+    "flow": {
+        "imbalance": "ts_mean(flow, {w})",
+        "cvd": "ts_sum(2 * taker_buy_quote_volume - quote_volume, {w})",
+        "flow_surprise": "flow - ts_mean(flow, {w})",
+        "flow_price": "ts_corr(flow, returns, {w})",
+        "flow_activity": "ts_corr(flow, quote_volume, {w})",
+        "buy_share": "ts_sum(taker_buy_quote_volume, {w}) / ts_sum(quote_volume, {w})",
+        "impact": "ts_mean(abs(returns) / quote_volume, {w})",
+        "spot_divergence": "ts_mean(spot_flow - flow, {w})",
+    },
+    "position": {
+        "oi_change": "open_interest / ts_delay(open_interest, {w}) - 1",
+        "oi_price": "ts_corr(ts_delta(open_interest, 1), returns, {w})",
+        "leverage": "open_interest_value / ts_sum(quote_volume, {w})",
+        "large_accounts": "ts_rank(top_account_ratio, {w})",
+        "large_positions": "ts_rank(top_position_ratio, {w})",
+        "retail": "ts_rank(global_account_ratio, {w})",
+        "position_gap": "ts_mean(log(top_position_ratio / global_account_ratio), {w})",
+        "taker_pressure": "ts_mean(log(taker_buy_sell_ratio), {w})",
+    },
+    "derivatives": {
+        "funding_level": "ts_mean(last_funding_rate, {w})",
+        "funding_change": "ts_delta(last_funding_rate, {w})",
+        "funding_rank": "ts_rank(last_funding_rate, {w})",
+        "mark_premium_mean": "ts_mean(mark_premium, {w})",
+        "premium_vol": "ts_std(close / spot_close - 1, {w})",
+        "quarter_rank": "ts_rank(basis_q, {w})",
+    },
+    "cross_exchange": {
+        "spread": "ts_mean(funding_spread, {w})",
+        "spread_rank": "ts_rank(funding_spread, {w})",
+        "dispersion": "ts_mean(abs(funding_spread), {w})",
+        "spread_change": "ts_delta(funding_spread, {w})",
+    },
+    "market": {
+        "breadth_mean": "ts_mean(breadth, {w})",
+        "breadth_change": "ts_delta(breadth, {w})",
+        "market_momentum": "ts_mean(market_return, {w})",
+        "relative_strength": "ts_mean(close / ts_delay(close, 24) - 1 - market_return, {w})",
+        "crowding": "ts_mean(funding_breadth, {w})",
+        "funding_range": "ts_mean(funding_dispersion, {w})",
+        "relative_funding": "ts_mean(bn_funding_1d - market_funding, {w})",
+        "funding_percentile": "ts_rank(market_funding, {w})",
+    },
+}
