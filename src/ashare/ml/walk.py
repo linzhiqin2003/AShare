@@ -268,6 +268,20 @@ class WalkResult:
         """防前视检查：每折用到的训练/验证样本里最晚的标签结束日 < 预测期第一天。"""
         return check_lookahead(self)
 
+    def save_alpha(self, path, *, meta=None):
+        """将滚动预测面板导出为统一 Alpha 面板 ``.npz``，直接供 ``ashare portfolio optimize --signal`` 使用。"""
+        from .blend import save_alpha_panel
+
+        info = {
+            "source": "ashare.ml.walk_forward",
+            "run_id": self.run_id,
+            "trial_id": self.trial_id,
+            "label": f"ret{self.label.horizon}",
+            "features": list(self.feature_names),
+            **(meta or {}),
+        }
+        return save_alpha_panel(path, self.dates, self.symbols, self.pred, meta=info)
+
 
 def check_lookahead(result):
     """任何一个训练（含验证）样本用到的最晚数据日期必须早于它所服务的预测期的第一天；
@@ -620,6 +634,7 @@ def fit_folds(
             index=index,
             shared=shared,
             threads=per_fold,
+            seq_loader=lambda lookback, idx=index: store.sequence_window(idx, lookback),
         )
 
     def run(fold):

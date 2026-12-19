@@ -62,6 +62,7 @@ class Batch:
     shared: Any = None
     threads: int = 1
     gram: Any = None
+    seq_loader: Any = None
     _X: np.ndarray | None = field(default=None, repr=False)
 
     @property
@@ -75,6 +76,38 @@ class Batch:
 
     def release(self):
         self._X = None
+
+    def sequence(self, lookback: int) -> tuple[np.ndarray, np.ndarray]:
+        """返回严格因果的历史滑窗张量 ``(B, L, F)`` 与有效掩码 ``(B, L)``。"""
+        if not isinstance(lookback, int) or lookback < 1:
+            raise ValueError("lookback 必须为正整数")
+        if self.seq_loader is not None:
+            return self.seq_loader(lookback)
+        x = np.asarray(self.X, dtype=np.float32)
+        b = len(self.day)
+        f = x.shape[1] if x.ndim == 2 else 0
+        out = np.zeros((b, lookback, f), dtype=np.float32)
+        mask = np.zeros((b, lookback), dtype=bool)
+        if b == 0:
+            return out, mask
+        d_arr = np.asarray(self.day, dtype=np.int64)
+        c_arr = np.asarray(self.col, dtype=np.int64)
+        min_d = int(d_arr.min())
+        max_d = int(d_arr.max())
+        n_c = max(int(self.n_cols), int(c_arr.max()) + 1)
+        grid = np.full((max_d - min_d + 1, n_c), -1, dtype=np.int32)
+        grid[d_arr - min_d, c_arr] = np.arange(b, dtype=np.int32)
+        offsets = np.arange(lookback - 1, -1, -1, dtype=np.int64)
+        hist_d = (d_arr - min_d)[:, None] - offsets[None, :]
+        in_bounds = hist_d >= 0
+        safe_d = np.where(in_bounds, hist_d, 0)
+        src = np.where(in_bounds, grid[safe_d, c_arr[:, None]], -1)
+        valid = src >= 0
+        if valid.any():
+            vals = np.nan_to_num(x[src[valid]], nan=0.0, posinf=0.0, neginf=0.0)
+            out[valid] = vals
+            mask[valid] = True
+        return out, mask
 
     @classmethod
     def from_arrays(cls, X, y=None, day=None, col=None, feature_names=None, threads=1):
@@ -149,7 +182,7 @@ class _Entry:
 _REGISTRY: dict[str, _Entry] = {}
 _LOCK = threading.Lock()
 # 预留给 nn 可选组的名字：没装时给出装哪个组的提示。
-RESERVED = {"mlp": "nn", "lstm": "nn", "gru": "nn", "transformer": "nn"}
+RESERVED = {"lstm": "nn", "transformer": "nn"}
 ENTRY_POINT_GROUP = "ashare.ml.models"
 
 
@@ -699,4 +732,15 @@ register_model("lasso", Lasso, description="Lasso（sklearn）")
 register_model("elasticnet", ElasticNet, description="ElasticNet（sklearn）")
 register_model("lgbm", LGBM, description="LightGBM 回归")
 register_model("lgbm_rank", LGBMRank, description="LightGBM lambdarank，按日分组")
+register_model(
+    "mlp", "ashare.ml.nn:CrossSectionMLP", description="截面残差 MLP（IC/RankIC 损失）"
+)
+register_model(
+    "cs_attn",
+    "ashare.ml.nn:CrossSectionAttention",
+    description="诱导锚点截面自注意力（ISAB，IC/RankIC 损失）",
+)
+register_model(
+    "gru", "ashare.ml.nn:TemporalGRU", description="因果时序 GRU（消费滑窗历史序列）"
+)
 register_model("ensemble", Ensemble, description="多模型 / 多种子平均")

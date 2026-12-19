@@ -19,6 +19,13 @@ from ._deps import MissingDependency, require
 
 require("ml", "ashare.ml ")
 
+from .blend import (  # noqa: E402
+    BLEND_METHODS,
+    BlendResult,
+    blend_predictions,
+    load_alpha_panel,
+    save_alpha_panel,
+)
 from .explain import permutation_importance, permute_within_days  # noqa: E402
 from .features import basic_features  # noqa: E402
 from .labels import PRESETS, Label, LabelValues, label  # noqa: E402
@@ -41,6 +48,12 @@ from .models import (  # noqa: E402
     save_model,
     unregister_model,
 )
+from .nn import (  # noqa: E402
+    CrossSectionAttention,
+    CrossSectionMLP,
+    TemporalGRU,
+    resolve_backend,
+)
 from .preprocess import Preprocess  # noqa: E402
 from .search import SearchResult, grid_configs, random_configs, search  # noqa: E402
 from .split import Fold, Schedule, check_schedule, schedule  # noqa: E402
@@ -57,7 +70,11 @@ from .walk import (  # noqa: E402
 )
 
 __all__ = [
+    "BLEND_METHODS",
     "Batch",
+    "BlendResult",
+    "CrossSectionAttention",
+    "CrossSectionMLP",
     "ElasticNet",
     "Ensemble",
     "FeatureStore",
@@ -75,9 +92,11 @@ __all__ = [
     "Ridge",
     "Schedule",
     "SearchResult",
+    "TemporalGRU",
     "WalkResult",
     "available_models",
     "basic_features",
+    "blend_predictions",
     "build_store",
     "check_lookahead",
     "check_schedule",
@@ -89,6 +108,7 @@ __all__ = [
     "grid_configs",
     "ic_stats",
     "label",
+    "load_alpha_panel",
     "load_model",
     "make_model",
     "panel_summary",
@@ -98,6 +118,8 @@ __all__ = [
     "rank_within_days",
     "register_model",
     "required_fields",
+    "resolve_backend",
+    "save_alpha_panel",
     "save_model",
     "schedule",
     "search",

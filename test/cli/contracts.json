@@ -641,5 +641,21 @@
       "weights_only",
       "workers"
     ]
+  },
+  "ml fuse": {
+    "exit": 0,
+    "keys": [
+      "blend",
+      "features",
+      "is",
+      "label",
+      "models",
+      "report_id",
+      "signal_path",
+      "title",
+      "universe",
+      "viewer_url",
+      "weights"
+    ]
   }
 }

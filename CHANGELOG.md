@@ -9,6 +9,7 @@
 - **Web 平台收敛为轻量报告查看器**：新增 `/api/reports` 接口与全屏分栏 `ReportsPage.vue`（支持搜索、同源计数类型筛选、交互 HTML 与静态 PNG 切换、新窗口打开与删除），顶栏默认页切换为「报告」（`报告 / 因子库 / 数据 / 模拟盘`，保留 `#/research` 与 `#/backtest` 兼容入口）。
 - **多因子合成与风险约束组合优化 CLI**：新增 `ashare.portfolio.pipeline` 及 `ashare portfolio combine / optimize`，支持样本内严格因果标准化、去重与四类加权（`equal`/`icir`/`sharpe`/`min_corr`），直连 `ashare.risk` 风险模型与 Rust 凸优化器（含按期软约束放松梯队与 T+1 错位），自动执行 `panelbt` 真实 A 股成本回测并登记 Tearsheet 到报告中心（同时支持导出 `backtest weights` 兼容 NPZ）。
 - **跨库正交去重、Agent 探索记忆台账与扩展字段 mmap 缓存**：`alpha sweep` 新增 `--max-library-corr`（CPU / `--gpu` / `--gpu-full` 全路径统一对比已有因子库过滤高相关候选）与 `--hypothesis` / `--family` 标注，每次扫描自动写入 `exploration_memory.sqlite3` 并提供 `ashare memory status / log / note`（字段组/家族探索地图与 Bonferroni 多重检验 t 门槛）；新增 `ashare.data.field_cache.FieldMmapCache`（版本化原子只读 `.npy` 缓存、`ASHARE_FIELD_CACHE_MB` LRU 预算与防篡改校验）加速多轮扩展字段读取。
+- **深度学习多因子融合与组合优化闭环（`ashare.ml.nn`、`ashare.ml.blend`、`ashare ml fuse`）**：新增按交易日截面训练的 `CrossSectionMLP`（`mlp`）、$O(N \cdot M \cdot D)$ 诱导锚点截面注意力 `CrossSectionAttention`（`cs_attn`）与掩码因果时序 `TemporalGRU`（`gru`），支持 `ic`/`rank_ic`/`mse` 截面损失、MLX Metal/CUDA 加速、可选 PyTorch 与零额外依赖纯 NumPy 解析梯度后端及后端无关 `.npz` 权重；`FeatureStore.sequence_window` 与 `Batch.sequence` 提供严格因果 `(B, L, F)` 滑窗张量；`ashare.ml.blend` 新增严格因果滚动元集成 `blend_predictions`（`equal`/`rank_mean`/`rank_icir`）与统一 Alpha `.npz` 契约（`WalkResult.save_alpha`）；新增 `ashare ml fuse` CLI 并通过 `ashare portfolio optimize --signal <NPZ>` 贯通风险模型、Rust 凸优化与 `panelbt` 真实成本回测及报告中心。
 
 ## 2026-12-16
 

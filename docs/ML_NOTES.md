@@ -20,7 +20,7 @@ uv run --no-sync pytest            # 其余测试全过，test/ml 整体跳过
 make dev                           # 装回
 ```
 
-神经网络这一轮不做。以后的 PyTorch 模型走单独的可选组 `nn`（名字已预留，这一轮没有写进 `pyproject.toml`），默认不装。`mlp`、`lstm`、`gru`、`transformer` 这几个模型名预留给它：没装时用到会提示「需要可选依赖组 `nn`，运行 `uv sync … --group nn`」；装了以后，提供模型的包只要实现协议并登记名字（`ml.register_model("mlp", "某包:MLP", group="nn")`，或在入口点组 `ashare.ml.models` 里写 `mlp = "某包:MLP"`），就能 `model="mlp"`，不用改 `ashare.ml`。
+内置深度学习模型 `mlp`（截面残差 MLP）、`cs_attn`（诱导锚点截面注意力 ISAB）与 `gru`（掩码因果时序 GRU）无需额外必装依赖：运行时自动选用 Apple Silicon / CUDA 上的 `mlx`（或已安装的 `torch`），未安装加速库时自动回退至精确解析梯度的纯 NumPy 后端，权重保存为后端无关 `.npz` 格式可跨设备加载。`lstm`、`transformer` 仍预留给未来外部可选组 `nn`，第三方包实现协议并通过 `ml.register_model(...)` 或入口点组 `ashare.ml.models` 注册即可接入。
 
 ## 十行从面板到回测净值
 
@@ -99,7 +99,12 @@ out = panelbt.run(bm.market, ml.to_targets(res, top=50), bm.costs(),
 | `lasso`、`elasticnet` | scikit-learn 坐标下降 |
 | `lgbm` | LightGBM 回归，提前停止看验证集逐日 Rank IC 均值 |
 | `lgbm_rank` | LightGBM lambdarank，按日分组，训练目标按日分成 20 个等级，等级增益线性 |
+| `mlp` | 截面残差 MLP（LayerNorm + SiLU + Dropout），按交易日截面小批训练，支持 `ic`/`rank_ic`/`mse` 损失与 `mlx`/`torch`/`numpy` 三后端 |
+| `cs_attn` | 截面诱导锚点注意力（ISAB Set Transformer，$O(N \cdot M \cdot D)$ 线性复杂度），捕捉同日个股间相对交互 |
+| `gru` | 掩码因果时序 GRU，经 `FeatureStore.sequence_window` / `Batch.sequence(lookback)` 直接消费 `(B, L, F)` 因果滑窗并屏蔽停牌缺失步 |
 | `ensemble` | 多模型 × 多种子，`combine="mean"` 或 `"rank"`（先按日截面排名再平均） |
+
+此外，`ashare.ml.blend` 提供 `blend_predictions`（支持 `equal` / `rank_mean` / 严格因果滚动 `rank_icir` 元集成，强制 `purge_lag` 清除重叠标签前视）以及统一 Alpha 面板 `.npz` 契约（`WalkResult.save_alpha`、`save_alpha_panel`、`load_alpha_panel`），可直接通过 CLI 命令 `ashare ml fuse` 生成并送入 `ashare portfolio optimize --signal <NPZ>`。
 
 默认的 LightGBM 参数（写代码时定下，真实数据例子沿用，不为结果调）：`n_estimators=500, learning_rate=0.05, num_leaves=63, min_data_in_leaf=1000, feature_fraction=0.8, bagging_fraction=0.8, bagging_freq=1, lambda_l2=10, max_bin=63, early_stopping=50, deterministic=True, force_row_wise=True`。
 
