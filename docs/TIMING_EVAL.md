@@ -2,6 +2,8 @@
 
 `ashare.factor.timing` 实现 DESIGN 4.19。数据、因子代码和研究规则都带身份，台账追加写入，验证期每候选一次、确认期整份名单一次。正式研究文件存私有目录；本次演示仅使用本 worktree 的 `tmp/`，未运行真实验证或确认。
 
+表达式批量扫描、跨市场输入与挖掘期滚动组合见 [BTC 单币因子研究](BTC_RESEARCH.md)。
+
 ## 研究设定
 
 JSON 包含规范台账位置 `ledger`、`symbol`、UTC `trade_hour`、主目标 `horizon`（天）、三段 `stages`（`mining` / `validation` / `confirmation` 的 `[开始,结束)`）、`validation_hash` 和 `confirmation_hash`。日期必须为 UTC 整点、有序、不重叠。另可冻结 `repetitions`（默认 4000）、`seed`（默认 6182026）、回测 `initial_cash`（默认 10000）、风险规则缺档时的 `assume`（默认严格拒绝）。

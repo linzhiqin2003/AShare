@@ -151,7 +151,7 @@ A separate `panelbt` benchmark used 4,000 days, 5,500 stocks, about 100 holdings
 | Test and discover factors | [Group backtests](docs/GROUP_BACKTEST.md) · [Mining](docs/MINING_NOTES.md) · [LLM search](docs/LLM_MINING.md) · [Machine learning](docs/ML_NOTES.md) |
 | Build and analyse portfolios | [Risk and optimisation](docs/RISK_NOTES.md) · [Allocation](docs/ALLOCATION_NOTES.md) · [Events](docs/EVENTS_NOTES.md) · [Attribution and capacity](docs/ANALYSIS_NOTES.md) · [Reports](docs/REPORT_NOTES.md) |
 | Use other markets | [Hong Kong and US equities](docs/HKUS_DATA.md) · [Funds and convertible bonds](docs/FUND_CB_DATA.md) · [Convertible backtests](docs/CB_BACKTEST.md) · [Futures](docs/FUTURES_BACKTEST.md) · [Overseas futures](docs/FOREIGN_FUTURES.md) |
-| Study crypto markets | [Spot and perpetuals](docs/CRYPTO_BACKTEST.md) · [Minute bars](docs/CRYPTO_MINUTE.md) · [Five-minute BTC research](docs/CRYPTO_5M_PREDICTION.md) |
+| Study crypto markets | [Spot and perpetuals](docs/CRYPTO_BACKTEST.md) · [Minute bars](docs/CRYPTO_MINUTE.md) · [Five-minute BTC research](docs/CRYPTO_5M_PREDICTION.md) · [BTC factors and timing](docs/BTC_RESEARCH.md) |
 | Connect and sync data | [Futures data](docs/FUTURES_DATA.md) · [Shared data sync](docs/OSS_SYNC.md) · [Data verification](docs/DATA_NOTES.md) |
 | Run paper trading | [Daily operations and reconciliation](docs/PAPER_OPS.md) · [Broker, feed and hook plugins](docs/BROKER_PLUGINS.md). The built-in broker simulates trades. External adapters default to `dry_run=True` |
 

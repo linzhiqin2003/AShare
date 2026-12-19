@@ -59,6 +59,12 @@ class View:
             else frame.clone()
         )
 
+    def btc_expression(self, program, version):
+        """在本阶段的只读小时窗口中运行冻结的 BTC 表达式图。"""
+        from ashare.factor.btc.expressions import evaluate_program
+
+        return evaluate_program(self, program, version)
+
     def minutes(self, start, end=None, *, kind="klines"):
         a, b = self._bounds(start, end)
         if self._minute_source is None:

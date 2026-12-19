@@ -875,4 +875,74 @@ COMMANDS.extend(
         ),
     ]
 )
+BTC_SELECTION = (
+    arg("--name", action="append", help="目录名称，可重复"),
+    arg("--family", action="append", help="因子族，可重复"),
+    arg("--expr", action="append", help="BTC 小时表达式或参数扫描，可重复"),
+    arg("--file", help="UTF-8 每行一式，- 读标准输入"),
+)
+BTC_INPUTS = (
+    arg("study", help="单币择时研究设定 JSON"),
+    *BTC_SELECTION,
+    arg("--data", help="小时数据根，默认由 crypto 位置解析"),
+    arg("--version", help="指定小时面板版本"),
+    flag("--spot", "读取同标的现货"),
+    arg("--metrics-root", help="合约指标根，整点匹配"),
+    arg("--source", action="append", help="最大年龄小时数=观测表.parquet，可重复"),
+    arg("--market", help="最大年龄小时数=市场长表.parquet，按发布时间聚合"),
+)
+COMMANDS.extend(
+    [
+        Command(
+            "btc catalog",
+            "btc:catalog",
+            "列出或展开 BTC 通用模板，无需行情",
+            "ashare btc catalog --family price --json",
+            BTC_SELECTION,
+        ),
+        Command(
+            "btc sweep",
+            "btc:sweep",
+            "挖掘期小时因子批量扫描，按目标与期限分别排名",
+            "ashare btc sweep study.json --family price --hours 4,24 --json",
+            (
+                *BTC_INPUTS,
+                arg("--hours", default="1,4,24,168"),
+                arg(
+                    "--targets",
+                    default="return",
+                    help="return、volatility、downside，逗号分隔",
+                ),
+                arg("--top", type=int, default=10),
+                arg("--min-samples", type=int, default=100),
+                arg("--max-corr", type=float, default=1.0),
+            ),
+            heavy=True,
+        ),
+        Command(
+            "btc evaluate",
+            "btc:evaluate",
+            "按 Study 设定做挖掘期日频正式检验",
+            "ashare btc evaluate study.json --name momentum_168h --json",
+            BTC_INPUTS,
+            heavy=True,
+        ),
+        Command(
+            "btc combine",
+            "btc:combine",
+            "只在挖掘期按日滚动拟合，对照永续持有和趋势",
+            "ashare btc combine study.json --expr 'ts_delta(close,[24,168])' --method ridge --json",
+            (
+                *BTC_INPUTS,
+                arg("--method", choices=["equal", "ic", "ridge"], default="equal"),
+                arg("--train-days", type=int, default=365),
+                arg("--refit-days", type=int, default=30),
+                arg("--penalty", type=float, default=1.0),
+                flag("--long-only"),
+                flag("--positions", "附每日可交易时刻与目标仓位"),
+            ),
+            heavy=True,
+        ),
+    ]
+)
 REGISTRY = {command.name: command for command in COMMANDS}

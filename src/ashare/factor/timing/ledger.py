@@ -49,6 +49,14 @@ class StageLedger:
                 <= r.keys()
             ):
                 raise ValueError("阶段台账记录不完整")
+            if r["event"] == "exploration" and (
+                r["stage"] != "mining"
+                or not isinstance(r.get("tests"), list)
+                or not r["tests"]
+                or any(not isinstance(key, str) or len(key) != 64 for key in r["tests"])
+                or digest(encoded(r["tests"])) != r.get("test_hash")
+            ):
+                raise ValueError("探索试验身份损坏")
             if (
                 r["stage"] in ("mining", "validation")
                 and not r.get("test_hash")
@@ -139,11 +147,17 @@ class StageLedger:
         if any(result.get(key) != r[key] for key in identity):
             return False
         versions = result.get("data_versions")
-        if not isinstance(versions, dict) or set(versions) != {
-            "hourly",
-            "minute",
-            "metrics",
-        }:
+        base = {"hourly", "minute", "metrics"}
+        if not isinstance(versions, dict) or set(versions) not in (
+            base,
+            base | {"features"},
+        ):
+            return False
+        if "features" in versions and (
+            not isinstance(versions["features"], str)
+            or len(versions["features"]) != 64
+            or any(c not in "0123456789abcdef" for c in versions["features"])
+        ):
             return False
         if not isinstance(versions["hourly"], str) or any(
             v is not None and not isinstance(v, str) for v in versions.values()
@@ -231,6 +245,11 @@ class StageLedger:
         # 每检验一个名额；修订数据后取该检验最近一次结果，不把重跑视作新尝试。
         latest = {}
         for r in self.records():
+            if r["event"] == "exploration":
+                # 快速筛选与组合没有正式 p 值，同样保留检验名额。
+                for key in r["tests"]:
+                    latest.setdefault(key, np.nan)
+                continue
             if (
                 r["stage"] == "mining"
                 and r.get("test_hash")

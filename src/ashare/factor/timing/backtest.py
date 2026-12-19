@@ -63,8 +63,13 @@ def summarize(result, hours):
 
 
 def run(dataset, series, normalizations, settings):
+    combined = combine(series, normalizations, settings.value["trade_hour"])
+    return compare(dataset, settings, combined, *settings.bounds("confirmation"))
+
+
+def compare(dataset, settings, combined, start, end):
+    """三条策略在相同的可交易区间、费率和风险档案下运行。"""
     cfg = settings.value
-    start, end = settings.bounds("confirmation")
     market = crypto_market(
         dataset,
         [cfg["symbol"]],
@@ -75,7 +80,6 @@ def run(dataset, series, normalizations, settings):
         initial_cash=cfg["initial_cash"],
         assume=cfg["assume"],
     )
-    combined = combine(series, normalizations, cfg["trade_hour"])
     trend = trend_targets(dataset, cfg["symbol"], cfg["trade_hour"], end)
     # 同一成交钟点、同一区间、同费用和风险档案。
     first = start // DAY * DAY + cfg["trade_hour"] * 3_600_000

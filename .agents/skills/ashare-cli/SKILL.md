@@ -129,6 +129,10 @@ ashare crypto metrics status --json
 ashare spec check PACKAGE --json
 ashare timing guide --json
 ashare timing check study.json --json
+ashare btc catalog --family price --json
+ashare btc sweep study.json --expr 'ts_delta(close,[24,168])' --hours 4,24 --targets return,downside --json
+ashare btc evaluate study.json --name momentum_168h --json
+ashare btc combine study.json --name momentum_168h --name cvd_24h --method ridge --json
 ashare paper plugins list --json
 ashare paper daily status --json
 ashare paper status ACCOUNT_DIR --json
@@ -137,5 +141,7 @@ ashare jobs list --json
 ashare jobs show JOB --json
 ashare jobs cancel JOB --json
 ```
+
+BTC 单币用小时原价。sweep 的期限按小时，evaluate 和 combine 的设定按天，均限挖掘期。现货、合约指标与外部时点表的接入方式见 `docs/BTC_RESEARCH.md`。
 
 同一结果目录的 CLI 重任务默认低优先级 FIFO 串行。不要重复提交排队任务。sweep 的 `--workers` 控制并发上限（1–8，大面板引擎至多 4），`--threads` 控制 panelops 线程（1–64）。默认沿用平台预算，机器繁忙时两项都设为 1 或 2。

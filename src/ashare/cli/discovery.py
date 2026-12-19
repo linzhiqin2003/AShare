@@ -112,7 +112,7 @@ def timing(args):
         raise CLIError("timing guide 不接受路径，检查设定请用 timing check")
     return {
         "stages": STAGES,
-        "guide": "用 timing check FILE 只读校验 UTC 设定，随后通过 Study.evaluate 挖掘。验证每候选一次，确认整份名单一次；预约失败不重试。",
+        "guide": "用 timing check FILE 只读校验 UTC 设定，用 btc catalog、btc sweep、btc evaluate 和 btc combine 或 Study.evaluate 挖掘。验证每候选一次，确认整份名单一次；预约失败不重试。",
         "reference": "docs/TIMING_EVAL.md",
     }
 
