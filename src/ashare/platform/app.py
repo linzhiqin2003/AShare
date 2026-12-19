@@ -26,6 +26,7 @@ from .access import Access, login_page
 from .analysis import plot_payload
 from .backtest.api import router as backtest_router
 from .benchmarks import Benchmarks
+from .cb_api import routes as cb_routes
 from .compare import router as compare_router
 from .config import CHOICES, expand_settings, platform_dir
 from .holdings import Holdings, HoldingsUnavailable
@@ -273,6 +274,7 @@ def _build_app(
         return JSONResponse({"message": error.detail}, error.status_code)
 
     app.include_router(datastatus.routes(data_root, store))
+    app.include_router(cb_routes(data_root))
     app.include_router(market.routes(data_root))
     app.include_router(preference_routes(preferences, benchmarks))
     metadata = {"at": 0, "date": None}

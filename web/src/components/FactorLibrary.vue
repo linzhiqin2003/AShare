@@ -145,6 +145,7 @@ onUnmounted(() => { document.removeEventListener('pointerdown',outside); documen
       <SplitPane storage-key="library-rows" label="调整列表与分析图高度" axis="vertical" :initial=".67" :min-first="280" :min-second="190">
         <template #first><section class="panel library-panel">
           <div class="library-toolbar">
+            <a class="button toolbar-button" href="#/cb" style="flex:none;text-decoration:none">转债研究</a>
             <label class="search"><Search :size="13" /><input v-model="query.search" placeholder="按名字或表达式搜索" aria-label="搜索因子"></label>
             <div class="popover-anchor"><button class="button toolbar-button" :class="{on:filterOpen}" @click="filterOpen = !filterOpen; viewOpen = false"><Filter :size="13" />筛选</button>
               <div v-if="filterOpen" class="filter-menu" aria-label="筛选因子">

@@ -9,8 +9,8 @@ export const PAGES = [
   { id: 'data', label: '数据' },
   { id: 'paper', label: '模拟盘' },
 ] as const
-export type Page = (typeof PAGES)[number]['id'] | 'research' | 'settings'
-const KNOWN = new Set<string>([...PAGES.map(p => p.id), 'research', 'settings'])
+export type Page = (typeof PAGES)[number]['id'] | 'research' | 'cb' | 'settings'
+const KNOWN = new Set<string>([...PAGES.map(p => p.id), 'research', 'cb', 'settings'])
 
 export function pageFromHash(hash: string): Page {
   const name = hash.replace(/^#\/?/, '').split(/[/?]/)[0]

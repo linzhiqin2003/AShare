@@ -52,7 +52,11 @@ const labels = computed(() => {
   }
   return items.filter((_, i) => i % Math.max(1, Math.ceil(items.length / (width.value / 90))) === 0)
 })
-const mini = computed(() => selectedLine.value ? curves(selectedLine.value.values, props.compound, 0, length.value - 1, baseline.value).cumulative : [])
+const mini = computed(() => {
+  const line = selectedLine.value
+  if (!line) return []
+  return props.raw ? line.values : curves(line.values, props.compound, 0, length.value - 1, baseline.value).cumulative
+})
 const tooltipX = computed(() => Math.max(left, Math.min(x(hover.value) + 12, width.value - 235)))
 const labelText = (line:Line) => props.relative ? line.name.replace(/ · (第 1 组|多空)$/, '') : line.name
 const labelFits = (line:Line) => [...labelText(line)].reduce((sum,c) => sum + (c.charCodeAt(0)>255 ? 11 : 6.5),0) < right.value-12
@@ -115,7 +119,7 @@ onUnmounted(() => { observer?.disconnect(); cancelAnimationFrame(frame) })
         <text :x="left + 5" :y="drawTop + drawHeight - 4" fill="var(--ink2)">{{ drawLabel }}</text>
       </g>
       <text v-for="label in labels" :key="label.index" :x="x(label.index)" :y="axisY + 3" class="muted" text-anchor="middle">{{ label.text }}</text>
-      <TimeBrush v-if="!compact" :left="left" :top="brushY" :width="plotWidth" :dates="data.dates" :values="mini" :start="start" :end="end" :validation-index="validationIndex" :baseline="0" @range="setRange" @dragging="dragging" />
+      <TimeBrush v-if="!compact" :left="left" :top="brushY" :width="plotWidth" :dates="data.dates" :values="mini" :start="start" :end="end" :validation-index="validationIndex" :baseline="raw ? null : 0" @range="setRange" @dragging="dragging" />
       <g v-if="hover >= 0 && !drag" class="hover-tip" pointer-events="none">
         <line :x1="x(hover)" :x2="x(hover)" y1="18" :y2="axisY - 8" stroke="var(--ink3)" />
         <line :x1="left" :x2="left + plotWidth" :y1="hoverY" :y2="hoverY" stroke="var(--ink3)" stroke-dasharray="3 3" />

@@ -197,7 +197,7 @@ def _date(value):
     return None
 
 
-def _redemptions(calls, codes):
+def _redemptions(calls, codes, *, before=None):
     """取第一次实施强赎公告，没有则取第一次到期赎回公告。"""
     if hasattr(calls, "collect"):
         calls = calls.collect()
@@ -208,12 +208,19 @@ def _redemptions(calls, codes):
         if code not in wanted or status not in (MATURITY, CALL_IMPLEMENTED):
             continue
         key = (status == MATURITY, r.get("announcement_date") or "99991231")
+        if before is not None:
+            # 公告模式只能依第一次可知的退出通知行动，后来的公告不能替换旧决策。
+            if key[1] >= before:
+                continue
+            key = (key[1], key[0])
         if code not in chosen or key < chosen[code][0]:
             chosen[code] = (key, r)
     return {code: row for code, (_, row) in chosen.items()}
 
 
-def coupon_cashflows(funds, dates, symbols, *, delist=None, calls=None):
+def coupon_cashflows(
+    funds, dates, symbols, *, delist=None, calls=None, exit_on_notice=False
+):
     """按起息周年日生成税前每张票息。仅在请求窗口内找付息行和上一计息期利率。
 
     calls 接受公告表或按代码选出的公告字典；delist 可传入提前结算的摘牌掩码。
@@ -262,6 +269,8 @@ def coupon_cashflows(funds, dates, symbols, *, delist=None, calls=None):
         if call.get("status") == CALL_IMPLEMENTED:
             if "last_trade" in call:
                 last = call["last_trade"]
+                if last and exit_on_notice:
+                    last = max(last, call["announcement_date"])
             else:
                 q = np.flatnonzero(p["has_quote"][:, j])
                 last = p.dates[q[-1]] if len(q) else None
@@ -282,11 +291,13 @@ def coupon_cashflows(funds, dates, symbols, *, delist=None, calls=None):
             pay = anniversary.strftime("%Y%m%d")
             if not dates[0] <= pay <= dates[-1]:
                 continue
+            i = int(np.searchsorted(dates, pay))
             if (
                 maturity
                 and abs((maturity - anniversary).days) <= 5
                 and (
                     call.get("status") == MATURITY
+                    and (not exit_on_notice or call["announcement_date"] < dates[i])
                     and price is not None
                     and np.isfinite(price)
                     and price > 0
@@ -296,7 +307,6 @@ def coupon_cashflows(funds, dates, symbols, *, delist=None, calls=None):
                 break
             if maturity and anniversary > maturity:
                 break
-            i = int(np.searchsorted(dates, pay))
             if i >= stop or not p["is_listed"][rows[i], j]:
                 continue
             rate = p["coupon_rate"][rows[i - 1], j] if i else np.nan
@@ -334,6 +344,7 @@ def cb_market(
     include_coupons: bool = False,
     put_events: Sequence[PutEvent] | None = None,
     mark_redemption_gap: bool = False,
+    exit_on_notice: bool = False,
     validate=True,
 ):
     """从可转债面板建回测行情（`funds = ashare.data.open(root).funds()`）。
@@ -342,6 +353,7 @@ def cb_market(
     （block_after_call）。强赎与到期的处理见模块说明：没卖掉的按赎回价了结；`targets()` 默认在最后交易日前
     exit_days 个交易日清仓。默认不单独入账票息，include_coupons=True 时按周年日派息。
     mark_redemption_gap 为真时，窗口末尾未到摘牌日的停牌估值期也按赎回价估值。
+    exit_on_notice 为真时，实施强赎或到期公告的下一交易日起清仓，不推断末次成交日。
     """
     import panelbt as bt
     from panelbt.markets.ashare import tradability
@@ -379,8 +391,11 @@ def cb_market(
     delist = np.asarray(p["delist"], dtype=bool).copy()
 
     # 赎回：每只债取第一次「实施强赎」公告，否则取「到期赎回」公告。
-    chosen = _redemptions(funds.table("cb", "calls"), codes)
-    last_quote = _quote_end(funds, None if symbols is None else list(codes))
+    chosen = _redemptions(
+        funds.table("cb", "calls"), codes, before=dates[-1] if exit_on_notice else None
+    )
+    if not exit_on_notice:
+        last_quote = _quote_end(funds, None if symbols is None else list(codes))
     redemption = np.full(n, np.nan)
     exit_rows = np.full(n, t, dtype=np.int64)
     decision_rows = np.full(n, t, dtype=np.int64)
@@ -394,18 +409,46 @@ def cb_market(
     for j, code in enumerate(codes):
         code = str(code)
         stop = np.flatnonzero(delist[:, j])
-        last = last_quote[j]
         if code not in chosen:
             if len(stop):
                 diag["delisted_without_redemption"].append(code)
             continue
         call = chosen[code]
-        call["last_trade"] = last
         status, announced, value = (
             call["status"],
             call["announcement_date"],
             call["redemption_price"],
         )
+        if exit_on_notice:
+            row = int(np.searchsorted(dates, announced, side="right"))
+            # 票息也不准从全段行情倒推交易截止日。缺公告价格时不假设面值兑付。
+            call["last_trade"] = call.get("record_date")
+            if len(stop) and stop[0] < row:
+                diag["delisted_without_redemption"].append(code)
+                continue
+            exit_rows[j] = row
+            can_buy[row:, j] = False
+            diag["exits"] += 1
+            if value is None or not np.isfinite(value) or value <= 0:
+                diag["redemption_price_missing"].append(code)
+                continue
+            redemption[j] = value
+            # 公告后有成交仍按市价，缺行情暂按已知兑付价估值。摘牌日才结算。
+            end = int(stop[0]) if len(stop) else t
+            gap = ~ok[row:end, j]
+            close[row:end, j][gap] = value
+            if len(stop):
+                # 引擎按前一行估值变现。直接摘牌时先当日标价，下一行盘前到账。
+                if end == row or ok[end - 1, j]:
+                    close[end, j] = value
+                    delist[end, j] = False
+                    if end + 1 < t:
+                        delist[end + 1, j] = True
+                    diag["delist_row_moved"] += 1
+                diag["settled_at_redemption"] += 1
+            continue
+        last = last_quote[j]
+        call["last_trade"] = last
         if value is None or not np.isfinite(value):
             value = 100.0
             diag["redemption_price_missing"].append(code)
@@ -477,7 +520,12 @@ def cb_market(
     coupons = None
     if include_coupons:
         coupons, stats = coupon_cashflows(
-            funds, dates, codes, delist=delist, calls=chosen
+            funds,
+            dates,
+            codes,
+            delist=delist,
+            calls=chosen,
+            exit_on_notice=exit_on_notice,
         )
         diag.update(stats)
     market = bt.Market(

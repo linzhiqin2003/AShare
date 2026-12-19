@@ -79,6 +79,7 @@ onUnmounted(() => { clearTimeout(debounce); window.removeEventListener('hashchan
               <BacktestConfig v-else-if="options" :model-value="current.backtest.settings" :options="options" :disabled="busy" @update:model-value="current.backtest.settings = $event" />
             </div>
             <div class="runbar">
+              <a href="#/cb" class="button" style="text-decoration:none">转债研究</a>
               <button v-if="busy" class="button primary grow" @click="r.cancelCurrent(current)"><Square :size="12" />取消</button>
               <button v-else class="button primary grow" :disabled="!runnable" @click="r.runCurrent(current)"><Play :size="13" />运行 {{ count || 0 }} 组<span class="run-key">⌘↵</span></button>
             </div>

@@ -20,6 +20,7 @@ def test_every_command_json_snapshot(
     from ashare.cli.core import store
 
     extra = {
+        "cb research": ["--fields"],
         "help": [],
         "guide": ["windows"],
         "status": [],

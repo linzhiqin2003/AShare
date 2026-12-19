@@ -1,4 +1,13 @@
 {
+  "cb research": {
+    "exit": 0,
+    "keys": [
+      "defaults",
+      "exposures",
+      "fields",
+      "scenarios"
+    ]
+  },
   "help": {
     "exit": 0,
     "keys": [
