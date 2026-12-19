@@ -106,8 +106,11 @@ def worker_main(incoming, outgoing, data_root, result_root, parent):
     configure_logging(result_root)
     import panelops
 
+    from ashare.factor.library import RESEARCH_FIELDS
+
     from ..config import ops_threads
     from ..language import parse
+    from . import settings as config
     from .engine import run_backtest
 
     panelops.set_num_threads(ops_threads())
@@ -126,9 +129,26 @@ def worker_main(incoming, outgoing, data_root, result_root, parent):
         started = time.perf_counter()
         try:
             outgoing.put((key, "progress", "loading"))
-            if panel is None:
-                panel = PanelCache(data_root)
             expression = parse(source)[0].expression
+            if RESEARCH_FIELDS.keys() & expression.fields:
+                # 按提交时的研究快照核对身份。不能把排队期间更新的结果写入旧缓存。
+                if (
+                    panel is None
+                    or config.identity(
+                        expression.digest, settings, panel.data.research_version
+                    )
+                    != key
+                ):
+                    panel = PanelCache(data_root)
+                if (
+                    config.identity(
+                        expression.digest, settings, panel.data.research_version
+                    )
+                    != key
+                ):
+                    raise RuntimeError("研究数据在排队期间已变化，请重新提交")
+            elif panel is None or panel.version != panel.data.version:
+                panel = PanelCache(data_root)
             outputs = run_backtest(
                 panel,
                 expression,

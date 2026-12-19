@@ -1,7 +1,9 @@
 """市场无关的公开读取接口：统一字段、单位和只读数组。"""
 
 import json
+import re
 import tempfile
+from dataclasses import asdict
 from functools import cached_property
 from pathlib import Path
 
@@ -11,12 +13,37 @@ import polars as pl
 from .aliases import CanonicalStore
 from .catalog import (
     BENCHMARKS,
+    DATASETS,
     FIELDS,
     PUBLIC_FLOAT_COLUMNS,
     PUBLIC_TABLES,
     SYMBOL_ALIASES,
     TABLE_DATES,
 )
+from .equity_fields import EQUITY_HELP, describe
+from .equity_read import EquityMatrix
+from .financial_terms import TERMS, source_reference
+from .moneyflow import (
+    FLOW_DIFF,
+    FLOW_HELP,
+    FLOW_RAW,
+    MAIN,
+    TOTALS,
+    flow_arrays,
+    flow_table,
+)
+from .pit import PITMatrix, pit_columns, pit_events
+from .pit_fields import (
+    ALL_PIT,
+    ALL_SPECS,
+    PIT_HELP,
+    RATIOS,
+    WIDE_HELP,
+    WIDE_META,
+    PITField,
+)
+from .research_archive import ResearchArchive, check_policy
+from .stock_fields import SOURCE_ERROR, Published, PublishedMatrix
 from .store import Store
 from .sync import compact
 
@@ -51,6 +78,8 @@ class Panel:
         self.symbols.flags.writeable = False
         self._arrays, self.version = arrays, version
         self._action_slice = action_slice
+        self._pit = None
+        self._equity = None
 
     @cached_property
     def _actions(self):
@@ -84,6 +113,10 @@ class Panel:
         return self._actions
 
     def __getitem__(self, name):
+        if self._pit is not None and name in self._pit.keys:
+            return self._pit[name]
+        if self._equity is not None and name in self._equity.keys:
+            return self._equity[name]
         return self._arrays[name]
 
     @property
@@ -91,8 +124,81 @@ class Panel:
         return len(self.dates), len(self.symbols)
 
 
+def research_field(name):
+    """静态口径与依赖，不访问行情或清单，也不猜测本机的实际覆盖。"""
+    if name in EQUITY_HELP:
+        return describe(name)
+    financial = name in ALL_PIT
+    unit, detail = (ALL_PIT if financial else FLOW_HELP)[name]
+    if name in ALL_SPECS:
+        spec = ALL_SPECS[name]
+        lineage = dict(
+            table=spec.source,
+            column=spec.column,
+            mode=spec.mode,
+            lag=spec.lag,
+            scale=spec.scale,
+            company_type=spec.stream[1],
+        )
+        if spec.wide:
+            lineage.update(
+                WIDE_META[name],
+                reference=source_reference(spec.source),
+                archive=spec.stream[0],
+                family=spec.family,
+            )
+        elif name in TERMS:
+            term = TERMS[name]
+            lineage.update(
+                source_unit=term.source_unit,
+                period_basis=term.basis,
+                reference=term.reference,
+            )
+        else:
+            # 同比等派生值取 spec.unit 才是底层金额的单位。最终返回单位见 help。
+            lineage.update(
+                source_unit={1.0: spec.unit, 0.01: "%", 10000.0: "万元"}[spec.scale],
+                reference=source_reference(spec.source),
+            )
+    elif name in RATIOS:
+        lineage = dict(
+            dependencies=tuple(dict.fromkeys(k for k in RATIOS[name][:3] if k))
+        )
+    elif name in FLOW_RAW:
+        col, scale = FLOW_RAW[name]
+        lineage = dict(
+            table="moneyflow",
+            column=col,
+            scale=scale,
+            source_unit=DATASETS["moneyflow"].units[col],
+            period_basis="交易日",
+            reference=source_reference("moneyflow"),
+        )
+    else:
+        dependencies = FLOW_DIFF | {
+            "mf_net_main_amount": MAIN,
+            "mf_reconciled": ("amount", *TOTALS["buy"], *TOTALS["sell"]),
+        }
+        lineage = dict(dependencies=dependencies[name])
+    return dict(
+        name=name,
+        unit=unit,
+        dtype="float64",
+        description=detail,
+        known_at=(
+            "公告与实际公告取较晚日，次交易日起" if financial else "沪深交易日盘后"
+        ),
+        policy="disclosed",
+        policies=("disclosed", "observed"),
+        source="Tushare Pro",
+        historical_revisions=True,
+        coverage=None,
+        **lineage,
+    )
+
+
 class Data:
-    def __init__(self, root=None, market="cn"):
+    def __init__(self, root=None, market="cn", *, stock_fields="auto"):
         if market in ("hk", "us"):
             # 港股、美股的面板由 OverseasData 读取（ashare.data.open(root, market="hk") 会自动分派）。
             raise ValueError(
@@ -108,6 +214,18 @@ class Data:
         self._store = CanonicalStore(
             self._store, self._meta.get("aliases", []) if self._meta else []
         )
+        self._research = ResearchArchive(
+            self._store, self._meta["symbols"] if self._meta else ()
+        )
+        if stock_fields not in ("auto", "raw", "published"):
+            raise ValueError("stock_fields 必须为 auto、raw 或 published")
+        public = self._store.root / "stock_fields"
+        use_public = stock_fields == "published" or (
+            stock_fields == "auto"
+            and (public / "current.json").exists()
+            and not self._research.has_local_sources
+        )
+        self._published = Published(public, self._meta) if use_public else None
 
     def _require(self):
         if self._meta is None:
@@ -124,8 +242,36 @@ class Data:
     def version(self):
         return self._meta["version"] if self._meta else self._store.version
 
-    def fields(self):
-        return tuple(FIELDS)
+    def fields(self, *, include_research=False):
+        """默认列出已构建行情字段，可选附加按需展开的研究字段目录。"""
+        if not include_research:
+            return tuple(FIELDS)
+        base = (*FIELDS, *PIT_HELP, *FLOW_HELP)
+        if self._published is not None:
+            self._published.require()
+            if self._published.meta["format"] == "ashare.stock_fields/1":
+                return base
+        return (*base, *WIDE_HELP, *EQUITY_HELP)
+
+    @property
+    def research_version(self):
+        """含扩展源历史的默认版本。带自定义策略时以实际返回的 panel.version 为准。"""
+        if self._published is not None:
+            return self._published.research_version(self.version)
+        return self._research.version(self.version, "disclosed", 270, {})
+
+    def fields_status(self):
+        """只读返回当前扩展字段（下载版或本地源）的紧凑覆盖状态。"""
+        if self._published is not None:
+            return self._published.status_info()
+        if self._research.has_local_sources:
+            return {
+                "available": True,
+                "source": "raw",
+                "exact_panel_match": True,
+                "is_subset": False,
+            }
+        return {"available": False}
 
     def has_corporate_actions(self):
         return (
@@ -143,6 +289,8 @@ class Data:
             return tuple(source[k] for k in ("days", "cols", "split", "cash_div"))
 
     def field(self, name):
+        if name in ALL_PIT or name in FLOW_HELP or name in EQUITY_HELP:
+            return research_field(name)
         if name not in FIELDS:
             raise KeyError(
                 f"字段 {name!r} 不存在；可用字段：{', '.join(self.fields())}；采集后请运行 build-panel"
@@ -164,14 +312,121 @@ class Data:
             else None,
         }
 
+    def field_quality(self, name):
+        """下载版本内的实际覆盖和风险。原始库没有被封版的统计，不借用其他版本数字。"""
+        if name not in self.fields(include_research=True):
+            raise KeyError(name)
+        return self._published.quality(name) if self._published is not None else None
+
+    def context_table(self, name):
+        """取独立市场序列或现况核对表。市场序列须先按 available_on 截取版本。"""
+        from .field_context import table
+
+        self._require()
+        return table(self, name)
+
+    def audit_reports(self, source, kind, columns=None):
+        """仅用于核查的 11、12 类旧报表，原披露日不能用作标签可见日。"""
+        from .field_audit import audit_reports
+
+        self._require()
+        return audit_reports(self, source, kind, columns)
+
+    def audit_prices(self, source, year, columns=None):
+        """单独读取前复权和周月线核查列。不是历史时点可得的表达式字段。"""
+        from .field_price_audit import prices
+
+        self._require()
+        return prices(self, source, year, columns)
+
+    def pit_columns(self, source, *, wide=False, family="consolidated"):
+        """查可用于自定义财务科目的数值列、出现报告期和现有字段。"""
+        if self._published is not None:
+            raise ValueError(SOURCE_ERROR)
+        return pit_columns(self._research, source, wide=wide, family=family)
+
+    def pit(
+        self,
+        fields,
+        start=None,
+        end=None,
+        symbols=None,
+        *,
+        policy="disclosed",
+        max_age_days=270,
+    ):
+        """按时点取数。fields 可为登记名列表，或 {自定义名称: PITField(...)}。"""
+        custom = fields if isinstance(fields, dict) else None
+        return self.panel(
+            fields,
+            start,
+            end,
+            symbols,
+            policy=policy,
+            max_age_days=max_age_days,
+            custom=custom,
+        )
+
+    def pit_events(self, name, *, symbols=None, policy="disclosed"):
+        """追溯一个直接科目的各个版本。value 为换算后的源值，尚未做 TTM 等变换。"""
+        self._require()
+        if self._published is not None:
+            raise ValueError(SOURCE_ERROR)
+        spec = name if isinstance(name, PITField) else ALL_SPECS[name]
+        return pit_events(
+            self._research,
+            spec,
+            np.asarray(self._meta["dates"], dtype="U8"),
+            symbols,
+            policy,
+        )
+
     def panel(
-        self, fields, start=None, end=None, symbols=None, *, include_actions=True
+        self,
+        fields,
+        start=None,
+        end=None,
+        symbols=None,
+        *,
+        policy="disclosed",
+        max_age_days=270,
+        custom=None,
+        include_actions=True,
     ):
         """按字段和日期读取。仅做分组研究时可关闭整代公司行为档案的加载。"""
         self._require()
+        check_policy(policy)
+        if max_age_days is not None and (
+            type(max_age_days) is not int or max_age_days < 0
+        ):
+            raise ValueError("max_age_days 必须是非负整数或 None")
+        custom = dict(custom or {})
+        for k, item in custom.items():
+            if (
+                not isinstance(item, PITField)
+                or not re.fullmatch(r"[a-z][a-z0-9_]*", k)
+                or k in self.fields(include_research=True)
+            ):
+                raise ValueError(f"自定义财务字段 {k!r} 需要唯一名称和 PITField 定义")
         if isinstance(fields, str):
             fields = [fields]
-        for name in fields:
+        fields = list(dict.fromkeys(fields))
+        fiscal = [k for k in fields if k in ALL_PIT or k in custom]
+        flows = [k for k in fields if k in FLOW_HELP]
+        extra = [k for k in fields if k in EQUITY_HELP]
+        research = set(fiscal + flows + extra)
+        core = [k for k in fields if k not in research]
+        hidden = []
+        for k in (
+            ("is_listed", "has_quote", "amount")
+            if flows
+            else ("is_listed",)
+            if fiscal or extra
+            else ()
+        ):
+            if k not in core:
+                hidden.append(k)
+        for name in (*core, *hidden):
             self.field(name)
             if name not in self._meta["fields"]:
                 raise FileNotFoundError(
@@ -204,7 +459,7 @@ class Data:
             raise ValueError("symbols 不允许重复")
         arrays = {}
         temporary = None
-        for name in fields:
+        for name in (*core, *hidden):
             full = np.load(self._path / f"{name}.npy", mmap_mode="r")
             if full_width:
                 arrays[name] = full[row_slice]
@@ -224,14 +479,58 @@ class Data:
                 None if full_width else indices,
                 len(codes),
             )
-        return Panel(
+        panel = Panel(
             dates[row_slice],
-            np.array(requested),
+            np.array(requested, dtype=codes.dtype),
             arrays,
             self.version,
             temporary,
             action_slice=action_slice,
         )
+        if extra:
+            panel._equity = EquityMatrix(
+                self._research, self._published, panel, dates, extra, policy
+            )
+        if research:
+            if self._published is not None:
+                if policy != "disclosed" or max_age_days != 270 or custom:
+                    raise ValueError(SOURCE_ERROR)
+                panel.version = self.research_version
+                unavailable = set(fields) - set(self.fields(include_research=True))
+                if unavailable:
+                    raise ValueError(
+                        f"当前下载版不含 {sorted(unavailable)}，请同步新版 cn-fields"
+                    )
+                if fiscal:
+                    panel._pit = PublishedMatrix(self._published, panel, fiscal)
+                if flows:
+                    arrays.update(self._published.flows(panel, flows))
+                for k in hidden:
+                    del arrays[k]
+                return panel
+            panel.version = self._research.version(
+                self.version,
+                policy,
+                max_age_days,
+                {k: asdict(v) for k, v in custom.items()},
+            )
+            if fiscal:
+                panel._pit = PITMatrix(
+                    self._research,
+                    panel,
+                    fiscal,
+                    policy,
+                    max_age_days,
+                    custom,
+                    full_width=full_width,
+                )
+            if flows:
+                for k, v in flow_arrays(self._research, panel, flows, policy).items():
+                    v.flags.writeable = False
+                    arrays[k] = v
+            for k in hidden:
+                del arrays[k]
+        return panel
 
     def futures(self):
         """境内期货（全部交易所）的读取入口，见 ``FuturesData``；不依赖股票面板。"""
@@ -314,7 +613,19 @@ class Data:
         )
         return names.join(spans, on="symbol", how="inner").sort("symbol")
 
-    def table(self, name, start=None, end=None, symbols=None):
+    def table(self, name, start=None, end=None, symbols=None, *, policy="disclosed"):
+        if name == "moneyflow":
+            if self._published is not None:
+                raise ValueError(SOURCE_ERROR)
+            return flow_table(
+                self._research,
+                compact(start) if start else None,
+                compact(end) if end else None,
+                symbols,
+                policy=policy,
+            )
+        if policy != "disclosed":
+            raise ValueError("财报时点回放请使用 pit 或 pit_events")
         if name == "symbol_aliases":
             return pl.DataFrame(SYMBOL_ALIASES).lazy()
         if name not in PUBLIC_TABLES:

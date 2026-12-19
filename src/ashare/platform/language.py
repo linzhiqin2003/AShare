@@ -11,10 +11,11 @@ import operator
 from dataclasses import dataclass
 from functools import lru_cache
 
+from ashare.data import base_field_labels
 from ashare.factor import Expr, call, constant, field
 from ashare.factor.formula import dsl
 from ashare.factor.formula.plugins import discover
-from ashare.factor.library import FIELDS, default_registry
+from ashare.factor.library import FIELDS, RESEARCH_FIELDS, default_registry
 
 MAX_SOURCE = 16000
 MAX_NODES = 512
@@ -52,6 +53,7 @@ _SPECS = [
     ("max", "maximum", "x, y", "逐元素取大"),
     ("min", "minimum", "x, y", "逐元素取小"),
     ("where", "where", "condition, if_true, if_false", "按条件选择数值"),
+    ("keep_where", "keep_where", "condition, x", "条件为 1 时保留 x，其余为空"),
     ("adv", "adv", "window", "滚动平均成交额，单位元"),
 ]
 OPERATORS = {
@@ -60,6 +62,10 @@ OPERATORS = {
 }
 ALIASES = {name: target for name, target, _, _ in _SPECS}
 FIELD_HELP = {
+    **{
+        k: f"{desc}，{unit}，{'沪深盘后' if k.startswith('mf_') else '披露后下一交易日'}（历史代理）"
+        for k, (unit, desc) in RESEARCH_FIELDS.items()
+    },
     "open": "复权开盘价",
     "high": "复权最高价",
     "low": "复权最低价",
@@ -369,47 +375,4 @@ def suggested_name(source):
     return call_node.func.id if call_node else "signal"
 
 
-FIELD_LABELS = {
-    "open": "开盘价",
-    "high": "最高价",
-    "low": "最低价",
-    "close": "收盘价",
-    "volume": "成交量",
-    "vwap": "成交均价",
-    "returns": "日收益率",
-    "cap": "总市值",
-    "amount": "成交额",
-    "turnover": "换手率",
-    "adj_factor": "复权因子",
-    "previous_close": "昨收价",
-    "upper_limit": "涨停价",
-    "lower_limit": "跌停价",
-    "total_market_cap": "总市值",
-    "float_market_cap": "流通市值",
-    "total_shares": "总股本",
-    "float_shares": "流通股本",
-    "free_shares": "自由流通股本",
-    "industry": "行业",
-    "listing_age": "上市天数",
-    "is_listed": "是否上市",
-    "is_st": "是否 ST",
-    "is_suspended": "是否停牌",
-    "has_quote": "是否有行情",
-    "tradable": "是否可交易",
-    "pe": "市盈率",
-    "pe_ttm": "滚动市盈率",
-    "pb": "市净率",
-    "ps": "市销率",
-    "ps_ttm": "滚动市销率",
-    "dividend_yield": "股息率",
-    "dividend_yield_ttm": "滚动股息率",
-    "cash_dividend": "现金分红",
-    "split": "拆股比例",
-    "delist": "是否退市",
-    "action_source": "公司行为来源",
-    "industry_source": "行业来源",
-    **{f"member_csi{code}": f"中证{code}成分" for code in (300, 500, 1000, 2000)},
-    **{f"weight_csi{code}": f"中证{code}权重" for code in (300, 500, 1000, 2000)},
-    "member_csi_all": "全指成分",
-    "weight_csi_all": "全指权重",
-}
+FIELD_LABELS = {**base_field_labels(), "returns": "日收益率", "cap": "总市值"}

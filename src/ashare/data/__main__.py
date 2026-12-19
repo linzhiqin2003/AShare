@@ -6,7 +6,7 @@ import json
 import logging
 from datetime import date, timedelta
 
-from . import oss_sync
+from . import equity_sync, export_fields, oss_sync, research_sync, research_verify
 from .catalog import DATASETS, FUND_DATASETS, FUTURES_DATASETS
 from .maintenance import collect_garbage, disk_usage
 from .panel import build
@@ -21,6 +21,10 @@ def main(argv=None):
     parser.add_argument("--root")
     parser.add_argument("--market", default="cn")
     commands = parser.add_subparsers(dest="command", required=True)
+    research_sync.add_parser(commands)
+    equity_sync.add_parser(commands)
+    research_verify.add_parser(commands)
+    export_fields.add_parser(commands)
     collect = commands.add_parser("sync")
     collect.add_argument(
         "--start", default=(date.today() - timedelta(days=61)).isoformat()
@@ -142,6 +146,10 @@ def main(argv=None):
         oss_argv.extend(["--jobs", str(args.jobs)])
         if args.dry_run:
             oss_argv.append("--dry-run")
+        if args.fields_groups is not None:
+            oss_argv.extend(["--fields-groups", args.fields_groups])
+        if args.fields_years is not None:
+            oss_argv.extend(["--fields-years", args.fields_years])
         if args.ossutil != "ossutil":
             oss_argv.extend(["--ossutil", args.ossutil])
         return oss_sync.main(oss_argv)
@@ -159,8 +167,23 @@ def main(argv=None):
             f"{args.command} 只用于 A 股（--market cn）；港股、美股请用 sync-overseas、"
             "select-sample-overseas、build-overseas、verify-overseas"
         )
-    store = Store(args.root, args.market)
     logging.basicConfig(level=logging.INFO)
+    if args.command == "sync-equity":
+        print(json.dumps(equity_sync.run(args), ensure_ascii=False, indent=2))
+        return
+    if args.command == "export-fields":
+        print(json.dumps(export_fields.run(args), ensure_ascii=False, indent=2))
+        return
+    if args.command == "sync-research":
+        print(json.dumps(research_sync.run(args), ensure_ascii=False, indent=2))
+        return
+    if args.command == "verify-research":
+        report = research_verify.run(args)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if report["status"] == "fail":
+            raise SystemExit(1)
+        return
+    store = Store(args.root, args.market)
     if args.command == "sync":
 
         async def run():

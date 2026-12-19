@@ -19,6 +19,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from ashare.factor.library import RESEARCH_FIELDS
 from ashare.factor.windows import IS, VALIDATION
 from ashare.ledger import code_version
 
@@ -144,15 +145,25 @@ def _build_router(jobs, data_root, default_benchmark):
         else:
             settings.pop("benchmark", None)
         name = body.name.strip() or suggested_name(body.source)
-        version = data_version()
+        snapshot = None
+        if any(RESEARCH_FIELDS.keys() & v.expression.fields for v in variants):
+            import ashare.data
+
+            snapshot = ashare.data.open(data_root)
         groups = {}  # 身份 → (组名, 这一组的表达式)；同一身份的两组只跑一次
         for variant in variants:
+            if snapshot is None:
+                version = data_version()
+            elif RESEARCH_FIELDS.keys() & variant.expression.fields:
+                version = snapshot.research_version
+            else:
+                version = snapshot.version
             key = config.identity(variant.expression.digest, settings, version)
             # 单个表达式照旧存原文（含注释）；多组存展开后的那一组，工作进程逐个解析。
             text = body.source if len(variants) == 1 else variant.source
-            groups.setdefault(key, (" · ".join(variant.parameters), text))
+            groups.setdefault(key, (" · ".join(variant.parameters), text, version))
         # 同一批连续入队：工作进程依次计算，面板字段与证券上下文只读一次。
-        for key, (_, text) in groups.items():
+        for key, (_, text, version) in groups.items():
             jobs.submit(
                 key,
                 name,
@@ -163,7 +174,7 @@ def _build_router(jobs, data_root, default_benchmark):
                 code(),
             )
         items = [
-            jobs.status(key) | {"label": label} for key, (label, _) in groups.items()
+            jobs.status(key) | {"label": label} for key, (label, _, _) in groups.items()
         ]
         first = {k: v for k, v in items[0].items() if k != "label"}
         return first | ({"name": name} if len(items) > 1 else {}) | {"variants": items}

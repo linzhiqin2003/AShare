@@ -161,6 +161,11 @@ def where(condition, if_true, if_false):
     return call("where", condition, if_true, if_false)
 
 
+def keep_where(condition, x):
+    """掩码为 1 时保留原值，其余位置给 NaN。"""
+    return ops.keep_where(call("eq", condition, 1), x)
+
+
 # ---- 时间序列（窗口必须满） ------------------------------------------------------
 
 

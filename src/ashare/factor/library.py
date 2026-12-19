@@ -3,6 +3,8 @@
 import math
 from dataclasses import dataclass
 
+from ashare.data import research_fields
+
 from .expression import Expr, call, field
 
 # 由数据层 metadata.fields 的字段名和单位生成；不在因子层重命名或缩放。
@@ -54,6 +56,8 @@ FIELDS = {
     "weight_csi500": ("比例", "weight_csi500"),
     "weight_csi_all": ("比例", "weight_csi_all"),
 }
+RESEARCH_FIELDS = research_fields()
+FIELDS.update({k: (unit, k) for k, (unit, _) in RESEARCH_FIELDS.items()})
 
 
 def adjusted_close():

@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field, replace
 
+from .equity_sources import FEEDS, source_keys
+
 
 @dataclass(frozen=True)
 class Dataset:
@@ -273,7 +275,7 @@ for name in FINANCIAL:
         "",
         api=name + "_vip",
         date="ann_date",
-        known_at="实际公告日下一交易日；未构建时点面板",
+        known_at="公告与实际公告取较晚日，下一交易日可用；时点查询见 Data.pit",
         units={"*": "见原始响应字段；未经声明的列不公开"},
     )
 
@@ -346,6 +348,46 @@ for name in INDEXES:
     add(f"member_{name}", "index_weight", "", "布尔", dtype="bool")
 
 DAILY_DATASETS = [n for n, d in DATASETS.items() if d.partition != "report"]
+
+# 研究源独立同步，不能成为旧行情库、夜间交易任务的硬依赖。
+STATEMENTS = ("income", "balancesheet", "cashflow")
+REPORT_TYPES = {"1": "", "4": "_restated", "5": "_original"}
+REPORT_SOURCES = {
+    base + suffix: (base, kind)
+    for base in STATEMENTS
+    for kind, suffix in REPORT_TYPES.items()
+}
+for _name, (_base, _kind) in REPORT_SOURCES.items():
+    if _kind != "1":
+        DATASETS[_name] = replace(
+            DATASETS[_base],
+            name=_name,
+            params={"report_type": _kind},
+            raw_dir=f"{_base}_vip/type_{_kind}",
+        )
+FLOW_SIZES = {"sm": "small", "md": "medium", "lg": "large", "elg": "xlarge"}
+FLOW_COLUMNS = {
+    f"{side}_{raw}_{kind}": (f"mf_{side}_{size}_{metric}", scale)
+    for raw, size in FLOW_SIZES.items()
+    for side in ("buy", "sell")
+    for kind, metric, scale in (("amount", "amount", 10000), ("vol", "volume", 100))
+}
+FLOW_COLUMNS.update(
+    net_mf_amount=("mf_net_amount", 10000), net_mf_vol=("mf_net_volume", 100)
+)
+DATASETS["moneyflow"] = dataset(
+    "moneyflow",
+    "day",
+    "ts_code,trade_date",
+    ",".join(("ts_code", "trade_date", *FLOW_COLUMNS)),
+    limit=6000,
+    coverage_start="20100101",
+    empty_allowed=False,
+    units={col: "万元" if col.endswith("amount") else "手" for col in FLOW_COLUMNS},
+    known_at="交易日盘后；历史回填不保证实际到达时间",
+)
+RESEARCH_DATASETS = frozenset({"moneyflow", *FINANCIAL, *REPORT_SOURCES})
+OPTIONAL_DATASETS = RESEARCH_DATASETS.difference(FINANCIAL)
 TABLE_RENAMES = {
     "ts_code": "symbol",
     "trade_date": "date",
@@ -544,6 +586,11 @@ for _name, _mapping in FINANCIAL.items():
     }
     TABLE_DATES[_name] = "announcement_date"
 PUBLIC_TABLES["dividend"] = {raw: (public, 1) for raw, public in TABLE_RENAMES.items()}
+PUBLIC_TABLES["moneyflow"] = {
+    "ts_code": ("symbol", 1),
+    "trade_date": ("date", 1),
+    **FLOW_COLUMNS,
+}
 TABLE_DATES["dividend"] = "ex_date"
 
 # 2026-11-12 本库实测首个非空分区；静态表为分区名，不推断接口更早不可用。
@@ -1139,3 +1186,24 @@ OVERSEAS_DATASETS = {
 }
 ALL_DATASETS.update(OVERSEAS_DATASETS)
 assert not set(DATASETS) & set(OVERSEAS_DATASETS)
+
+# 仅加入按源取声明的目录，不混入股票的常规行情日更。
+assert not set(ALL_DATASETS) & FEEDS.keys()
+EQUITY_DATASETS = {
+    key: dataset(
+        key,
+        "equity_" + spec.partition,
+        source_keys(key, spec),
+        spec.columns,
+        api=spec.api,
+        date=spec.date,
+        limit=spec.limit,
+        params=spec.params,
+        raw_dir="equity/" + key,
+        coverage_start=spec.start,
+        known_at="扩展源按字段定义可见时间，不按分区名判断",
+    )
+    for key, spec in FEEDS.items()
+}
+ALL_DATASETS.update(EQUITY_DATASETS)
+VERSIONED_DATASETS = RESEARCH_DATASETS.union(EQUITY_DATASETS)

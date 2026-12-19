@@ -31,6 +31,7 @@ space = Space(fields={"close": "price", "volume": "volume"},
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -46,17 +47,18 @@ class Unit:
     price: int = 0
     volume: int = 0
     log: bool = False
+    days: int = 0
 
     @property
     def dimensionless(self):
-        return self.price == 0 and self.volume == 0 and not self.log
+        return self.price == self.volume == self.days == 0 and not self.log
 
     def __str__(self):
         if self.dimensionless:
             return "1"
         base = "·".join(
             f"{n}^{e}" if e != 1 else n
-            for n, e in (("价格", self.price), ("量", self.volume))
+            for n, e in (("价格", self.price), ("量", self.volume), ("天", self.days))
             if e
         )
         return f"log({base or '1'})" if self.log else base
@@ -93,7 +95,11 @@ def _mul(units, op):
     sign = 1 if op == "multiply" else -1
     if a.log or b.log:
         return a if a.log else (b if op == "multiply" else _raise(op))
-    return Unit(a.price + sign * b.price, a.volume + sign * b.volume)
+    return Unit(
+        a.price + sign * b.price,
+        a.volume + sign * b.volume,
+        days=a.days + sign * b.days,
+    )
 
 
 def _raise(op):
@@ -112,7 +118,7 @@ def _log(units, op):
     a = units[0]
     if a.log:
         raise Invalid("log: 不能对对数再取对数")
-    return ONE if a.dimensionless else Unit(a.price, a.volume, True)
+    return ONE if a.dimensionless else Unit(a.price, a.volume, True, a.days)
 
 
 def _delta(units, op):
@@ -289,9 +295,48 @@ class Space:
         """默认空间：量价基础字段 + 常用时序／截面算子，深度 3、最多 7 个节点。"""
         return cls(**overrides)
 
+    def with_research(self, *names):
+        """在原有空间中显式加入预置研究字段，返回新空间。不会加载数据。"""
+        from ..library import RESEARCH_FIELDS
+
+        dimensions = {
+            "元": UNITS["amount"],
+            "股": UNITS["volume"],
+            "元/股": UNITS["price"],
+            "倍": ONE,
+            "次": ONE,
+            "天": Unit(days=1),
+            "比例": ONE,
+            "标记": ONE,
+            **dict.fromkeys(
+                ("家", "户", "人", "名次", "点", "原刻度", "级", "行业编码"), ONE
+            ),
+            "港元/股": UNITS["price"],
+            "张": UNITS["volume"],
+            "元/张": UNITS["price"],
+            "份": UNITS["volume"],
+            "元/份": UNITS["price"],
+            "只": ONE,
+            "分钟": Unit(days=1),
+            "年": Unit(days=1),
+        }
+        fields = dict(self.fields)
+        for name in names:
+            if name not in RESEARCH_FIELDS:
+                raise ValueError(f"未知的研究字段 {name!r}")
+            unit = dimensions[RESEARCH_FIELDS[name][0]]
+            if name in fields and fields[name] != unit:
+                raise ValueError(f"研究字段 {name} 的量纲与已有定义冲突")
+            fields[name] = unit
+        return dataclasses.replace(self, fields=fields)
+
     def describe(self):
         return {
-            "fields": {k: [u.price, u.volume, u.log] for k, u in self.fields.items()},
+            # 未用天数维度的空间保留原有序列化和摘要。
+            "fields": {
+                k: [u.price, u.volume, u.log] + ([u.days] if u.days else [])
+                for k, u in self.fields.items()
+            },
             "ops": {k: v for k, v in self._grids.items()},
             "max_depth": self.max_depth,
             "max_nodes": self.max_nodes,

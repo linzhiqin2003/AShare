@@ -17,6 +17,30 @@ import pytest
         ),
         ("spec", "ashare.data.spec.__main__", ["seal", "PACKAGE"], ["seal", "PACKAGE"]),
         (
+            "data sync-research",
+            "ashare.data.__main__",
+            ["--quarters", "8", "--root", "LOCAL"],
+            ["--root", "LOCAL", "sync-research", "--quarters", "8"],
+        ),
+        (
+            "data sync-equity",
+            "ashare.data.__main__",
+            ["--datasets", "slb_sec", "slb_len_mm", "--root", "LOCAL"],
+            ["--root", "LOCAL", "sync-equity", "--datasets", "slb_sec", "slb_len_mm"],
+        ),
+        (
+            "data export-fields",
+            "ashare.data.__main__",
+            ["--output-root", "PUBLISHED", "--root", "INPUT"],
+            ["--root", "INPUT", "export-fields", "--output-root", "PUBLISHED"],
+        ),
+        (
+            "data verify-research",
+            "ashare.data.__main__",
+            ["--datasets", "moneyflow", "--all-fields"],
+            ["verify-research", "--datasets", "moneyflow", "--all-fields"],
+        ),
+        (
             "spec",
             "ashare.data.spec.__main__",
             ["export", "cn", "PACKAGE", "--root", "LOCAL"],

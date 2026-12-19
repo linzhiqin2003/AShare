@@ -137,6 +137,62 @@ def test_rate_fixture_daily_quota_and_recovery(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("value", "codec"),
+    [
+        ("dummyCredential", "utf-8"),
+        (r"dummy\u0043redential", "utf-8"),
+        ("dummyCredential", "utf-16"),
+    ],
+)
+def test_no_credential_in_decoded_research_rows(monkeypatch, value, codec):
+    dummy = "dummyCredential"
+    monkeypatch.setenv("TUSHARE_TOKEN", dummy)
+    raw = ('{"code":0,"data":{"fields":["field"],"items":[["' + value + '"]]}}').encode(
+        codec
+    )
+
+    async def run():
+        async with Tushare(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, content=raw))
+        ) as client:
+            with pytest.raises(SourceError, match="protocol") as error:
+                await client.fetch("factor_value", {})
+            assert dummy not in str(error.value)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("number", [10**70, -(10**70), 10**400])
+def test_oversized_factor_value_uses_declared_numeric_type(monkeypatch, number):
+    monkeypatch.setenv("TUSHARE_TOKEN", "dummyCredential")
+    payload = {
+        "code": 0,
+        "data": {
+            "fields": ["factor_name", "factor_value"],
+            "items": [["a", number], ["b", 1], ["c", 0.25], ["d", None]],
+        },
+    }
+
+    async def run():
+        async with Tushare(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+        ) as client:
+            if number == 10**400:
+                with pytest.raises(SourceError, match="protocol"):
+                    await client.fetch("factor_value", {})
+                return
+            result = await client.fetch("factor_value", {})
+            assert result.table["factor_value"].to_list() == [
+                float(number),
+                1.0,
+                0.25,
+                None,
+            ]
+
+    asyncio.run(run())
+
+
 def test_budget_per_run_api_buckets_and_total_timeout(tmp_path, monkeypatch):
     monkeypatch.setenv("TUSHARE_TOKEN", "test-secret")
     state = tmp_path / "account.json"

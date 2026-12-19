@@ -451,3 +451,59 @@ def test_real_validator_reads_summary_from_run_table(cli, entry):
         )
     assert reference["id"] == entry
     assert json.loads(reference["summary"]) == saved["summary"]
+
+
+def test_sleep_recovery_keeps_queue_order_and_honors_cancellation(cli_env):
+    """系统睡眠超过心跳期限，仍活着的任务须能恢复，且不能改写别人的状态。"""
+    from ashare.cli.jobs import _reap, _touch, connect
+
+    own = os.getpid()
+    with connect(True) as db:
+        for seq, (key, state, pid, cancelled) in enumerate(
+            [
+                ("active", "running", own, 0),
+                ("first", "queued", own, 0),
+                ("second", "queued", own, 0),
+                ("other", "interrupted", own + 1, 0),
+                ("requested", "interrupted", own, 1),
+                ("failed", "failed", own, 0),
+                ("complete", "complete", own, 0),
+                ("cancelled", "cancelled", own, 1),
+            ]
+        ):
+            db.execute(
+                "INSERT INTO cli_jobs(id, command, status, created, updated, pid, cancel_requested) "
+                "VALUES (?, 'data export-fields', ?, ?, 1, ?, ?)",
+                (key, state, seq, pid, cancelled),
+            )
+        _reap(db)
+        assert (
+            db.execute(
+                "SELECT count(*) FROM cli_jobs WHERE status='interrupted'"
+            ).fetchone()[0]
+            == 5
+        )
+        _touch(db, "second", "queued")
+        _touch(db, "first", "queued")
+        _touch(db, "active", "running")
+        # 较早的心跳不能把正常运行中的进程退回队列。
+        _touch(db, "active", "queued")
+        for other in ("other", "requested", "failed", "complete", "cancelled"):
+            _touch(db, other, "queued")
+        _reap(db)
+        assert [
+            r[0]
+            for r in db.execute(
+                "SELECT id FROM cli_jobs WHERE status='queued' ORDER BY created"
+            )
+        ] == ["first", "second"]
+        assert dict(db.execute("SELECT id,status FROM cli_jobs")) == {
+            "first": "queued",
+            "second": "queued",
+            "active": "running",
+            "other": "interrupted",
+            "requested": "interrupted",
+            "complete": "complete",
+            "failed": "failed",
+            "cancelled": "cancelled",
+        }

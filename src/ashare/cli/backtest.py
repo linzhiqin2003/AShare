@@ -60,7 +60,8 @@ def entry(args):
             raise CLIError("backtest entry 需要已有因子条目", 2, "data_unavailable")
     settings = normalize(json.loads(args.settings))
     panel = PanelCache(str(data_root()))
-    key = identity(variant.expression.digest, settings, panel.version)
+    version = panel.version_for(variant.expression)
+    key = identity(variant.expression.digest, settings, version)
     started = time.perf_counter()
     outputs = calculate(run_backtest, panel, variant.expression, settings)
     return persist(
@@ -68,7 +69,7 @@ def entry(args):
         row["name"],
         variant.source,
         settings,
-        panel.version,
+        version,
         outputs,
         time.perf_counter() - started,
     )

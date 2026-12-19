@@ -96,7 +96,11 @@ def run(args):
                     index += 1
                     if runs:
                         database.save(
-                            row["id"], summary, arrays, elapsed, panel.version
+                            row["id"],
+                            summary,
+                            arrays,
+                            elapsed,
+                            panel.version_for(variant.expression),
                         )
                     items.append(
                         {

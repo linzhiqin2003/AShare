@@ -65,6 +65,9 @@ def parser():
     ap.add_argument("--screen", choices=("cpu", "gpu"), default="cpu")
     ap.add_argument("--screen-t", type=float, default=1.0)
     ap.add_argument("--start", default="20160101", help="真实数据面板的起始日")
+    ap.add_argument(
+        "--research-field", action="append", help="加入一个财报或资金流字段，可重复"
+    )
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument(
         "--synthetic", action="store_true", help="用合成行情（埋了一个已知信号）"
@@ -95,6 +98,15 @@ def _client(args):
         max_tokens=args.max_tokens,
         reasoning=args.reasoning,
     )
+
+
+def _space(args):
+    from ..space import Space
+
+    inputs = args.research_field or []
+    if inputs and args.synthetic:
+        raise ValueError("合成行情没有财报和资金流字段")
+    return Space.default().with_research(*inputs)
 
 
 def _data(args, space):
@@ -151,12 +163,11 @@ def _memory(args, embedder=None):
 
 def main(argv=None, client=None, out=None, embedder=None, on_result=None):
     from ..search import mine
-    from ..space import Space
     from .strategy import LLMResearch
 
     out = out or sys.stdout
     args = parser().parse_args(argv)
-    space = Space.default()
+    space = _space(args)
     panel, split, extra = _data(args, space)
     if args.threads is not None:
         extra["threads"] = args.threads

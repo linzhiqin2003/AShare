@@ -47,6 +47,29 @@ def test_units():
     ) == Unit(1, 0)
 
 
+def test_explicit_research_fields_keep_units_and_original_space():
+    from ashare.data import research_fields
+
+    base = Space.default(max_depth=4)
+    selected = base.with_research(
+        "fin_assets", "fi_eps", "mf_net_volume", "mf_net_main_amount"
+    )
+    assert "fin_assets" not in base.fields
+    assert selected.max_depth == 4 and selected.grids == base.grids
+    assert selected.digest != base.digest
+    assert selected.with_research("fin_assets").digest == selected.digest
+    assert selected.unit(field("mf_net_main_amount") / amount) == Unit()
+    assert selected.unit(field("fi_eps") / close) == Unit()
+    assert selected.unit(field("mf_net_volume") / volume) == Unit()
+    assert not selected.valid(field("fin_assets") + field("fi_eps"))
+    all_fields = base.with_research(*research_fields())
+    assert all_fields.fields["fin_accruals_assets"] == Unit()
+    with pytest.raises(ValueError, match="冲突"):
+        Space(fields={"fin_assets": "price"}).with_research("fin_assets")
+    with pytest.raises(ValueError, match="未知"):
+        selected.with_research("missing")
+
+
 def test_space_constraints():
     sp = Space.default(max_depth=2, max_nodes=4)
     deep = call("cs_rank", call("ts_mean", close / open_, window=5))

@@ -117,6 +117,31 @@ class Tushare:
     def safe(self, value):
         return str(value).replace(self._token, "[REDACTED]")
 
+    def _check_response(self, raw, data, api):
+        # 大型分钟/因子批次重序列化会阻塞账号节流所在的事件循环。
+        # 无转义的 UTF-8 可以直接检查字节。另查转义、宽编码和非标准密钥。
+        if (
+            self._token.isascii()
+            and self._token.isalnum()
+            and not self._token.isdecimal()
+            and b"\\" not in raw
+            and b"\x00" not in raw
+            and self._token.encode() not in raw
+        ):
+            return
+
+        def contains(value):
+            if isinstance(value, str):
+                return self._token in value
+            if isinstance(value, list):
+                return any(map(contains, value))
+            if isinstance(value, dict):
+                return any(map(contains, value)) or any(map(contains, value.values()))
+            return self._token in str(value)
+
+        if contains(data):
+            raise SourceError(api, "protocol", message="响应含鉴权信息，拒绝保存")
+
     def bucket(self, api):
         if self.limiter is not None:
             return self.limiter
@@ -218,10 +243,22 @@ class Tushare:
                                 data.get("fields") or [],
                                 data.get("items") or [],
                             )
-                            if self._token in json.dumps(data, ensure_ascii=False):
-                                raise SourceError(
-                                    api, "protocol", message="响应含鉴权信息，拒绝保存"
-                                )
+                            self._check_response(response.content, data, api)
+                            # 因子库有的浮点结果按超长整数返回，超过 Int128。
+                            # 入表前按供应商定义转成浮点，不改变其他接口的整数精度。
+                            if api == "factor_value" and "factor_value" in columns:
+                                pos = columns.index("factor_value")
+                                for row in rows:
+                                    number = row[pos]
+                                    if isinstance(number, int):
+                                        try:
+                                            row[pos] = float(number)
+                                        except OverflowError:
+                                            raise SourceError(
+                                                api,
+                                                "protocol",
+                                                message="因子值超出浮点范围",
+                                            ) from None
                             table = pl.DataFrame(
                                 rows,
                                 schema=columns,

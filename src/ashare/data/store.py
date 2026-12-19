@@ -16,7 +16,13 @@ from ashare.paths import data_root as resolve_data_root
 from ashare.paths import dataset_dir
 
 from ._ipc import update_ipc_hash
-from .catalog import ALL_DATASETS, FUND_DATASETS, FUTURES_DATASETS
+from .catalog import (
+    ALL_DATASETS,
+    EQUITY_DATASETS,
+    FUND_DATASETS,
+    FUTURES_DATASETS,
+    VERSIONED_DATASETS,
+)
 from .etf_coverage import from_store as etf_coverage
 from .manifest import Manifest
 
@@ -37,6 +43,10 @@ def assert_no_secret(value):
 
 def atomic_json(path, value):
     encoded = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    atomic_text(path, encoded)
+
+
+def atomic_text(path, encoded):
     assert_no_secret(encoded)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -204,8 +214,20 @@ class Store:
         table = result.table
         key = f"{name}/{partition}"
         previous = self.get(key) or {}
-        if spec.partition == "fut_day" or name in ("etf_basic", "etf_share_size"):
+        if (
+            spec.partition == "fut_day"
+            or name in ("etf_basic", "etf_share_size")
+            or name in VERSIONED_DATASETS
+        ):
             self.guard_partition_refresh(key, spec, previous, len(table))
+        if name in EQUITY_DATASETS:
+            from .equity_sync import validate
+
+            validate(name, partition, table)
+        elif name in VERSIONED_DATASETS:
+            from .research_sync import check_partition
+
+            check_partition(name, partition, table)
         suspicious = (
             spec.partition == "day"
             and not spec.empty_allowed
@@ -243,7 +265,11 @@ class Store:
             )
         if not table.columns:
             table = pl.DataFrame(
-                schema={c: pl.String for c in spec.columns.split(",") if c}
+                schema={
+                    c: pl.String
+                    for c in (spec.columns.split(",") if spec.columns else spec.keys)
+                    if c
+                }
             )
         if secret := os.environ.get("TUSHARE_TOKEN"):
             assert_no_secret(result.fetched_at)
@@ -263,9 +289,15 @@ class Store:
         if file_hash and not _matches(self.root / previous["file"], file_hash):
             file_hash = None
         if file_hash and previous.get("status") == "complete" and not etf_empty:
+            first = (
+                {"first_seen_at": previous.get("first_seen_at", previous["fetched_at"])}
+                if name in VERSIONED_DATASETS
+                else {}
+            )
             return self.mark(
                 key,
                 dict(
+                    **first,
                     params=params,
                     fetched_at=result.fetched_at,
                     refresh_error=None,
@@ -275,6 +307,19 @@ class Store:
             )
         path = folder / f"{digest}.parquet"
         relative = str(path.relative_to(self.root))
+        if name in VERSIONED_DATASETS:
+            # 回到历史内容时不能把损坏的旧文件重新签成有效修订，也不能用新时间戳
+            # 重建已丢失的旧快照，导致历史清单永远无法对账。
+            prior_revision = next(
+                (
+                    r
+                    for r in (previous, *previous.get("revisions", ()))
+                    if r.get("content_hash") == digest and r.get("file_hash")
+                ),
+                None,
+            )
+            if prior_revision and not _matches(path, prior_revision["file_hash"]):
+                raise ValueError(f"{key} 已登记的历史文件缺失或校验失败，拒绝覆盖修订")
         if not same or previous["file"] != relative:
             file_hash = None
             if path.is_file():
@@ -323,12 +368,33 @@ class Store:
             retries=result.retries,
             refresh_error=None,
         )
+        if name in VERSIONED_DATASETS:
+            # 不能仅依赖内容文件内的抓取时间。A→B→A 会复用 A 的文件，
+            # 但这次回到 A 必须记为新的观测；同一内容的重复轮询则不改变可见日。
+            entry["first_seen_at"] = result.fetched_at
+            history = list(previous.get("revisions", ()))
+            if previous.get("status") == "complete" and previous.get("file"):
+                history.append(
+                    {
+                        k: previous[k]
+                        for k in (
+                            "file",
+                            "file_hash",
+                            "content_hash",
+                            "rows",
+                            "fetched_at",
+                            "first_seen_at",
+                        )
+                        if k in previous
+                    }
+                )
+            entry["revisions"] = history
         self.mark(key, entry)
         return entry
 
     @staticmethod
     def guard_partition_refresh(key, spec, previous, rows):
-        """期货日分区及 ETF 专题表的同分区刷新保护。
+        """期货日分区、研究字段及 ETF 专题表的同分区刷新保护。
 
         期货各交易日的行数随交易所休市差异、品种上市而大幅变化，与前一交易日比没有意义；
         危险的是「重抓同一天时源偶发空返回或截断，把已完成的好修订覆盖掉」。所以只和

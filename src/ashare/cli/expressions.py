@@ -18,6 +18,7 @@ RULES = {
 
 
 def prepare(source):
+    from ashare.factor.library import RESEARCH_FIELDS
     from ashare.platform.language import (
         MAX_NODES,
         OPERATORS,
@@ -77,6 +78,22 @@ def prepare(source):
             ) from None
         raise
     warnings = price_warnings(tree)
+    inputs = [RESEARCH_FIELDS.keys() & v.expression.fields for v in variants]
+    if any(inputs):
+        warnings.append("研究字段使用 disclosed 历史代理，不能证明当时已收到源数据。")
+        from ashare.data import research_field
+
+        risk = {}
+        for name in sorted(set().union(*inputs)):
+            note = research_field(name).get("caution")
+            if note:
+                risk.setdefault(note, []).append(name)
+        warnings.extend("、".join(keys) + "，" + note for note, keys in risk.items())
+    if any(
+        "mf_reconciled" not in keys and any(k.startswith("mf_") for k in keys)
+        for keys in inputs
+    ):
+        warnings.append("资金流未引用 mf_reconciled，金额对账偏差不会自动过滤。")
     return variants, {
         "source": source,
         "rewritten": rewritten,

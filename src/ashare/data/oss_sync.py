@@ -46,6 +46,7 @@ SCOPES: dict[str, tuple[str, ...]] = {
         "live-raw",
         "fixtures",
         "crypto-btc5m",
+        "cn-fields",
     ),
 }
 ALL_ITEMS = (
@@ -57,6 +58,7 @@ ALL_ITEMS = (
     "live-raw",
     "fixtures",
     "crypto-btc5m",
+    "cn-fields",
 )
 
 
@@ -75,6 +77,9 @@ class SyncTarget:
 
 TARGETS: dict[str, tuple[SyncTarget, ...]] = {
     "cn-panel": (SyncTarget("cn-panel", "cn", "panel", "cn/panel", "versioned"),),
+    "cn-fields": (
+        SyncTarget("cn-fields", "cn", "stock_fields", "cn/stock_fields", "versioned"),
+    ),
     "cn-fund": (
         SyncTarget(
             "cn-fund-cb", "cn", "fund_panel/cb", "cn/fund_panel/cb", "versioned"
@@ -288,6 +293,265 @@ def _local_path(target: SyncTarget, root: Path | None, *, create: bool = False) 
     return path
 
 
+def _check_remote_panel(run, remote_root, required):
+    remote = run.cat_optional(f"{remote_root}/cn/panel/current.json")
+    pointer = json.loads(remote) if remote else {}
+    if not isinstance(pointer, dict) or pointer.get("version") != required:
+        raise OssSyncError("OSS 基础面板缺失或与扩展字段版本不匹配，请先核对 cn-panel")
+
+
+def _push_fields(run, local, remote, remote_root):
+    from .stock_fields import read_pointer, validate_release
+
+    try:
+        version = read_pointer(local)
+        directory = local / version
+        meta = validate_release(directory, version)
+        if not run.dry_run:
+            _check_remote_panel(run, remote_root, meta["panel_version"])
+        run.sync_dir(str(directory), f"{remote}/{version}/")
+        if run.dry_run:
+            run.copy_file(str(local / "current.json"), f"{remote}/current.json")
+            return version
+        raw = run.cat_optional(f"{remote}/{version}/manifest.json")
+        if (
+            raw is None
+            or raw.strip()
+            != (directory / "manifest.json").read_text(encoding="utf-8").strip()
+        ):
+            raise OssSyncError("远端扩展清单复核失败，未切换版本")
+        _check_remote_panel(run, remote_root, meta["panel_version"])
+        # 发布已校验版本的指针副本，避免同步期间另一个导出者更换源指针。
+        with tempfile.TemporaryDirectory(dir=local, prefix=".publish-") as tmp:
+            pinned = Path(tmp) / "current.json"
+            pinned.write_text(json.dumps({"version": version}), encoding="utf-8")
+            run.copy_file(str(pinned), f"{remote}/current.json")
+        return version
+    except (OSError, ValueError, KeyError) as exc:
+        raise OssSyncError(f"扩展字段发布校验失败，{exc}") from exc
+
+
+def _plan_subset_transfers(meta, to_fetch):
+    """将整目录命中的子集文件合并为目录级 sync_dir，避免数千次 ossutil 进程启动。"""
+    to_fetch_set = set(to_fetch)
+    by_dir: dict[str, set[str]] = {}
+    for key in meta["files"]:
+        if "/" in key:
+            prefix = key.rsplit("/", 1)[0]
+            by_dir.setdefault(prefix, set()).add(key)
+    sync_dirs = []
+    covered = set()
+    for prefix, keys in sorted(by_dir.items()):
+        if len(keys) >= 2 and keys <= to_fetch_set:
+            sync_dirs.append(prefix)
+            covered.update(keys)
+    single_files = sorted(to_fetch_set - covered)
+    return sync_dirs, single_files
+
+
+def _check_local_panel_compat(local, meta, axes):
+    """核对本地基础面板：精确版本一致或合法向前演化均放行，缺失元数据或版本不符则拒绝。"""
+    from .stock_fields import panel_compatible
+
+    base_pointer = local.parent / "panel/current.json"
+    if not base_pointer.exists():
+        return {"exact": True, "behind_days": 0}
+    base_version = _read_current_version(base_pointer)
+    if base_version == meta["panel_version"]:
+        return {"exact": True, "behind_days": 0}
+    meta_path = local.parent / "panel" / base_version / "metadata.json"
+    if not meta_path.is_file():
+        raise OssSyncError("本地基础面板版本不匹配，请同步 cn-panel,cn-fields")
+    base_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    ok, _reason, compat = panel_compatible(meta, axes, base_meta)
+    if not ok:
+        raise OssSyncError("本地基础面板版本不匹配，请同步 cn-panel,cn-fields")
+    return compat
+
+
+def _pull_fields(
+    run,
+    local,
+    remote,
+    raw,
+    *,
+    fields_groups=None,
+    fields_years=None,
+):
+    from .stock_fields import (
+        SUBSET_FILE,
+        _file_info,
+        parse_manifest_bytes,
+        parse_pointer,
+        resolve_subset_keys,
+        validate_release,
+        validate_subset,
+    )
+
+    try:
+        if local.is_symlink():
+            raise ValueError("扩展字段目录不能是软链接")
+        version = parse_pointer(raw)
+        directory = local / version
+        subset_mode = bool(fields_groups) or bool(fields_years)
+        if not subset_mode:
+            if run.dry_run:
+                run.sync_dir(f"{remote}/{version}/", str(directory))
+                return {"version": version, "subset": False}
+            with tempfile.TemporaryDirectory(dir=local, prefix=".pull-") as tmp:
+                src = directory
+                if not directory.exists() or (directory / SUBSET_FILE).exists():
+                    src = Path(tmp) / "release"
+                    src.mkdir()
+                    run.sync_dir(f"{remote}/{version}/", str(src))
+                meta = validate_release(src, version)
+                axes = json.loads((src / "axes.json").read_bytes())
+                compat = _check_local_panel_compat(local, meta, axes)
+                if src != directory:
+                    if directory.exists():
+                        shutil.rmtree(directory)
+                    os.rename(src, directory)
+                (directory / SUBSET_FILE).unlink(missing_ok=True)
+                _atomic_write_bytes(
+                    local / "current.json", json.dumps({"version": version}).encode()
+                )
+            return {
+                "version": version,
+                "subset": False,
+                "exact_panel_match": compat["exact"],
+                "behind_days": compat["behind_days"],
+            }
+
+        manifest_text = run.cat_optional(f"{remote}/{version}/manifest.json")
+        if manifest_text is None:
+            raise OssSyncError(
+                f"远端缺少扩展字段清单：{remote}/{version}/manifest.json"
+            )
+        manifest_bytes = manifest_text.encode("utf-8")
+        meta = parse_manifest_bytes(manifest_bytes, version)
+        wanted_keys, info = resolve_subset_keys(
+            meta, groups=fields_groups, years=fields_years
+        )
+        if run.dry_run:
+            sync_dirs, single_files = _plan_subset_transfers(meta, sorted(wanted_keys))
+            run.copy_file(
+                f"{remote}/{version}/manifest.json", str(directory / "manifest.json")
+            )
+            for prefix in sync_dirs:
+                run.sync_dir(f"{remote}/{version}/{prefix}/", str(directory / prefix))
+            for key in single_files:
+                run.copy_file(f"{remote}/{version}/{key}", str(directory / key))
+            return {
+                "version": version,
+                "subset": not info["complete"],
+                "groups": info["groups"],
+                "years": info["years"],
+                "files_planned": len(wanted_keys),
+                "files_total": info["total_files"],
+                "sync_dirs": sync_dirs,
+            }
+
+        existing_keys = set()
+        existing_groups = []
+        existing_years = set()
+        if directory.is_dir() and (directory / "manifest.json").is_file():
+            prior_sub = directory / SUBSET_FILE
+            if prior_sub.is_file():
+                prev = json.loads(prior_sub.read_text(encoding="utf-8"))
+                existing_groups = list(prev.get("groups", ()))
+                existing_years = set(prev.get("years", ()))
+                for key in prev.get("files", ()):
+                    target_path = directory / key
+                    if (
+                        key in meta["files"]
+                        and target_path.is_file()
+                        and not target_path.is_symlink()
+                        and _file_info(target_path) == meta["files"][key]
+                    ):
+                        existing_keys.add(key)
+            else:
+                # 已安装完整版本，无需退回局部版本。
+                validate_release(directory, version)
+                existing_keys = set(meta["files"])
+
+        to_fetch = sorted(wanted_keys - existing_keys)
+        sync_dirs, single_files = _plan_subset_transfers(meta, to_fetch)
+        with tempfile.TemporaryDirectory(dir=local, prefix=".pull-subset-") as tmp:
+            stage = Path(tmp) / "stage"
+            stage.mkdir()
+            (stage / "manifest.json").write_bytes(manifest_bytes)
+            for prefix in sync_dirs:
+                dst_dir = stage / prefix
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                run.sync_dir(f"{remote}/{version}/{prefix}/", str(dst_dir))
+            for key in single_files:
+                dst_file = stage / key
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                run.copy_file(f"{remote}/{version}/{key}", str(dst_file))
+            for key in to_fetch:
+                dst_file = stage / key
+                if _file_info(dst_file) != meta["files"][key]:
+                    raise ValueError(f"发布文件校验失败 {key}")
+            # 校验底板兼容（优先读刚下载的 axes.json，否则读已有目录的 axes.json）
+            axes_path = (
+                stage / "axes.json"
+                if (stage / "axes.json").is_file()
+                else directory / "axes.json"
+            )
+            axes = json.loads(axes_path.read_bytes())
+            compat = _check_local_panel_compat(local, meta, axes)
+            directory.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(directory / "manifest.json", manifest_bytes)
+            for key in to_fetch:
+                dst_file = directory / key
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(stage / key, dst_file)
+            merged_keys = existing_keys | wanted_keys
+            merged_groups = list(dict.fromkeys([*existing_groups, *info["groups"]]))
+            merged_years = sorted(existing_years | set(info["years"]))
+            complete = merged_keys == set(meta["files"])
+            if complete:
+                (directory / SUBSET_FILE).unlink(missing_ok=True)
+                validate_release(directory, version)
+            else:
+                subset_meta = {
+                    "groups": merged_groups,
+                    "years": merged_years,
+                    "complete": False,
+                    "file_count": len(merged_keys),
+                    "total_files": len(meta["files"]),
+                    "files": sorted(merged_keys),
+                }
+                _atomic_write_bytes(
+                    directory / SUBSET_FILE,
+                    (
+                        json.dumps(
+                            subset_meta, ensure_ascii=False, sort_keys=True, indent=2
+                        )
+                        + "\n"
+                    ).encode("utf-8"),
+                )
+                validate_subset(directory, version, merged_keys)
+            _atomic_write_bytes(
+                local / "current.json", json.dumps({"version": version}).encode()
+            )
+        return {
+            "version": version,
+            "subset": not complete,
+            "groups": merged_groups,
+            "years": merged_years,
+            "files_pulled": len(to_fetch),
+            "files_installed": len(merged_keys),
+            "files_total": len(meta["files"]),
+            "exact_panel_match": compat["exact"],
+            "behind_days": compat["behind_days"],
+        }
+    except OssSyncError:
+        raise
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        raise OssSyncError(f"扩展字段拉取校验失败，{exc}") from exc
+
+
 def push(
     bucket: str | None = None,
     *,
@@ -310,6 +574,12 @@ def push(
                 if not pointer.is_file():
                     LOG.warning("跳过 %s：本地不存在 %s", target.name, pointer)
                     summary.append({"target": target.name, "status": "skipped"})
+                    continue
+                if target.name == "cn-fields":
+                    version = _push_fields(run, local, remote, remote_root)
+                    summary.append(
+                        {"target": target.name, "status": "pushed", "version": version}
+                    )
                     continue
                 version = _read_current_version(pointer)
                 ver_dir = local / version
@@ -351,12 +621,14 @@ def pull(
     scope: str = "panels",
     root: Path | None = None,
     runner: OssRunner | None = None,
-) -> list[dict[str, str]]:
+    fields_groups: str | None = None,
+    fields_years: str | None = None,
+) -> list[dict[str, object]]:
     """从 OSS 原子拉取共享行情数据到本地数据根目录。"""
     remote_root = normalize_bucket(bucket)
     items = resolve_scope(scope)
     run = runner or OssRunner()
-    summary: list[dict[str, str]] = []
+    summary: list[dict[str, object]] = []
 
     for item in items:
         for target in TARGETS[item]:
@@ -369,6 +641,19 @@ def pull(
                         "跳过 %s：远端不存在 %s/current.json", target.name, remote
                     )
                     summary.append({"target": target.name, "status": "missing_remote"})
+                    continue
+                if target.name == "cn-fields":
+                    pulled_info = _pull_fields(
+                        run,
+                        local,
+                        remote,
+                        raw_json,
+                        fields_groups=fields_groups,
+                        fields_years=fields_years,
+                    )
+                    summary.append(
+                        {"target": target.name, "status": "pulled", **pulled_info}
+                    )
                     continue
                 try:
                     parsed = json.loads(raw_json)
@@ -453,16 +738,26 @@ def status(
                         parsed.get("version") if isinstance(parsed, dict) else None,
                         f"{remote}/current.json",
                     )
-                rows.append(
-                    {
-                        "target": target.name,
-                        "local": local_ver[:12] if local_ver else "-",
-                        "remote": remote_ver[:12] if remote_ver else "-",
-                        "synced": "yes"
-                        if (local_ver and local_ver == remote_ver)
-                        else "no",
-                    }
-                )
+                row: dict[str, object] = {
+                    "target": target.name,
+                    "local": local_ver[:12] if local_ver else "-",
+                    "remote": remote_ver[:12] if remote_ver else "-",
+                    "synced": "yes"
+                    if (local_ver and local_ver == remote_ver)
+                    else "no",
+                }
+                if target.name == "cn-fields" and local_ver:
+                    from .stock_fields import SUBSET_FILE
+
+                    sub_path = local / local_ver / SUBSET_FILE
+                    if sub_path.is_file():
+                        sub = json.loads(sub_path.read_text(encoding="utf-8"))
+                        row["subset"] = True
+                        row["groups"] = sub.get("groups", [])
+                        row["files"] = (
+                            f"{sub.get('file_count', 0)}/{sub.get('total_files', 0)}"
+                        )
+                rows.append(row)
             elif target.kind == "dir":
                 local_count = (
                     sum(1 for p in local.rglob("*") if p.is_file())
@@ -511,7 +806,7 @@ def add_arguments(
     parser.add_argument(
         "--scope",
         default="panels",
-        help="同步范围：panels（默认，仅面板+美股ETF）、full（含原始表与清单）或逗号分隔子集",
+        help="同步范围为 panels（默认）、full、all、cn-fields（个股研究字段及质量表）或逗号分隔子集",
     )
     parser.add_argument(
         "--root",
@@ -530,6 +825,16 @@ def add_arguments(
         help=f"ossutil 多文件并发任务数（默认 {DEFAULT_JOBS}）",
     )
     parser.add_argument("--dry-run", action="store_true", help="仅打印计划命令，不传输")
+    parser.add_argument(
+        "--fields-groups",
+        default=None,
+        help="仅拉取 cn-fields 的指定分组预设（meta、core、non-minute、minute、all）或逗号分隔组名（如 financial,moneyflow,cyq_perf）",
+    )
+    parser.add_argument(
+        "--fields-years",
+        default=None,
+        help="仅拉取 cn-fields 按年分区的指定年份（如 2020:2026 或 2024,2025）",
+    )
     parser.add_argument(
         "--ossutil", default="ossutil", help="ossutil 可执行文件名或路径"
     )
@@ -554,7 +859,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "push":
             result = push(args.bucket, scope=args.scope, root=root, runner=runner)
         elif args.command == "pull":
-            result = pull(args.bucket, scope=args.scope, root=root, runner=runner)
+            result = pull(
+                args.bucket,
+                scope=args.scope,
+                root=root,
+                runner=runner,
+                fields_groups=args.fields_groups,
+                fields_years=args.fields_years,
+            )
         else:
             result = status(args.bucket, scope=args.scope, root=root, runner=runner)
         print(json.dumps(result, ensure_ascii=False, indent=2))

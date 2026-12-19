@@ -1,5 +1,7 @@
 # 本地研究平台
 
+研究台可使用[财报 PIT 与个股资金流](PIT_MONEYFLOW.md)及[Tushare 个股扩展字段](TUSHARE_FIELDS.md)。先用 `ashare data fields --summary --json` 核查匹配的下载版。历史回填默认按披露日近似。示例 `rank(keep_where(mf_reconciled, mf_net_main_amount / amount))` 先屏蔽未通过成交额对账的股票日。更新研究数据后新开标签页以使用新快照。
+
 ## 安装与启动
 
 要求 Python 3.13、uv 和[仓库指定的 Rust 版本](../rust-toolchain.toml)。前端构建需要 Node 22.12+ 和 npm。框架与平台单向依赖，

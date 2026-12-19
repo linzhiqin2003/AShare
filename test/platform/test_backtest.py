@@ -726,3 +726,54 @@ def test_market_reuse_is_scoped_to_panel_window_and_price(data_root, monkeypatch
     assert builds[-len(WINDOWS) :] == [(a, b, "close") for a, b in windows]
     execute(cache, "open", 7)
     assert len(builds) == 4 * len(WINDOWS)
+
+
+def test_research_version_is_scoped_to_variants_and_worker_reloads(tmp_path):
+    import polars as pl
+    from fastapi.testclient import TestClient
+
+    from ashare.data.research_sync import research_root
+    from ashare.data.sources import FetchResult
+    from ashare.data.store import Store
+    from ashare.platform.app import create_app
+
+    root = tmp_path / "stocks"
+    p = backtest_panel(full=True)
+    write_panel(root, p)
+    write_indexes(root, p)
+    store = Store(research_root(root))
+
+    def publish(scale, when):
+        rows = pl.DataFrame(
+            [
+                dict(
+                    ts_code=code,
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    end_date="20231231",
+                    report_type="1",
+                    comp_type="1",
+                    total_assets=float(scale * i),
+                )
+                for i, code in enumerate(p.symbols, 1)
+            ]
+        )
+        store.write("balancesheet", "20231231", {}, FetchResult(rows, when, 1))
+
+    publish(1, "2024-04-30T10:00:00Z")
+    app = create_app(tmp_path / "platform", data_root=str(root))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        batch = submit(client, "rank([close, fin_assets])")
+        assert batch.status_code == 202, batch.text
+        base, financial = batch.json()["variants"]
+        assert wait(client, base["id"])["status"] == "complete"
+        assert wait(client, financial["id"])["status"] == "complete"
+        assert submit(client, "rank(fin_assets)").json()["id"] == financial["id"]
+        publish(-1, "2024-05-29T09:00:00Z")
+        new = submit(client, "rank(fin_assets)").json()
+        assert new["id"] != financial["id"]
+        assert wait(client, new["id"])["status"] == "complete"
+        assert submit(client, "rank(close)").json()["id"] == base["id"]
+        old_result = client.get(f"/api/backtests/{financial['id']}/result").json()
+        new_result = client.get(f"/api/backtests/{new['id']}/result").json()
+        assert old_result["series"]["nav"] != new_result["series"]["nav"]

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 import polars as pl
 
 from .aliases import CanonicalStore
-from .catalog import DATASETS, FUTURES_DATASETS, INDUSTRY_CAVEAT
+from .catalog import DATASETS, FUTURES_DATASETS, INDUSTRY_CAVEAT, OPTIONAL_DATASETS
 from .chip_verify import audit_chip_basis, check_chip_values
 from .crosscheck import fingerprint
 from .panel_events import dividend_rows
@@ -26,7 +26,7 @@ __all__ = ["Audit", "audit_limits", "audit_tables", "verify"]
 def coverage_report(store, dates):
     coverage = {}
     for name, spec in DATASETS.items():
-        if name in FUTURES_DATASETS:
+        if name in FUTURES_DATASETS or name in OPTIONAL_DATASETS:
             continue  # 期货由 ashare.data.futures_verify 独立校验。
         entries = store.entries(name)
         complete = [e for e in entries.values() if e["status"] == "complete"]
@@ -220,7 +220,12 @@ def verify(store, *, output=None):
     # 核心表以外的主键单独投影，避免读入数百个财务列。
     duplicates, duplicate_count, total = [], 0, 0
     for name, spec in DATASETS.items():
-        if name in core or name in FUTURES_DATASETS or not store.entries(name):
+        if (
+            name in core
+            or name in FUTURES_DATASETS
+            or name in OPTIONAL_DATASETS
+            or not store.entries(name)
+        ):
             continue
         frame = store.scan(name)
         keys = [c for c in spec.keys if c in frame.collect_schema()]
@@ -239,7 +244,10 @@ def verify(store, *, output=None):
     chip_extrema = chip_basis.pop("extrema_diagnostic")
     # 共用清单里的期货条目由 verify-futures 检查；这里只看股票数据集，加不加期货结果逐位不变。
     stock_keys = [
-        key for key, entry in manifest.items() if entry.get("dataset") in DATASETS
+        key
+        for key, entry in manifest.items()
+        if entry.get("dataset") in DATASETS
+        and entry.get("dataset") not in OPTIONAL_DATASETS
     ]
     consistency = [key for key in stock_keys if not store.complete(key)]
     audit.add("manifest_files", len(stock_keys), consistency)

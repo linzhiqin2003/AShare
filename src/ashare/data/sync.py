@@ -102,12 +102,16 @@ async def sync(
     refresh=True,
     workers=24,
     now=None,
+    calendar=None,
+    refresh_reports_from=None,
 ):
     """跨接口并发采集，写 Parquet 在线程内完成；断点判断只做一次清单读取。"""
     start, end = compact(start), compact(end)
     if start > end:
         raise ValueError("start 必须不晚于 end")
     selected = list(names or DAILY_DATASETS)
+    if calendar is not None and "trade_cal" in selected:
+        raise ValueError("传入外部日历时不能抓取 trade_cal")
     futures = set(selected) & FUTURES_DATASETS.keys()
     if futures:
         raise ValueError(
@@ -119,7 +123,7 @@ async def sync(
         raise ValueError(f"未知数据集 {sorted(unknown)}；可用：{sorted(DATASETS)}")
     selected = list(
         dict.fromkeys(
-            ["trade_cal"]
+            (["trade_cal"] if calendar is None else [])
             + (
                 ["index_classify"]
                 if any(n in selected for n in ("index_member_all", "index_member"))
@@ -171,6 +175,8 @@ async def sync(
         days = (
             []
             if names == ["trade_cal"]
+            else [day for day in calendar if start <= day <= end]
+            if calendar is not None
             else sorted(
                 set(
                     store.read("trade_cal").filter(
@@ -190,7 +196,14 @@ async def sync(
                     and store.complete(key, verify_hash=False)
                     and not (
                         refresh
-                        and should_refresh(spec, partition, entry, days, end, now=now)
+                        and (
+                            partition >= refresh_reports_from
+                            if spec.partition == "report"
+                            and refresh_reports_from is not None
+                            else should_refresh(
+                                spec, partition, entry, days, end, now=now
+                            )
+                        )
                     )
                 ):
                     continue
@@ -214,7 +227,8 @@ async def sync(
             raise failures[0]
 
     with lock(store.root / ".sync.lock"):
-        await run_group(["trade_cal"])
+        if calendar is None:
+            await run_group(["trade_cal"])
         if "index_classify" in selected:
             await run_group(["index_classify"])
         await run_group(

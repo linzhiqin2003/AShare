@@ -53,13 +53,12 @@ def mining_root(args):
     return Path(args.root) if args.root else default_root()
 
 
-def mining_panel():
+def mining_panel(space):
     import ashare.data
     from ashare.factor.evaluate import FactorEvaluator
-    from ashare.factor.mining import Space
 
     return ashare.data.open().panel(
-        sorted(set(FactorEvaluator.required_fields()) | set(Space.default().fields))
+        sorted(set(FactorEvaluator.required_fields()) | set(space.fields))
     )
 
 
@@ -106,12 +105,13 @@ def decode(value, market=None):
 
 
 def mine(args):
-    from ashare.factor.mining import Enumerate, Evolution, Random, Split
+    from ashare.factor.mining import Enumerate, Evolution, Random, Space, Split
     from ashare.factor.mining import mine as search
 
     root = mining_root(args)
     if not 1 <= args.count <= 10000:
         raise CLIError("--count 须在 1–10000 之间")
+    inputs = list(dict.fromkeys(args.research_field or []))
     if args.strategy == "llm":
         from ashare.factor.mining.llm.__main__ import main as llm_main
 
@@ -119,6 +119,7 @@ def mine(args):
             "--seed",
             str(args.seed),
             *shlex.split(args.llm_args),
+            *(v for name in inputs for v in ("--research-field", name)),
             "--root",
             str(root),
         ]
@@ -137,15 +138,17 @@ def mine(args):
         "random": lambda: Random(n=args.count, seed=args.seed),
         "evolution": lambda: Evolution(population=args.count, seed=args.seed),
     }[args.strategy]()
+    space = Space.default().with_research(*inputs)
     result = search(
-        mining_panel(),
+        mining_panel(space),
+        space=space,
         split=Split.standard(),
         strategy=strategy,
         root=root,
         screen_t=args.screen_t,
         threads=2,
     )
-    save_search(root, result)
+    save_search(root, result, {"research_fields": inputs} if inputs else None)
     return result.to_dict()
 
 
@@ -188,7 +191,7 @@ def mine_status(args):
 
 
 def unlock(args):
-    from ashare.factor.mining import SearchResult, open_ledger
+    from ashare.factor.mining import SearchResult, Space, open_ledger
 
     if not args.once:
         raise CLIError("解锁留出段需要 --once", 3, "refused")
@@ -205,16 +208,17 @@ def unlock(args):
     ):
         raise CLIError("这次搜索的留出段已经解锁", 3, "refused")
     market = None
-    if payload.get("loader"):
-        from ashare.factor.mining import Space
-        from ashare.factor.mining.llm.__main__ import _data, parser
+    loader = payload.get("loader") or {}
+    if "llm_args" in loader:
+        from ashare.factor.mining.llm.__main__ import _data, _space, parser
 
-        panel, _, extra = _data(
-            parser().parse_args(payload["loader"]["llm_args"]), Space.default()
-        )
+        options = parser().parse_args(loader["llm_args"])
+        panel, _, extra = _data(options, _space(options))
         market = extra.get("market")
     else:
-        panel = mining_panel()
+        panel = mining_panel(
+            Space.default().with_research(*loader.get("research_fields", []))
+        )
     result = SearchResult(
         payload["candidates"],
         payload["summary"],

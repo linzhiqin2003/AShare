@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from ashare.factor import groupbt
+from ashare.factor.library import RESEARCH_FIELDS
 from ashare.ledger import code_version
 
 from .analysis import SignalDiagnostics, evaluate_signals, run_variant
@@ -75,7 +76,8 @@ class PanelCache:
         return len(self.dates), len(self.symbols)
 
     def ensure(self, fields):
-        wanted = set(fields) - self.arrays.keys()
+        fields = set(fields)
+        wanted = fields - self.arrays.keys()
         raw = wanted - {"industry_l1", "benchmark_open", "benchmark_close"}
         if "industry_l1" in wanted and "industry" not in self.arrays:
             raw.add("industry")
@@ -106,9 +108,17 @@ class PanelCache:
                 )
         for value in self.arrays.values():
             value.flags.writeable = False
+        if RESEARCH_FIELDS.keys() & fields:
+            self.version = self.data.research_version
 
     def __getitem__(self, name):
         return self.arrays[name]
+
+    def version_for(self, expression):
+        """同批多个表达式可使用不同来源。价格表达式继续使用原行情版本。"""
+        if RESEARCH_FIELDS.keys() & expression.fields:
+            return self.data.research_version
+        return self.data.version
 
 
 def rss_bytes():
@@ -134,7 +144,11 @@ def prepare_signals(runs, panel, folder, progress):
             prepared[expression.digest] = str(path)
             del alpha
         runs[index] = dict(
-            runs[index], signal=prepared[expression.digest], ordinal=index
+            runs[index],
+            signal=prepared[expression.digest],
+            ordinal=index,
+            base_version=panel.data.version,
+            signal_version=panel.version_for(expression),
         )
         progress(index, "prepared")
     return runs
@@ -142,6 +156,8 @@ def prepare_signals(runs, panel, folder, progress):
 
 def calculate_run(run, panel, job, outgoing, backtests=None, backtest_seconds=None):
     started = time.perf_counter()
+    if "base_version" in run and panel.data.version != run["base_version"]:
+        raise RuntimeError("行情版本已变化，不能与旧信号混合回测，请重新提交")
     alpha = np.load(run["signal"], mmap_mode="r", allow_pickle=False)
     timings = {}
     summary, arrays = run_variant(
@@ -166,7 +182,7 @@ def calculate_run(run, panel, job, outgoing, backtests=None, backtest_seconds=No
         summary=summary,
         arrays=arrays,
         elapsed=time.perf_counter() - started + (backtest_seconds or 0.0),
-        data_version=panel.version,
+        data_version=run.get("signal_version", panel.version),
         timings=timings,
     )
 
@@ -239,7 +255,8 @@ def _run_children(runs, job, children, panel, data_root, outgoing):
         max_workers=children,
         mp_context=mp.get_context("spawn"),
         initializer=init_child,
-        initargs=(data_root, set(panel.arrays), outgoing),
+        # 子进程只读已算好的信号。不要重复加载财报和资金流，也不要覆盖父进程的信号版本。
+        initargs=(data_root, set(panel.arrays) - RESEARCH_FIELDS.keys(), outgoing),
     ) as executor:
         pending = {executor.submit(child_run, run, job) for run in runs}
         for future in as_completed(pending):

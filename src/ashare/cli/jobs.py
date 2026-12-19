@@ -146,6 +146,17 @@ def _cancelled(key):
         )
 
 
+def _touch(db, key, stage):
+    # 机器休眠时排队进程与心跳一起停顿。恢复原队列位置，不能覆盖取消请求和终态。
+    db.execute(
+        "UPDATE cli_jobs SET updated=?,"
+        "status=CASE WHEN status='interrupted' THEN ? ELSE status END "
+        "WHERE id=? AND pid=? AND cancel_requested=0 "
+        "AND status IN ('queued','running','interrupted')",
+        (time.time(), stage, key, os.getpid()),
+    )
+
+
 def _reap(db):
     # 遇到被 SIGKILL 的队首不永久阻塞。僵尸/重用 PID 由心跳超时兜底。
     for row in db.execute(
@@ -160,7 +171,9 @@ def _reap(db):
             stale = False
         if stale:
             db.execute(
-                "UPDATE cli_jobs SET status='interrupted' WHERE id=?", (row["id"],)
+                "UPDATE cli_jobs SET status='interrupted' WHERE id=? AND updated=? "
+                "AND status IN ('queued','running')",
+                (row["id"], row["updated"]),
             )
 
 
@@ -185,6 +198,7 @@ def execute(args, handler):
             flush=True,
         )
         stop = threading.Event()
+        stage = "queued"
 
         def heartbeat():
             while not stop.wait(0.2):
@@ -192,9 +206,7 @@ def execute(args, handler):
                     _thread.interrupt_main()
                     return
                 with connect(True) as db:
-                    db.execute(
-                        "UPDATE cli_jobs SET updated=? WHERE id=?", (time.time(), key)
-                    )
+                    _touch(db, key, stage)
 
         watcher = threading.Thread(target=heartbeat, daemon=True)
         watcher.start()
@@ -203,6 +215,7 @@ def execute(args, handler):
                 if _cancelled(key):
                     raise KeyboardInterrupt
                 with connect(True) as db:
+                    _touch(db, key, stage)
                     _reap(db)
                     first = db.execute(
                         "SELECT id FROM cli_jobs WHERE status='queued' ORDER BY created,id LIMIT 1"
@@ -214,7 +227,8 @@ def execute(args, handler):
                     except BlockingIOError:
                         pass
                 time.sleep(0.1)
-            _update(key, "running")
+            stage = "running"
+            _update(key, stage)
             result = handler(args)
             _update(key, "complete", result=result)
             return result
